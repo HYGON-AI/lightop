@@ -389,3 +389,65 @@ def test_long_paged_top2048_unsupported_geometry_retains_default():
     actual = fast_topk_transform_fused(scores, lengths, pages, cu, K, starts,
                                       long_parallel_candidates=True)
     assert_unordered(actual, expected)
+
+
+@pytest.mark.parametrize("k", [256, 512])
+def test_ragged_v2_lengths_offsets_and_ties(k):
+    from lightop.fuse_topk_transform import topk_transform_ragged_v2
+
+    rows, width = 5, 2048
+    scores = torch.randint(-8, 9, (rows, width + 32), device="cuda").float()[:, :width]
+    lengths = torch.tensor([0, 1, k - 1, k + 1, 1537], dtype=torch.int32, device="cuda")
+    starts = torch.tensor([1, 2, 5, 0, 17], dtype=torch.int32, device="cuda")
+    offsets = torch.arange(rows, dtype=torch.int32, device="cuda") * width
+    output = torch.empty((rows, k), dtype=torch.int32, device="cuda")
+    topk_transform_ragged_v2(scores, lengths, out_offsets=offsets, out_indices=output, row_starts=starts)
+    for row, (start, length) in enumerate(zip(starts.tolist(), lengths.tolist())):
+        ids = scores[row, start:start + length].argsort(descending=True, stable=True)[:k].int()
+        expected = torch.full_like(output[row], -1)
+        expected[:ids.numel()] = ids + offsets[row]
+        assert torch.equal(output[row].sort().values, expected.sort().values)
+
+
+@pytest.mark.parametrize("width", [0, 193, 8192, 16384])
+@pytest.mark.parametrize("sort_indices", [False, True])
+def test_adaptive_top256_logical_ids(width, sort_indices):
+    from lightop.attention import adaptive_top256_logical_ids
+    from lightop.fuse_topk_transform import topk_transform_ragged_v2
+
+    torch.manual_seed(2911)
+    rows = 32
+    backing = torch.empty(rows, width + 8, device="cuda", dtype=torch.float32)
+    scores = backing[:, :width]
+    lengths = torch.randint(width + 1, (rows,), device="cuda", dtype=torch.int32)
+    lengths[:5] = torch.tensor([0, 1, 255, 256, 257], device="cuda").clamp_max(width)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = adaptive_top256_logical_ids(scores, lengths, sort_indices=sort_indices)
+    assert actual.dtype == torch.int64
+    for update in range(4):
+        scores.normal_()
+        if update == 1:
+            scores.round_()
+            scores[:, ::5] = -0.0
+        if update == 2:
+            scores.fill_(-torch.inf)
+            scores[:, ::11] = torch.inf
+            scores[:, 1::13] = torch.nan
+        if update == 3:
+            scores.zero_()
+        padded = torch.nn.functional.pad(torch.where(scores == 0, 0., scores),
+                                         (256, 0), value=-torch.inf)
+        picked = lengths.new_empty((rows, 256))
+        topk_transform_ragged_v2(padded, lengths + 256, out_offsets=torch.zeros_like(lengths),
+                                 out_indices=picked)
+        expected = (picked.long() - 256).clamp_min_(-1)
+        graph.replay()
+        if sort_indices:
+            assert torch.equal(actual, expected.sort(dim=1).values)
+        else:
+            assert_unordered(actual, expected)
+    if width:
+        lengths.fill_(width + 1)
+        graph.replay()
+        assert torch.all(actual == -1)

@@ -53,6 +53,34 @@ class SelectedDequantTests(unittest.TestCase):
         self.native.dequantize_k_cache_paged_hcu_counted(cache, ids, out, page_size, fnuz, count)
         return out
 
+    def test_dequant_with_compact_indices(self):
+        from lightop.kvcache.dequantize_k_cache_paged import (
+            dsv4_dequantize_k_cache_paged_indices_out,
+            dsv4_dequantize_k_cache_paged_out,
+        )
+
+        for page_size in (2, 64, 256):
+            cache, physical = make_cache(page_size, exhaustive=True, padding=16)
+            cache = cache[:, 0]
+            for dtype in (torch.int32, torch.int64):
+                ids = torch.tensor([0, -1, physical - 1, physical, 5, 0],
+                                   dtype=dtype, device="cuda")
+                output = torch.empty((len(ids), 1, 512), dtype=torch.bfloat16, device="cuda")
+                reference = torch.empty_like(output)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    compact = dsv4_dequantize_k_cache_paged_indices_out(
+                        cache, ids, output, page_size
+                    )
+                for _ in range(3):
+                    ids.copy_(ids.roll(1))
+                    graph.replay()
+                    dsv4_dequantize_k_cache_paged_out(cache, ids, reference, page_size)
+                    expected = torch.arange(len(ids), dtype=torch.int32, device="cuda")
+                    expected.masked_fill_((ids < 0) | (ids >= physical), -1)
+                    self.assert_bits(output, reference)
+                    self.assertTrue(torch.equal(compact, expected))
+
     def test_exhaustive_fp8_scale_bits(self):
         cache, physical = make_cache(64, exhaustive=True)
         ids = torch.arange(physical, dtype=torch.int32, device="cuda")
@@ -197,3 +225,50 @@ class SelectedDequantTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires a GPU")
+class DecodePhysicalIdsTest(unittest.TestCase):
+    def test_invalid_and_strided(self):
+        from lightop.attention.sparse import physical_ids
+
+        for dtype in (torch.int32, torch.int64):
+            indices = torch.tensor([[-2, -1, 0, 7], [8, 9, 2, 1]], dtype=dtype, device="cuda")
+            for value in (indices, indices.T, indices[:, :0]):
+                expected = torch.where((value >= 0) & (value < 8), value, -1).int()
+                self.assertTrue(torch.equal(physical_ids(value, 8), expected))
+
+
+class X3AttentionRowsTest(unittest.TestCase):
+    def test_address_metadata_and_dequant(self):
+        from lightop.kvcache import x3_dequantize_attention_rows
+        from lightop.kvcache.dequantize_k_cache_paged import dsv4_dequantize_k_cache_paged_indices_out
+
+        cache, _ = make_cache(256, exhaustive=True, padding=3)
+        cache = cache[:, 0]
+        def vector(data, dtype):
+            return torch.tensor(data, device=cache.device, dtype=dtype)
+        positions = vector([10, 3, 256, 0], torch.int64)
+        requests = vector([0, 1, 0, 0], torch.int32)
+        prefixes = vector([11, 2, 999, 1], torch.int32)
+        valid = vector([True, True, True, False], torch.bool)
+        floors = vector([9, 0, 999, 0], torch.int32)
+        selection = vector([[1, 0], [2, -1], [0, 0], [0, 0]], torch.int64)
+        table = vector([[5, -1, 7, 500, 2], [6, 10, 0, 8, 13]], torch.int64)
+        kw = dict(ratio=2, window=3, ring=7, swa_offset=1, main_offset=20,
+                  scratch_offset=52, direct_ring=False, alignment=4)
+        # Row 0 crosses floor 9. Row 1 reads history plus two scratch rows.
+        # A partial trailing block in the table is excluded. Row 2 repeats block 0.
+        physical = vector([
+            [-1, 3, 4, 27, 520, 25, -1, -1],
+            [9, 52, 53, -1, -1, -1, -1, -1],
+            [-1, -1, -1, 25, -1, 25, -1, -1],
+            [-1] * 8,
+        ], torch.int32)
+        kv, compact = x3_dequantize_attention_rows(
+            cache, positions, requests, prefixes, valid, floors, selection, table, **kw,
+        )
+        ref = torch.empty_like(kv)
+        ref_compact = dsv4_dequantize_k_cache_paged_indices_out(cache, physical.flatten(), ref, 256)
+        self.assertTrue(torch.equal(compact, ref_compact.view(4, 1, 8)))
+        self.assertTrue(torch.equal(kv.view(torch.int16), ref.view(torch.int16)))

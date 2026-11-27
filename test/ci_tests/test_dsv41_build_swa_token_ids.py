@@ -17,6 +17,22 @@ def get_op():
     return dsv41_build_swa_token_ids
 
 
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("batch", [0, 1, 2, 17, 129])
+def test_swa_ring_slots(dtype, batch):
+    if not torch.cuda.is_available() or torch.version.hip is None:
+        pytest.skip("requires a HIP GPU")
+    from lightop.attention import swa_ring_slots
+
+    # Take strided views, including negative positions used for masked/idle rows.
+    data = torch.arange(batch * 3, dtype=dtype, device="cuda")
+    requests = data[1::3]
+    positions = (3 - data)[::3]
+    for window in (1, 128, 256):
+        expected = requests * window + positions.remainder(window)
+        assert torch.equal(swa_ring_slots(requests, positions, window), expected)
+
+
 def reference(seq, extend, req, table, mapping, window, total):
     lens = torch.minimum(seq, extend + window - 1).int()
     first = seq - lens
@@ -194,3 +210,40 @@ def test_ring_mapping_invalid_optional_pair():
     table = torch.arange(128, device="cuda", dtype=torch.int32)[None, :]
     with pytest.raises(RuntimeError):
         fill_swa_ring_mapping(mapping, req, req, table, torch.arange(8, device="cuda"))
+
+
+@pytest.mark.parametrize("cp", [2, 8])
+def test_cp_sparse_query_bs2_padding(cp):
+    from lightop.attention.sparse import cp_sparse_query_bs2
+
+    for sizes in ((0, 0), (1, 32), (31196, 1536)):
+        lengths = torch.tensor(sizes, device="cuda", dtype=torch.int32)
+        starts = torch.tensor([0, sizes[0]], device="cuda", dtype=torch.int32)
+        for rank in range(cp):
+            counts = [sum(i % cp == rank for i in range(s, s + n))
+                      for s, n in zip((0, sizes[0]), sizes)]
+            pos = torch.arange(sum(counts) + 3, dtype=torch.int32, device="cuda")
+            physical, real, sanitized = cp_sparse_query_bs2(starts, lengths, pos, cp, rank)
+            assert real.tolist() == counts
+            assert physical.tolist() == [counts[0], counts[1] + 3]
+            assert torch.equal(sanitized[:sum(counts)], pos[:sum(counts)])
+            assert sanitized[sum(counts):].tolist() == [-1] * 3
+
+
+@pytest.mark.parametrize("page,ratio,dtype", [(1, 1, torch.int64), (64, 2, torch.int32)])
+def test_compact_sparse_pages_bs2_strided(page, ratio, dtype):
+    from lightop.attention.sparse import compact_sparse_pages_bs2
+
+    lengths = torch.tensor([0, 1199], dtype=torch.int32, device="cuda")
+    table = torch.arange(2 * 2400, dtype=dtype, device="cuda").reshape(2, -1)[:, ::2]
+    table[1, 2] = -1
+    swa = torch.tensor([0, 17, 35], device="cuda", dtype=torch.int32)
+    n = [1, 1199 // ratio]
+    ids, bases, offsets = compact_sparse_pages_bs2(table, lengths, swa, sum(n), ratio, page)
+    expected = []
+    for i, count in enumerate(n):
+        p = torch.arange(count, device="cuda")
+        expected.append((table[i, p // page].long() * page + p % page).clamp_min(0).int())
+    assert torch.equal(torch.cat(expected), ids)
+    assert bases.tolist() == [0, 1]
+    assert offsets.tolist() == [sum(n), sum(n) + 17]
