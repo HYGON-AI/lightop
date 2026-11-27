@@ -100,5 +100,61 @@ at::Tensor dsv41_pool_pairs_norm(
   return output;
 }
 
+namespace {
+__global__ void index_max4_norm_kernel(const at::BFloat16* input, const at::BFloat16* weight,
+                                       at::BFloat16* output, int rows, float eps) {
+#pragma clang fp contract(off)
+  const int row = blockIdx.x * 8 + threadIdx.y;
+  if (row >= rows) return;
+  const int first = 4 * threadIdx.x;
+  float values[4];
+  float sum = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int col = first + j;
+    const at::BFloat16* x = input + row * 512 + col;
+    float v = static_cast<float>(x[0]);
+#pragma unroll
+    for (int i = 1; i < 4; ++i) {
+      const float a = static_cast<float>(x[i * 128]);
+      if (a > v || (::isnan(a) && !::isnan(v))) v = a;
+    }
+    values[j] = v;
+    sum += v * v;
+  }
+#pragma unroll
+  for (int d = 1; d < 32; d *= 2) sum += __shfl_down(sum, d, 32);
+  const float inv0 = threadIdx.x == 0 ? static_cast<float>(1.0 / ::sqrt(static_cast<double>(sum * (1.0f / 128) + eps))) : 0.0f;
+  const float inv = __shfl(inv0, 0, 32);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    output[row * 128 + first + j] =
+        at::BFloat16((values[j] * inv) * static_cast<float>(weight[first + j]));
+  }
+}
+}
+
+at::Tensor index_max4_norm(const at::Tensor& input, const at::Tensor& weight, double eps) {
+  TORCH_CHECK(input.is_cuda() && input.scalar_type() == at::kBFloat16 &&
+              input.is_contiguous() && input.dim() == 3 && input.size(1) == 4 &&
+              input.size(2) == 128 && input.size(0) <= INT_MAX / 512 && !input.is_neg(),
+              "expected contiguous BF16 [rows, 4, 128]");
+  TORCH_CHECK(weight.device() == input.device() && weight.scalar_type() == at::kBFloat16 &&
+              weight.dim() == 1 && weight.size(0) == 128 && weight.is_contiguous() &&
+              !weight.is_neg() && std::isfinite(eps) && eps > 0,
+              "expected 128 BF16 norm weights and positive epsilon");
+  const c10::cuda::CUDAGuard guard(input.device());
+  const int rows = input.size(0);
+  auto output = at::empty({rows, 128}, input.options());
+  if (rows) {
+    index_max4_norm_kernel<<<(rows + 7) / 8, dim3(32, 8), 0,
+        at::cuda::getCurrentCUDAStream()>>>(
+        input.data_ptr<at::BFloat16>(), weight.data_ptr<at::BFloat16>(),
+        output.data_ptr<at::BFloat16>(), rows, static_cast<float>(eps));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+  return output;
+}
+
 }  // namespace native
 }  // namespace at
