@@ -1677,22 +1677,22 @@ namespace dsv4_dequant_detail {
 
 // Flat physical-token gather. Keep the query/top-k kernels above unchanged.
 // This entry point consumes E4M3FN/OCP bytes, not E4M3FNUZ bytes.
-template <typename index_t, int64_t PageSize, bool VectorIO, typename offset_t>
-__global__ void dsv4_dequantize_k_cache_flat_out_kernel(
-    const uint8_t* __restrict__ cache,
-    const index_t* __restrict__ page_table,
-    uint16_t* __restrict__ out,
-    offset_t num_rows,
-    offset_t num_locations,
-    offset_t page_stride_bytes,
-    offset_t output_stride) {
-  const offset_t row = static_cast<offset_t>(blockIdx.x) * kRowsPerBlock +
-      static_cast<offset_t>(threadIdx.x / kThreadsPerRow);
-  if (row >= num_rows) {
-    return;
+struct Dsv4WindowRows {
+  const int32_t* ring;
+  int64_t ring_rows;
+  int32_t ring_offset;
+  int32_t scratch_start;
+
+  __device__ __forceinline__ int64_t operator[](int64_t row) const {
+    if (row < ring_rows) return static_cast<int64_t>(ring[row]) + ring_offset;
+    return (row - ring_rows) + scratch_start;
   }
-  const int lane = threadIdx.x % kThreadsPerRow;
-  const int64_t location = static_cast<int64_t>(page_table[row]);
+};
+
+template <int64_t PageSize, bool VectorIO, typename offset_t>
+__device__ __forceinline__ void dsv4_dequantize_flat_row(
+    const uint8_t* cache, uint16_t* out, offset_t row, int lane, int64_t location,
+    offset_t num_locations, offset_t page_stride_bytes, offset_t output_stride) {
   const bool valid_location =
       location >= 0 && location < static_cast<int64_t>(num_locations);
   // A masked invalid location must never form an out-of-range source pointer.
@@ -1763,6 +1763,27 @@ __global__ void dsv4_dequantize_k_cache_flat_out_kernel(
       output_lane[2 * i + 1] = static_cast<uint16_t>(output_vec.val[i] >> 16);
     }
   }
+}
+
+template <typename index_t, int64_t PageSize, bool VectorIO, typename offset_t,
+          typename Locations>
+__global__ void dsv4_dequantize_k_cache_flat_out_kernel(
+    const uint8_t* __restrict__ cache,
+    Locations page_table,
+    uint16_t* __restrict__ out,
+    offset_t num_rows,
+    offset_t num_locations,
+    offset_t page_stride_bytes,
+    offset_t output_stride) {
+  const offset_t row = static_cast<offset_t>(blockIdx.x) * kRowsPerBlock +
+      static_cast<offset_t>(threadIdx.x / kThreadsPerRow);
+  if (row >= num_rows) {
+    return;
+  }
+  const int lane = threadIdx.x % kThreadsPerRow;
+  const int64_t location = static_cast<int64_t>(page_table[row]);
+  dsv4_dequantize_flat_row<PageSize, VectorIO>(cache, out, row, lane, location,
+                                             num_locations, page_stride_bytes, output_stride);
 }
 
 template <typename index_t, int64_t PageSize, bool VectorIO, typename offset_t>
@@ -1911,7 +1932,7 @@ void check_dsv4_flat_io(
     const torch::Tensor& page_table,
     const torch::Tensor& out,
     int64_t page_size,
-    bool allow_empty_cache = false) {
+    bool allow_empty_cache = false, bool window = false) {
   const torch::Tensor* tensors[] = {&cache, &page_table, &out};
   for (const auto* tensor : tensors) {
     TORCH_CHECK(
@@ -1939,10 +1960,14 @@ void check_dsv4_flat_io(
        page_table.scalar_type() == at::ScalarType::Long) &&
           page_table.dim() == 1 && page_table.is_contiguous(),
       "DSV4 flat dequant: contiguous int32/int64 page_table[N] required");
-  const int64_t num_rows = page_table.size(0);
+  TORCH_CHECK(out.dim() == 3, "DSV4 flat dequant: expected a 3D output");
+  const int64_t num_rows = out.size(0);
+  TORCH_CHECK(window ? (page_table.scalar_type() == at::kInt && page_table.size(0) <= num_rows)
+                     : page_table.size(0) == num_rows,
+              "DSV4 flat dequant: invalid page table for output size");
   TORCH_CHECK(
       out.scalar_type() == at::ScalarType::BFloat16 && out.dim() == 3 &&
-          out.size(0) == num_rows && out.size(1) == 1 &&
+          out.size(1) == 1 &&
           out.size(2) == kDsv4HeadDim && out.stride(2) == 1 &&
           out.stride(0) >= 0 &&
           (num_rows <= 1 || out.stride(0) >= kDsv4HeadDim),
@@ -1956,7 +1981,7 @@ void check_dsv4_flat_io(
   const int64_t output_elements = num_rows == 0 ? 0 : dsv4_flat_checked_add(
       dsv4_flat_checked_multiply(num_rows - 1, out.stride(0)), kDsv4HeadDim);
   const auto cache_range = dsv4_flat_byte_range(cache, cache_elements);
-  const auto index_range = dsv4_flat_byte_range(page_table, num_rows);
+  const auto index_range = dsv4_flat_byte_range(page_table, page_table.size(0));
   const auto output_range = dsv4_flat_byte_range(out, output_elements);
   TORCH_CHECK(
       !dsv4_flat_ranges_overlap(output_range, cache_range) &&
@@ -1968,13 +1993,115 @@ void check_dsv4_flat_io(
       "DSV4 flat dequant: scalar tensor pointer alignment required");
 }
 
+struct X3IndexView {
+  const void* data;
+  bool wide;
+
+  __device__ __forceinline__ int64_t get(int64_t i) const {
+    return wide ? static_cast<const int64_t*>(data)[i]
+                : static_cast<const int32_t*>(data)[i];
+  }
+};
+
+struct X3AttentionRows {
+  X3IndexView positions, requests, prefixes, floors, selection, table;
+  const bool* valid;
+  int32_t* compact;
+  uint32_t width, window, ratio, selection_width;
+  int64_t table_rows, table_width, ring, swa_offset, main_offset, scratch_offset, capacity;
+  bool direct_ring;
+
+  __device__ __forceinline__ int32_t resolve(uint32_t row, uint32_t col) const {
+    int64_t location = -1;
+    if (valid[row]) {
+      const int64_t req = requests.get(row);
+      if (col < window) {
+        const int64_t pos = positions.get(row);
+        const int64_t logical = pos - (window - 1 - col);
+        if (logical >= 0 && (!floors.data || logical >= floors.get(row))) {
+          if (!direct_ring && logical >= prefixes.get(row)) {
+            location = scratch_offset + row - (window - 1 - col);
+          } else {
+            const int64_t index = (ring & (ring - 1)) == 0
+                ? (logical & (ring - 1)) : (logical % ring);
+            location = swa_offset + req * ring + index;
+          }
+        }
+      } else if (selection_width && req >= 0 && req < table_rows) {
+        const uint32_t main_col = col - window;
+        const uint32_t block_col = ratio == 4 ? main_col >> 2 : main_col / ratio;
+        if (block_col < selection_width) {
+          const int64_t block = selection.get(static_cast<int64_t>(row) * selection_width + block_col);
+          if (block >= 0 && block < table_width / ratio) {
+            const uint32_t offset = ratio == 4 ? (main_col & 3) : main_col % ratio;
+            const int64_t slot = table.get(req * table_width + block * ratio + offset);
+            if (slot >= 0) location = slot + main_offset;
+          }
+        }
+      }
+    }
+    // TokenFlow stores physical addresses in an int32 tensor before dequantization.
+    return static_cast<int32_t>(location);
+  }
+
+  __device__ __forceinline__ int64_t operator[](uint32_t flat) const {
+    const int32_t physical = resolve(flat / width, flat % width);
+    if (threadIdx.x % kThreadsPerRow == 0) {
+      compact[flat] = physical >= 0 && physical < capacity ? static_cast<int32_t>(flat) : -1;
+    }
+    return physical;
+  }
+};
+
+// Consecutive lanes resolve consecutive selected IDs before consuming the larger KV records.
+template <uint32_t Tile, bool VectorIO, typename Offset>
+__global__ void x3_dequantize_attention_tile(const uint8_t* cache, X3AttentionRows address,
+    uint16_t* out, Offset capacity, Offset stride) {
+  constexpr uint32_t tile = Tile;
+  __shared__ int32_t sources[tile];
+  const uint32_t query = blockIdx.y;
+  const uint32_t start = blockIdx.x * tile;
+  if (threadIdx.x < tile) {
+    const uint32_t col = start + threadIdx.x;
+    const int32_t physical = col < address.width ? address.resolve(query, col) : -1;
+    sources[threadIdx.x] = physical;
+    if (col < address.width) {
+      const uint32_t flat = query * address.width + col;
+      address.compact[flat] = physical >= 0 && physical < address.capacity ? static_cast<int32_t>(flat) : -1;
+    }
+  }
+  __syncthreads();
+  const uint32_t group = threadIdx.x / kThreadsPerRow;
+  const int lane = threadIdx.x % kThreadsPerRow;
+  for (uint32_t i = group; i < tile && start + i < address.width; i += kRowsPerBlock) {
+    const Offset flat = static_cast<Offset>(query) * address.width + start + i;
+    dsv4_dequantize_flat_row<256, VectorIO>(cache, out, flat, lane, sources[i],
+                                           capacity, stride, static_cast<Offset>(kDsv4HeadDim));
+  }
+}
+
+template <typename Index>
+struct Dsv4SparseRows {
+  const Index* ids;
+  int* compact;
+  int64_t capacity;
+
+  __device__ __forceinline__ int64_t operator[](int64_t row) const {
+    const int64_t location = ids[row];
+    if (threadIdx.x % kThreadsPerRow == 0)
+      compact[row] = location >= 0 && location < capacity ? static_cast<int>(row) : -1;
+    return location;
+  }
+};
+
+template <bool Window = false, bool Sparse = false>
 void launch(
     const torch::Tensor& cache_u8,
     const torch::Tensor& page_table,
     const torch::Tensor& out,
-    int64_t page_size) {
-  check_dsv4_flat_io(cache_u8, page_table, out, page_size);
-  const int64_t num_rows = page_table.size(0);
+    int64_t page_size, int32_t ring_offset = 0, int32_t scratch_start = 0, int* compact = nullptr) {
+  check_dsv4_flat_io(cache_u8, page_table, out, page_size, false, Window);
+  const int64_t num_rows = out.size(0);
   if (num_rows == 0) {
     return;
   }
@@ -2003,13 +2130,23 @@ void launch(
       page_stride_bytes % 32 == 0 &&
       reinterpret_cast<uintptr_t>(out.data_ptr()) % 32 == 0 &&
       (num_rows == 1 || out.stride(0) % (32 / sizeof(uint16_t)) == 0);
+  const auto locations = [&](auto* indices) {
+    if constexpr (Window) {
+      return Dsv4WindowRows{indices, page_table.size(0), ring_offset, scratch_start};
+    } else if constexpr (Sparse) {
+      using Index = std::remove_pointer_t<decltype(indices)>;
+      return Dsv4SparseRows<Index>{indices, compact, num_locations};
+    } else {
+      return indices;
+    }
+  };
 #define DSV4_LAUNCH_FLAT(                                                     \
     index_t, page_constant, vector_constant, offset_t)                        \
   dsv4_dequantize_k_cache_flat_out_kernel<                                    \
       index_t, page_constant, vector_constant, offset_t>                      \
       <<<grid, block, 0, stream>>>(                                           \
           cache_u8.data_ptr<uint8_t>(),                                      \
-          page_table.data_ptr<index_t>(),                                    \
+          locations(page_table.data_ptr<index_t>()),                                    \
           reinterpret_cast<uint16_t*>(out.data_ptr()),                        \
           static_cast<offset_t>(num_rows),                                   \
           static_cast<offset_t>(num_locations),                              \
@@ -2035,7 +2172,7 @@ void launch(
     } else {
       DSV4_DISPATCH_FLAT(int32_t, false, int64_t);
     }
-  } else {
+  } else if constexpr (!Window) {
     if (use_32bit_offsets && vector_io) {
       DSV4_DISPATCH_FLAT(int64_t, true, uint32_t);
     } else if (use_32bit_offsets) {
@@ -2163,6 +2300,107 @@ void launch_counted(
 
 }  // namespace dsv4_dequant_detail
 
+std::tuple<Tensor, Tensor> x3_dequantize_attention_rows(
+    const Tensor& cache, const Tensor& positions, const Tensor& requests,
+    const Tensor& prefixes, const Tensor& valid, const std::optional<Tensor>& floors,
+    const std::optional<Tensor>& selection, const Tensor& table,
+    int64_t ratio, int64_t window, int64_t ring, int64_t swa_offset, int64_t main_offset,
+    int64_t scratch_offset, bool direct_ring, int64_t alignment) {
+  using namespace dsv4_dequant_detail;
+  TORCH_CHECK(positions.dim() == 1 && cache.is_cuda() && cache.dim() == 2,
+              "expected GPU pages and a positions vector");
+  const int64_t rows = positions.size(0);
+  auto index_view = [&](const Tensor& t, int ndim) -> X3IndexView {
+    TORCH_CHECK(t.device() == cache.device() && t.is_contiguous() && t.dim() == ndim &&
+                (t.scalar_type() == kInt || t.scalar_type() == kLong),
+                "expected a contiguous int32/int64 index tensor on the cache device");
+    return {t.data_ptr(), t.scalar_type() == kLong};
+  };
+  auto vector_view = [&](const Tensor& t) {
+    auto view = index_view(t, 1);
+    TORCH_CHECK(t.size(0) == rows, "metadata and query row counts disagree");
+    return view;
+  };
+  const auto p = vector_view(positions), r = vector_view(requests), prefix = vector_view(prefixes);
+  const X3IndexView empty{nullptr, false};
+  const auto floor = floors ? vector_view(*floors) : empty;
+  const auto selected = selection ? index_view(*selection, 2) : empty;
+  const auto slots = index_view(table, 2);
+  TORCH_CHECK(!selection || selection->size(0) == rows, "selection row count mismatch");
+  TORCH_CHECK(valid.device() == cache.device() && valid.scalar_type() == kBool &&
+              valid.is_contiguous() && valid.dim() == 1 && valid.size(0) == rows,
+              "expected a contiguous boolean mask per query row");
+  const int64_t nsel = selection ? selection->size(1) : 0;
+  TORCH_CHECK(window >= 0 && ring > 0 && alignment > 0 && ratio >= 0 && (!nsel || ratio > 0),
+              "invalid X3 window, ring, ratio, or alignment");
+  const auto columns = dsv4_flat_checked_add(window, dsv4_flat_checked_multiply(nsel, ratio));
+  const auto width = dsv4_flat_checked_multiply(columns / alignment + (columns % alignment != 0), alignment);
+  const auto n = dsv4_flat_checked_multiply(rows, width);
+  constexpr auto int_max = std::numeric_limits<int32_t>::max();
+  TORCH_CHECK(n <= int_max && width <= int_max && ratio <= int_max,
+              "X3 compact index or width exceeds int32");
+  const at::cuda::OptionalCUDAGuard guard(cache.device());
+  auto kv = at::empty({n, 1, kDsv4HeadDim}, cache.options().dtype(kBFloat16));
+  auto compact = at::empty({rows, 1, width}, cache.options().dtype(kInt));
+  check_dsv4_flat_io(cache, compact.view({n}), kv, 256, false, false);
+  if (n == 0) return {kv, compact};
+  const int64_t capacity = dsv4_flat_checked_multiply(cache.size(0), 256);
+  X3AttentionRows address{p, r, prefix, floor, selected, slots, valid.data_ptr<bool>(),
+                          compact.data_ptr<int32_t>(), static_cast<uint32_t>(width),
+                          static_cast<uint32_t>(window), static_cast<uint32_t>(ratio),
+                          static_cast<uint32_t>(nsel), table.size(0), table.size(1),
+                          ring, swa_offset, main_offset, scratch_offset, capacity, direct_ring};
+  const dim3 grid((n + kRowsPerBlock - 1) / kRowsPerBlock);
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  auto launch_x3 = [&](auto off, auto vector_io) {
+    using Offset = decltype(off);
+    auto tile_launch = [&](auto tile) {
+      constexpr uint32_t cols = decltype(tile)::value;
+      x3_dequantize_attention_tile<cols, decltype(vector_io)::value, Offset>
+          <<<dim3((width + cols - 1) / cols, rows), kThreadsPerBlock, 0, stream>>>(
+              cache.data_ptr<uint8_t>(), address, reinterpret_cast<uint16_t*>(kv.data_ptr()),
+              static_cast<Offset>(capacity), static_cast<Offset>(cache.size(1)));
+    };
+    if (rows >= 8 && rows <= 65535) {
+      if (rows < 72) tile_launch(std::integral_constant<uint32_t,32>{});
+      else tile_launch(std::integral_constant<uint32_t,64>{});
+      return;
+    }
+    dsv4_dequantize_k_cache_flat_out_kernel<int32_t, 256, decltype(vector_io)::value, Offset>
+        <<<grid, kThreadsPerBlock, 0, stream>>>(
+            cache.data_ptr<uint8_t>(), address, reinterpret_cast<uint16_t*>(kv.data_ptr()),
+            static_cast<Offset>(n), static_cast<Offset>(capacity),
+            static_cast<Offset>(cache.size(1)), static_cast<Offset>(kDsv4HeadDim));
+  };
+  const bool vector_io = reinterpret_cast<uintptr_t>(cache.data_ptr()) % 32 == 0 && cache.size(1) % 32 == 0;
+  if (cache.numel() <= std::numeric_limits<uint32_t>::max() &&
+      kv.numel() <= std::numeric_limits<uint32_t>::max()) {
+    if (vector_io) launch_x3(uint32_t{}, std::true_type{});
+    else launch_x3(uint32_t{}, std::false_type{});
+  } else {
+    if (vector_io) launch_x3(int64_t{}, std::true_type{});
+    else launch_x3(int64_t{}, std::false_type{});
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {kv, compact};
+}
+
+
+torch::Tensor dsv4_dequantize_k_cache_paged_indices_out(
+    const torch::Tensor& cache, const torch::Tensor& ids, const torch::Tensor& out,
+    int64_t page_size) {
+  TORCH_CHECK(ids.numel() <= std::numeric_limits<int>::max(), "sparse row count exceeds int32");
+  auto compact = torch::empty({ids.numel()}, ids.options().dtype(at::kInt));
+  dsv4_dequant_detail::launch<false, true>(cache, ids, out, page_size, 0, 0, compact.data_ptr<int>());
+  return compact;
+}
+
+void dsv4_dequantize_k_cache_window_out(
+    const torch::Tensor& cache, const torch::Tensor& ring, const torch::Tensor& out,
+    int64_t page_size, int32_t ring_offset, int32_t scratch_start) {
+  dsv4_dequant_detail::launch<true>(cache, ring, out, page_size, ring_offset, scratch_start);
+}
+
 void dsv4_dequantize_k_cache_paged_out(
     const torch::Tensor& cache_u8,
     const torch::Tensor& page_table,
@@ -2175,6 +2413,233 @@ void dsv4_dequantize_k_cache_paged_out(
   } else {
     dsv4_dequant_detail::launch(cache_u8, page_table, out, page_size);
   }
+}
+
+namespace {
+
+template <typename index_t, bool Wire = false>
+__global__ void dsv4_store_masked_fp8_rows_kernel(
+    const uint16_t* __restrict__ src, uint8_t* __restrict__ cache,
+    const index_t* __restrict__ slots, const bool* __restrict__ valid,
+    const int rows, const int64_t capacity, const int64_t page_stride,
+    const int64_t src_stride) {
+  const int row = blockIdx.x * 4 + threadIdx.x / 64;
+  if (row >= rows || (!Wire && !valid[row])) return;
+  const int64_t slot = Wire ? row : slots[row];
+  if (slot < 0 || slot >= capacity) return;
+  const int lane = threadIdx.x % 64;
+  const int in_page = slot % 256;
+  auto* page = cache + (slot / 256) * page_stride;
+  auto* payload = page + in_page * kDsv4TokenDataBytes;
+  auto* scales = page + 256 * kDsv4TokenDataBytes + in_page * kDsv4ScaleBytesPerToken;
+  if constexpr (Wire) {
+    payload = cache + int64_t(row) * kDsv4TokenDataBytes;
+    scales = cache + int64_t(rows) * kDsv4TokenDataBytes + row * kDsv4ScaleBytesPerToken;
+  }
+  const auto in = *reinterpret_cast<const uint4*>(src + row * src_stride + lane * 8);
+  if (lane >= 56) {
+    *reinterpret_cast<uint4*>(payload + kDsv4NopeDim + (lane - 56) * 16) = in;
+    return;
+  }
+  const auto* words = reinterpret_cast<const uint16_t*>(&in);
+  float values[8];
+  float peak = 1e-4f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    values[i] = __uint_as_float(uint32_t(words[i]) << 16);
+    peak = fmaxf(peak, fabsf(values[i]));
+  }
+#pragma unroll
+  for (int i = 4; i; i >>= 1)
+    peak = fmaxf(peak, __shfl_xor(peak, i, 8));
+  const uint32_t bits = __float_as_uint(peak / 224.0f);
+  const uint32_t scale = (bits >> 23) + ((bits & 0x7fffff) != 0);
+  const float inv = __uint_as_float((254u - scale) << 23);
+  uint64_t packed = 0;
+#pragma unroll
+  for (int i = 0; i < 8; i += 2) {
+    const unsigned lo = words[i];
+    const unsigned hi = words[i+1];
+    const unsigned e0 = (lo >> 7) & 255;
+    const unsigned e1 = (hi >> 7) & 255;
+    const int a = int(e0) - int(scale) + 7;
+    const int b = int(e1) - int(scale) + 7;
+    unsigned pair;
+    if (a <= 0 || b <= 0 || e0 == 255 || e1 == 255 || scale >= 254) {
+      const float x = fmaxf(fminf(values[i] * inv, 224.0f), -224.0f);
+      const float y = fmaxf(fminf(values[i+1] * inv, 224.0f), -224.0f);
+      pair = __hip_fp8x2_e4m3{make_float2(x,y)}.__x;
+    } else {
+      const unsigned m0 = lo & 127;
+      const unsigned m1 = hi & 127;
+      const unsigned p0 = (a << 3) + ((m0 + 7 + ((m0 >> 4) & 1)) >> 4);
+      const unsigned p1 = (b << 3) + ((m1 + 7 + ((m1 >> 4) & 1)) >> 4);
+      pair = ((lo >> 8) & 128) | (p0 > 118 ? 118u : p0)
+             | ((hi & 0x8000) | ((p1 > 118 ? 118u : p1) << 8));
+    }
+    packed |= uint64_t(pair) << (8*i);
+  }
+  *reinterpret_cast<uint64_t*>(payload + lane * 8) = packed;
+  if (lane % 8 == 0) scales[lane / 8] = static_cast<uint8_t>(scale);
+  if (lane == 0) scales[7] = 0;
+}
+
+}
+
+void dsv4_store_masked_fp8_rows(const torch::Tensor& src, const torch::Tensor& cache,
+                                const torch::Tensor& slots, const torch::Tensor& valid) {
+  TORCH_CHECK(src.is_cuda() && src.device() == cache.device() && src.device() == slots.device()
+              && src.device() == valid.device(), "expected tensors on one GPU");
+  TORCH_CHECK(src.scalar_type() == at::kBFloat16 && src.dim() == 2 && src.size(1) == kDsv4HeadDim
+              && src.stride(1) == 1 && src.stride(0) >= kDsv4HeadDim && src.stride(0) % 8 == 0
+              && reinterpret_cast<uintptr_t>(src.data_ptr()) % 16 == 0, "invalid BF16 KV rows");
+  TORCH_CHECK(cache.scalar_type() == at::kByte && cache.dim() == 2 && cache.is_contiguous()
+              && cache.size(1) == 149760 && reinterpret_cast<uintptr_t>(cache.data_ptr()) % 16 == 0,
+              "expected aligned V4 FP8 pages of 256 rows");
+  TORCH_CHECK(slots.dim() == 1 && valid.dim() == 1 && slots.is_contiguous() && valid.is_contiguous()
+              && slots.numel() == src.size(0) && valid.numel() == src.size(0) && valid.scalar_type() == at::kBool
+              && (slots.scalar_type() == at::kInt || slots.scalar_type() == at::kLong),
+              "invalid slot or validity vectors");
+  TORCH_CHECK(src.size(0) <= std::numeric_limits<int>::max() - 3, "too many rows");
+  if (src.size(0) == 0) return;
+  const at::cuda::OptionalCUDAGuard guard(src.device());
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  const auto launch = [&](auto* locations) {
+    using index_t = std::remove_pointer_t<decltype(locations)>;
+    dsv4_store_masked_fp8_rows_kernel<index_t><<<(src.size(0)+3)/4,256,0,stream>>>(
+        reinterpret_cast<const uint16_t*>(src.data_ptr()), cache.data_ptr<uint8_t>(),
+        locations, valid.data_ptr<bool>(), src.size(0), cache.size(0) * 256, cache.size(1), src.stride(0));
+  };
+  if (slots.scalar_type() == at::kLong) launch(slots.data_ptr<int64_t>());
+  else launch(slots.data_ptr<int32_t>());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+namespace {
+
+template <bool Scatter, typename index_t>
+__global__ void dsv4_cp_commit_mirror_kernel(
+    const uint8_t* __restrict__ wire, uint8_t* __restrict__ cache,
+    uint16_t* __restrict__ out, int local_rows, int ranks,
+    int64_t start, int64_t page_stride, const index_t* slots, const bool* valid, int64_t capacity) {
+  const int source = blockIdx.x * 4 + threadIdx.x / 64;
+  if (source >= ranks * local_rows) return;
+  const int rank = source / local_rows;
+  const int local = source % local_rows;
+  const int row = local * ranks + rank;
+  const int lane = threadIdx.x % 64;
+  const uint8_t* packet = wire + int64_t(rank) * local_rows * 584;
+  const uint8_t* data = packet + int64_t(local) * 576;
+  const uint8_t* scales = packet + int64_t(local_rows) * 576 + local * 8;
+  const int64_t slot = Scatter ? slots[row] : start + row;
+  const bool write = !valid || valid[row];
+  if constexpr (Scatter) {
+    if (!write || slot < 0 || slot >= capacity) return;
+  }
+  uint8_t* page = cache + (slot / 256) * page_stride;
+  uint8_t* payload = page + (slot % 256) * 576;
+  uint8_t* dst_scales = page + 256 * 576 + (slot % 256) * 8;
+  if constexpr (!Scatter) {
+    if (!write) {
+      data = payload;
+      scales = dst_scales;
+    }
+  }
+  auto* bf = Scatter ? nullptr : out + int64_t(row) * 512 + lane * 8;
+  if (write && lane == 0)
+    *reinterpret_cast<uint64_t*>(dst_scales) = *reinterpret_cast<const uint64_t*>(scales);
+  if (lane >= 56) {
+    const int offset = 448 + (lane - 56) * 16;
+    const uint4 rope = *reinterpret_cast<const uint4*>(data + offset);
+    if (write) *reinterpret_cast<uint4*>(payload + offset) = rope;
+    if constexpr (!Scatter) *reinterpret_cast<uint4*>(bf) = rope;
+    return;
+  }
+  const uint64_t bits = *reinterpret_cast<const uint64_t*>(data + lane * 8);
+  if (write) *reinterpret_cast<uint64_t*>(payload + lane * 8) = bits;
+  if constexpr (Scatter) return;
+  const float scale = dsv4_ue8m0_to_float(scales[lane / 8]);
+  Dsv4Vector<uint32_t, 4> values;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    values.val[i] = dsv4_flat_scaled_pair_to_bf16_rne(
+        uint8_t(bits >> (16 * i)), uint8_t(bits >> (16 * i + 8)), scale);
+  }
+  *reinterpret_cast<Dsv4Vector<uint32_t, 4>*>(bf) = values;
+}
+
+}
+
+void dsv4_pack_cp_kv_out(const torch::Tensor& src, const torch::Tensor& packet) {
+  TORCH_CHECK(src.is_cuda() && src.scalar_type() == at::kBFloat16 && src.dim() == 2 &&
+              src.size(1) == 512 && src.stride(1) == 1 && src.stride(0) >= 512 &&
+              src.stride(0) % 8 == 0 && uintptr_t(src.data_ptr()) % 16 == 0,
+              "expected aligned BF16 [rows,512] input");
+  TORCH_CHECK(src.size(0) > 0 && src.size(0) % 2 == 0 && src.size(0) <= INT_MAX / 584 &&
+              packet.device() == src.device() && packet.scalar_type() == at::kByte &&
+              packet.is_contiguous() && packet.dim() == 1 && packet.numel() == src.size(0) * 584 &&
+              uintptr_t(packet.data_ptr()) % 16 == 0, "invalid CP packet");
+  at::cuda::OptionalCUDAGuard guard(src.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  dsv4_store_masked_fp8_rows_kernel<int32_t, true><<<(src.size(0)+3)/4,256,0,stream>>>(
+      reinterpret_cast<const uint16_t*>(src.data_ptr()), packet.data_ptr<uint8_t>(),
+      nullptr, nullptr, src.size(0), src.size(0), 0, src.stride(0));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void dsv4_commit_cp_kv_out(const torch::Tensor& wire, const torch::Tensor& cache,
+                           int64_t start, const torch::Tensor& out,
+                           const c10::optional<torch::Tensor>& valid) {
+  TORCH_CHECK(wire.is_cuda() && wire.scalar_type() == at::kByte && wire.dim() == 2 &&
+              wire.is_contiguous() && wire.size(0) > 0 && wire.size(1) > 0 &&
+              wire.size(1) % 584 == 0 && wire.size(1) % 16 == 0 &&
+              wire.numel() / 584 <= INT_MAX - 3 && uintptr_t(wire.data_ptr()) % 16 == 0,
+              "expected aligned per-rank FP8 wire packets");
+  const auto rows = wire.numel() / 584;
+  TORCH_CHECK(cache.device() == wire.device() && cache.scalar_type() == at::kByte &&
+              cache.dim() == 2 && cache.is_contiguous() && cache.size(1) == 149760 &&
+              uintptr_t(cache.data_ptr()) % 16 == 0 && start >= 0 &&
+              start <= cache.size(0) * 256 - rows, "invalid FP8 scratch range");
+  TORCH_CHECK(out.device() == wire.device() && out.scalar_type() == at::kBFloat16 &&
+              out.dim() == 2 && out.size(0) == rows && out.size(1) == 512 &&
+              out.is_contiguous() && uintptr_t(out.data_ptr()) % 16 == 0,
+              "expected aligned contiguous BF16 workspace");
+  at::cuda::OptionalCUDAGuard guard(wire.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  TORCH_CHECK(!valid || (valid->device() == wire.device() && valid->scalar_type() == at::kBool &&
+              valid->dim() == 1 && valid->numel() == rows && valid->is_contiguous()), "invalid CP mask");
+  dsv4_cp_commit_mirror_kernel<false, int32_t><<<(rows+3)/4,256,0,stream>>>(
+      wire.data_ptr<uint8_t>(), cache.data_ptr<uint8_t>(),
+      reinterpret_cast<uint16_t*>(out.data_ptr()), wire.size(1) / 584,
+      wire.size(0), start, cache.size(1), nullptr, valid ? valid->data_ptr<bool>() : nullptr, cache.size(0)*256);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void dsv4_scatter_cp_kv_out(const torch::Tensor& wire, const torch::Tensor& cache,
+                            const torch::Tensor& slots, const torch::Tensor& valid) {
+  TORCH_CHECK(wire.is_cuda() && wire.scalar_type() == at::kByte && wire.dim() == 2 &&
+              wire.is_contiguous() && wire.size(0) > 0 && wire.size(1) > 0 &&
+              wire.size(1) % 1168 == 0 && wire.numel()/584 <= INT_MAX-3 &&
+              uintptr_t(wire.data_ptr()) % 16 == 0, "invalid CP wire packets");
+  const auto rows = wire.numel()/584;
+  TORCH_CHECK(cache.device() == wire.device() && cache.scalar_type() == at::kByte &&
+              cache.dim() == 2 && cache.is_contiguous() && cache.size(1) == 149760 &&
+              uintptr_t(cache.data_ptr()) % 16 == 0, "invalid FP8 cache");
+  TORCH_CHECK(slots.device() == wire.device() && valid.device() == wire.device() &&
+              slots.dim() == 1 && valid.dim() == 1 && slots.numel() == rows && valid.numel() == rows &&
+              slots.is_contiguous() && valid.is_contiguous() && valid.scalar_type() == at::kBool &&
+              (slots.scalar_type() == at::kInt || slots.scalar_type() == at::kLong), "invalid CP destinations");
+  at::cuda::OptionalCUDAGuard guard(wire.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  auto launch = [&](auto* indices) {
+    using index_t = std::remove_pointer_t<decltype(indices)>;
+    dsv4_cp_commit_mirror_kernel<true, index_t><<<(rows+3)/4,256,0,stream>>>(
+        wire.data_ptr<uint8_t>(), cache.data_ptr<uint8_t>(), nullptr, wire.size(1)/584,
+        wire.size(0), 0, cache.size(1), indices, valid.data_ptr<bool>(), cache.size(0)*256);
+  };
+  if (slots.scalar_type() == at::kLong) launch(slots.data_ptr<int64_t>());
+  else launch(slots.data_ptr<int32_t>());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 }  // namespace native
