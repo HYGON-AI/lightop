@@ -145,6 +145,18 @@ def paged_mqa_logits(
     )
 
 
+def ordered_mqa_logits_bf16(q, k, weights, lengths, width, *, slots=None, blocks=None):
+    """Score BF16 index keys using ordered FP32 dot and 32-head reductions.
+
+    Optional int32 slots map logical positions to physical keys independently
+    per query. Optional sorted logical block IDs select groups of eight keys.
+    Invalid positions are filled with negative infinity.
+    """
+    from .. import op
+
+    return op.ordered_mqa_logits_bf16(q, k, weights, lengths, width, slots, blocks)
+
+
 def paged_mqa_logits_fp4(q, q_sf, kv_cache, weights, context_lens, block_table,
                          schedule_meta=None, max_context_len=None,
                          table_block_size=64, out=None, rows_per_request=1):
@@ -252,6 +264,20 @@ def dsv41_select_candidate_blocks(logits, seq_lens, topk_blocks, block_size=8):
     return out_mask, out_block_ids
 
 
+def adaptive_top256_logical_ids(scores, lengths, *, sort_indices=False):
+    """Return Top256 logical positions, optionally in ascending position order, with -1 for padding."""
+    from .. import op
+
+    return op.adaptive_top256_logical_ids(scores, lengths, sort_indices)
+
+
+def ordered_top256_logical_ids(selected, prefix=0):
+    """Return ascending int64 logical IDs, with virtual prefix IDs mapped to -1."""
+    from .. import op
+
+    return op.ordered_top256_logical_ids(selected, prefix)
+
+
 def dsv41_ragged_topk_postprocess(scores, selected, offsets, slots, out_pages,
                                   out_raw=None, mask_scores=False):
     """Filter/sort ragged selections and write physical and optional raw IDs.
@@ -330,6 +356,9 @@ __all__ = [
     "dsv41_pair_partners",
     "dsv41_build_swa_token_ids",
     "dsv41_remap_indices_to_staging",
+    "adaptive_top256_logical_ids",
+    "ordered_top256_logical_ids",
+    "ordered_mqa_logits_bf16",
     "dsv41_ragged_topk_postprocess",
     "page_mqa_logits_sparse_mask",
 ]
@@ -801,3 +830,69 @@ def paged_mqa_topk_sampled_int8(q, kv, weights, lengths, block_table,
         q, kv, weights, lengths, block_table, page_table_1,
         cu_seqlens_q, max_context_len,
     )
+
+
+def sampled_fp4_mqa_top512_plan(width, dense_rows):
+    sample_cols = ((width + 63) // 64 + 3) // 4 * 4
+    bytes_per_row = sample_cols * 4 + 2048 * 8 + 512 * 4 + 256
+    half_budget = max(1, dense_rows * width * 4 // 2)
+    sample_rows = max(1, min(8192, half_budget // bytes_per_row))
+    fallback_rows = max(1, dense_rows // 2)
+    return sample_rows, fallback_rows
+
+
+def sampled_fp4_mqa_top512(q, k, k_scale, weights, starts, ends, width, *, fallback_rows=None):
+    from .. import op
+    from ..fuse_topk_transform import topk_transform_ragged_v2
+
+    stride = 64
+    sample_width = ((width + stride - 1) // stride + 3) // 4 * 4
+    sample_starts = (starts + stride - 1) // stride
+    sample_ends = (ends + stride - 1) // stride
+    sample_scores = fp8_fp4_mqa_logits(
+        (q, None), (k[::stride].contiguous(), k_scale[::stride].contiguous()),
+        weights, sample_starts, sample_ends, False, sample_width,
+    )
+    rank = min(16, sample_width)
+    thresholds = sample_scores.topk(rank, dim=1).values[:, -1].contiguous()
+    retry_mask = torch.empty_like(starts, dtype=torch.bool)
+    indices, counts = op.fp4_mqa_emit_top512(
+        q, k, k_scale, weights, starts, ends, thresholds, width, retry_mask,
+    )
+    retry = torch.nonzero(retry_mask, as_tuple=True)[0]
+    if fallback_rows is None:
+        fallback_rows = max(1, retry.numel())
+    if fallback_rows < 1:
+        raise ValueError("fallback_rows must be positive")
+    for start in range(0, retry.numel(), fallback_rows):
+        rows = retry[start : start + fallback_rows]
+        retry_starts = starts.index_select(0, rows)
+        retry_ends = ends.index_select(0, rows)
+        logits = fp8_fp4_mqa_logits(
+            (q.index_select(0, rows), None), (k, k_scale),
+            weights.index_select(0, rows), retry_starts, retry_ends, False, width,
+        )
+        selected = torch.empty((rows.numel(), 512), device=q.device, dtype=torch.int32)
+        topk_transform_ragged_v2(
+            logits, retry_ends - retry_starts, out_offsets=retry_starts, out_indices=selected,
+        )
+        indices.index_copy_(0, rows, selected)
+        del logits
+    return indices, sample_scores, counts
+
+
+__all__.append("sampled_fp4_mqa_top512")
+
+
+def flat_paged_mqa_top256_int8(query, kv_cache, weights, positions, requests, valid, table, width):
+    """Compute sorted logical Top256 over X3's full visible ratio-4 sequence.
+
+    kv_cache accepts (signed INT8 keys [slots,128], FP32 scales [slots]) with
+    independent row strides, or the packed signed INT8 tensor [slots,132].
+    """
+    from .flat_index import select_flat_int8
+
+    return select_flat_int8(query, kv_cache, weights, positions, requests, valid, table, width)
+
+
+__all__.append("flat_paged_mqa_top256_int8")

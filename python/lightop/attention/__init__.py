@@ -12,6 +12,7 @@ from ..minimax_qk_norm_rope import minimax_qk_norm_rope, supports_minimax_qk_nor
 from ..dsv4_prefill import dsv41_rope_fake_quant_store
 from .mhc import mhc_repeat_cp_sglang, supports_mhc_repeat_cp_sglang
 from .mqa import (
+    flat_paged_mqa_top256_int8,
     fp8_fp4_paged_sparse_mqa_logits,
     prefill_sparse_mqa_fused,
     sparse_fp8_fp4_paged_mqa_logits,
@@ -21,9 +22,11 @@ from .mqa import (
     get_paged_sparse_mqa_logits_metadata,
     mqa_logits,
     mqa_logits_topk_sampled_int8,
+    sampled_fp4_mqa_top512,
     paged_mqa_logits,
     paged_mqa_logits_persisten,
     paged_mqa_topk_sampled_int8,
+    ordered_mqa_logits_bf16,
     paged_mqa_logits_fp4,
     paged_mqa_logits_route_lens,
     page_mqa_logits_sparse_mask,
@@ -32,6 +35,8 @@ from .mqa import (
     dsv41_pair_partners,
     dsv41_build_swa_token_ids,
     dsv41_remap_indices_to_staging,
+    adaptive_top256_logical_ids,
+    ordered_top256_logical_ids,
     dsv41_ragged_topk_postprocess,
 )
 from .qkv import (
@@ -110,8 +115,10 @@ __all__ = [
     "mimo_v2_split_rope_vscale_kv_store",
     "mqa_logits",
     "mqa_logits_topk_sampled_int8",
+    "sampled_fp4_mqa_top512",
     "paged_mqa_logits",
     "paged_mqa_logits_persisten",
+    "ordered_mqa_logits_bf16",
     "paged_mqa_logits_fp4",
     "paged_mqa_logits_route_lens",
     "dsv41_candidate_block_table",
@@ -119,6 +126,8 @@ __all__ = [
     "dsv41_pair_partners",
     "dsv41_build_swa_token_ids",
     "dsv41_remap_indices_to_staging",
+    "adaptive_top256_logical_ids",
+    "ordered_top256_logical_ids",
     "dsv41_ragged_topk_postprocess",
     "dsv41_rope_fake_quant_store",
     "page_mqa_logits_sparse_mask",
@@ -138,7 +147,10 @@ __all__ = [
 
 # Older runtime op wheels may predate these optional, unrelated helpers.
 from .. import op as _attention_native
-for _helper in ("dsv41_build_swa_token_ids", "dsv41_remap_indices_to_staging", "dsv41_ragged_topk_postprocess"):
+if hasattr(_attention_native, "swa_ring_slots"):
+    swa_ring_slots = _attention_native.swa_ring_slots
+    __all__.append("swa_ring_slots")
+for _helper in ("adaptive_top256_logical_ids", "ordered_top256_logical_ids", "ordered_mqa_logits_bf16", "dsv41_build_swa_token_ids", "dsv41_remap_indices_to_staging", "dsv41_ragged_topk_postprocess"):
     if not hasattr(_attention_native, _helper):
         globals().pop(_helper, None)
         __all__ = [name for name in __all__ if name != _helper]
@@ -159,3 +171,5 @@ for _name in ('spark_mla_rope_cat_store', 'indexer_q_rope_hadamard_quant', 'mla_
     if hasattr(_qkv, _name):
         globals()[_name] = getattr(_qkv, _name)
         __all__.append(_name)
+
+__all__.append("flat_paged_mqa_top256_int8")
