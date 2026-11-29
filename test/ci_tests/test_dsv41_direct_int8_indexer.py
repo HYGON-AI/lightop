@@ -15,6 +15,14 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or not torch.versi
                               reason="requires HIP")
 
 
+def score_paged_int8(q, cache, weights, lengths, table, width,
+                     table_block_size=64, candidate_blocks=None, clean_logits=True):
+    from lightop import op
+    return op._indexer_logits_paged_int8(
+        q, cache, weights, lengths, table, width,
+        table_block_size, candidate_blocks, 8, clean_logits,
+    )
+
 def reference_prep(q, freqs, positions, ratio=1):
     values = q.cpu().float()
     f = freqs.cpu()[positions.cpu().long() & ~(ratio - 1)]
@@ -173,6 +181,36 @@ def test_gather_vector_boundaries_and_alignment_fallback(rows, index_dtype, page
     assert torch.equal(cache, source.view_as(cache))
 
 
+@pytest.mark.parametrize("heads",[16,32,64])
+@pytest.mark.parametrize("mode",["dense","physical8","sparse"])
+@pytest.mark.parametrize("storage_page",[32,64,96])
+def test_paged_integer_dot_and_masks(heads,mode,storage_page):
+    k,scale,cache=packed_cache(page_size=storage_page)
+    rows=7;width=259 if mode=="dense" else 40
+    q=torch.randint(-127,128,(rows,1,heads,128),device="cuda",dtype=torch.int8)
+    weights=torch.randn(rows,heads,device="cuda")*.001
+    table=torch.tensor([3,1,5,2,6],device="cuda",dtype=torch.int32)[None].expand(rows,-1)
+    lens=torch.tensor([0,1,7,8,15,137,259],device="cuda",dtype=torch.int32)
+    candidates=None;table_block=64
+    if mode=="physical8":
+        table=table*8+1;table_block=8;lens=lens.clamp_max(width)
+    if mode=="sparse":
+        candidates=torch.tensor([0,3,8,16,-1],device="cuda",dtype=torch.int32)[None].expand(rows,-1)
+    actual=score_paged_int8(q,cache,weights,lens,table,width,table_block,candidates)
+    expected=torch.full((rows,width),-torch.inf,dtype=torch.float32)
+    keys=k.cpu().int();queries=q[:,0].cpu().int();w=weights.cpu();s=scale.cpu()
+    for row in range(rows):
+        for column in range(width):
+            logical=column if candidates is None else int(candidates[row,column//8])*8+column%8
+            if not 0<=logical<int(lens[row]) or logical//table_block>=table.shape[1]:continue
+            physical=int(table[row,logical//table_block])*table_block+logical%table_block
+            if not 0<=physical<keys.shape[0]:continue
+            dots=queries[row] @ keys[physical]
+            expected[row,column]=(dots.float().clamp_min(0)*w[row]).sum()*s[physical]
+    assert torch.equal(torch.isneginf(actual).cpu(),torch.isneginf(expected))
+    torch.testing.assert_close(actual.cpu(),expected,rtol=2e-5,atol=2e-4)
+
+
 @pytest.mark.parametrize("rows",[1,17,1025])
 def test_prefill_query_uses_same_int8_contract(rows):
     from lightop.attention import dsv41_indexer_rope_int8
@@ -245,6 +283,164 @@ def test_short_prefill_int8_query_candidate_and_page_contract(rows, pattern, rat
     assert torch.equal(out[8].long(), physical_pages)
 
 
+@pytest.mark.parametrize("heads", [16, 32, 64])
+def test_paged_repeated_multi_tile_visibility(heads):
+    """Repeated full/tail pages exercise LDS reuse across tiles and waves."""
+    k, scales, cache = packed_cache(pages=20)
+    rows, width = 24, 1025
+    q = torch.randint(-127, 128, (rows, 1, heads, 128), device="cuda", dtype=torch.int8)
+    weights = torch.randn(rows, heads, device="cuda") * .001
+    table = torch.randint(0, 20, (rows, 17), device="cuda", dtype=torch.int32)
+    lengths = torch.tensor([0,1,15,16,31,32,63,64,65,127,128,129,
+                            255,256,257,511,512,513,767,768,769,1023,1024,1025],
+                           device="cuda", dtype=torch.int32)
+    cols = torch.arange(width, device="cuda")
+    slots = table[:, cols // 64].long() * 64 + cols % 64
+    # INT8 products and their 128-term integer sums are exactly representable
+    # in FP32; disable reduced-mantissa matrix modes for this independent oracle.
+    old_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        dots = torch.bmm(q[:, 0].float(), k[slots].float().transpose(1, 2))
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = old_tf32
+    expected = (dots.clamp_min(0) * weights[:, :, None]).sum(1) * scales[slots]
+    expected.masked_fill_(cols[None, :] >= lengths[:, None], -torch.inf)
+    for _ in range(20):
+        actual = score_paged_int8(q, cache, weights, lengths, table, width)
+        torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-4)
+
+
+@pytest.mark.parametrize("width", [128, 1048576])
+def test_graph_replay_updates_operands(width):
+    k,s,cache=packed_cache()
+    q=torch.randint(-127,128,(4,1,32,128),device="cuda",dtype=torch.int8)
+    w=torch.rand(4,32,device="cuda")
+    lens=torch.full((4,),128,device="cuda",dtype=torch.int32)
+    table=torch.tensor([[2,3]],device="cuda",dtype=torch.int32).expand(4,-1)
+    table=torch.nn.functional.pad(table,(0,(width+63)//64-2),value=-1)
+    stream=torch.cuda.Stream();stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        score_paged_int8(q,cache,w,lens,table,width)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph=torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph,stream=stream):
+        actual=score_paged_int8(q,cache,w,lens,table,width)
+    q.zero_()
+    for length in [7,0,128]:
+        lens.fill_(length);graph.replay();torch.cuda.synchronize()
+        assert torch.equal(actual[:,:length],torch.zeros_like(actual[:,:length]))
+        assert torch.isneginf(actual[:,length:]).all()
+
+
+def test_candidate_output_columns_are_not_logical_positions():
+    """Repeated candidates remain valid even beyond the context-length column."""
+    k,s,cache=packed_cache()
+    q=torch.ones((1,1,32,128),device="cuda",dtype=torch.int8)
+    w=torch.ones((1,32),device="cuda")
+    lens=torch.tensor([8],device="cuda",dtype=torch.int32)
+    table=torch.tensor([[0]],device="cuda",dtype=torch.int32)
+    candidates=torch.zeros((1,128),device="cuda",dtype=torch.int32)
+    actual=score_paged_int8(q,cache,w,lens,table,1024,64,candidates)
+    expected=(k[:8].int().sum(-1).clamp_min(0)*32).float()*s[:8]
+    torch.testing.assert_close(actual,expected.repeat(128).view(1,-1),rtol=2e-5,atol=2e-4)
+
+
+@pytest.mark.parametrize("heads", [16, 32, 64])
+def test_live_grid_long_walk_and_graph_lengths(heads):
+    """Many live iterations and 1M graph shape; independent INT8 sum oracle."""
+    k,scale,cache=packed_cache()
+    rows,width=7,1048576
+    q=torch.ones((rows,1,heads,128),device="cuda",dtype=torch.int8)
+    weights=torch.ones((rows,heads),device="cuda")
+    table=(torch.arange(width//64,device="cuda",dtype=torch.int32)%7)[None,:].expand(rows,-1)
+    sizes=[0,1,511,512,16385,65537,196609]
+    lens=torch.tensor(sizes,device="cuda",dtype=torch.int32)
+    def score(clean=False):
+        return score_paged_int8(q,cache,weights,lens,table,width,clean_logits=clean)
+    stream=torch.cuda.Stream();stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):score()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph=torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph,stream=stream):actual=score()
+    graph.replay();torch.cuda.synchronize()
+    integer_dot=k.int().sum(-1).clamp_min(0)*heads
+    per_slot=integer_dot.float()*scale
+    for row,length in enumerate(sizes):
+        expected=per_slot[torch.arange(length,device="cuda")%(7*64)]
+        torch.testing.assert_close(actual[row,:length],expected,rtol=2e-5,atol=2e-4)
+    # A later replay changes both visibility and Q without recapture.
+    q.zero_();lens.fill_(65537);graph.replay();torch.cuda.synchronize()
+    assert torch.equal(actual[:,:65537],torch.zeros_like(actual[:,:65537]))
+    cleaned=score(True)
+    assert torch.isneginf(cleaned[:,65537:]).all()
+
+
+@pytest.mark.parametrize("rows", [1, 2, 4, 6, 8, 12, 16, 24, 48, 96])
+def test_dense_row_traversal_preserves_row_pages_and_tails(rows):
+    """CTA traversal preserves per-row paged scoring bitwise on visible keys.
+
+    Exercise both shared and differing page tables, invalid pages, page/tile
+    boundaries, a long device-side walk and updated graph operands. A separate
+    integer-dot oracle samples columns across the full walk.
+    """
+    from lightop.attention import paged_mqa_logits
+
+    torch.manual_seed(4289 + rows)
+    keys, scales, cache = packed_cache(pages=13)
+    width = 65542
+    q = torch.randint(-127, 128, (rows, 1, 32, 128), device="cuda", dtype=torch.int8)
+    weights = torch.randn(rows, 32, device="cuda") * .001
+    table = torch.randint(-1, 13, (rows, (width + 63)//64), device="cuda", dtype=torch.int32)
+    for row in range(1, rows, 4):
+        table[row].copy_(table[row - 1])
+    edges = [0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129,
+             255, 256, 257, 511, 512, 513, 1023, 1024, 1025,
+             32767, 32768, 32769, 65537]
+    lengths = torch.tensor([edges[i % len(edges)] for i in range(rows)],
+                           device="cuda", dtype=torch.int32)
+
+    def score(clean):
+        return paged_mqa_logits(q, cache.view(torch.int8), weights, lengths,
+                                table, None, width, clean_logits=clean)
+
+    staged = score(True)
+    direct = score(False)
+    columns = torch.arange(width, device="cuda")
+    visible = columns[None] < lengths[:, None]
+    torch.testing.assert_close(direct[visible], staged[visible], rtol=0, atol=0)
+
+    positions = torch.tensor([0, 1, 15, 16, 31, 32, 63, 64, 65, 127, 128,
+                              255, 511, 512, 1023, 32767, 32768, 65536],
+                             device="cuda", dtype=torch.int64)
+    physical_pages = table[:, positions//64].long()
+    slots = physical_pages.clamp_min(0)*64 + positions%64
+    old_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        dots = torch.bmm(q[:, 0].float(), keys[slots].float().transpose(1, 2))
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = old_tf32
+    expected = (dots.clamp_min(0)*weights[:, :, None]).sum(1)*scales[slots]
+    expected.masked_fill_((positions[None] >= lengths[:, None]) | (physical_pages < 0), -torch.inf)
+    sampled = direct[:, positions]
+    # Only the prefix promised by clean_logits=False is inspected.
+    live = positions[None] < lengths[:, None]
+    torch.testing.assert_close(sampled[live], expected[live], rtol=2e-5, atol=2e-4)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        replayed = score(False)
+    torch.cuda.current_stream().wait_stream(stream)
+    q.zero_()
+    lengths.fill_(513)
+    graph.replay()
+    expected_zero = score(True)
+    torch.testing.assert_close(replayed[:, :513], expected_zero[:, :513], rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("prefill_output", [True, False])
 def test_existing_dense_int8_mqa_output_stride(prefill_output):
     from lightop.attention import mqa_logits
@@ -264,3 +460,43 @@ def test_existing_dense_int8_mqa_output_stride(prefill_output):
         n=int(lens[row]);dots=q[row].cpu().int() @ k[:n].cpu().int().T
         expected[row,:n]=(dots.float().clamp_min(0)*w[row].cpu()[:,None]).sum(0)*s[:n].cpu()
     torch.testing.assert_close(out.cpu(),expected,rtol=2e-5,atol=2e-4)
+
+
+@pytest.mark.parametrize("operand", ["q", "cache"])
+def test_paged_rejects_misaligned_contiguous_storage(operand):
+
+    _, _, cache = packed_cache()
+    q = torch.ones((1, 1, 32, 128), device="cuda", dtype=torch.int8)
+    original = q if operand == "q" else cache
+    storage = torch.empty(original.numel() + 1, device="cuda", dtype=original.dtype)
+    misaligned = storage[1:].view_as(original)
+    misaligned.copy_(original)
+    assert misaligned.is_contiguous() and misaligned.data_ptr() % 16 == 1
+    if operand == "q":
+        q = misaligned
+    else:
+        cache = misaligned
+    with pytest.raises(RuntimeError, match="16-byte aligned"):
+        score_paged_int8(
+            q, cache, torch.ones(1, 32, device="cuda"),
+            torch.tensor([64], device="cuda", dtype=torch.int32),
+            torch.tensor([[1]], device="cuda", dtype=torch.int32), 64,
+        )
+
+
+@pytest.mark.parametrize("clean", [False, True])
+def test_existing_public_paged_dense_int8_dispatch(clean):
+    """Full scoring and source layers retain the original public dense API."""
+    from lightop.attention import paged_mqa_logits
+    _, _, cache = packed_cache()
+    q = torch.ones((3, 1, 32, 128), device="cuda", dtype=torch.int8)
+    weights = torch.ones(3, 32, device="cuda")
+    lengths = torch.tensor([0, 65, 259], device="cuda", dtype=torch.int32)
+    table = torch.tensor([[2, 1, 4, 0, 3]], device="cuda", dtype=torch.int32).expand(3, -1)
+    actual = paged_mqa_logits(q, cache.view(torch.int8), weights, lengths, table, None, 259,
+                             clean_logits=clean)
+    expected = score_paged_int8(q, cache, weights, lengths, table, 259)
+    for row, length in enumerate([0, 65, 259]):
+        torch.testing.assert_close(actual[row, :length], expected[row, :length], rtol=0, atol=0)
+        if clean:
+            assert torch.isneginf(actual[row, length:]).all()
