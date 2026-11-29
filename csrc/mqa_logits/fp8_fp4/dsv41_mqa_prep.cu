@@ -88,6 +88,35 @@ __global__ void indexed_rope_int8_kernel(
     }
 }
 
+// Eight lanes copy one aligned 128-byte key with dwordx4 transport. A block
+// handles 32 rows instead of four; this amortizes CTA scheduling for long
+// Prefill gathers. Retain the original byte path for small or unaligned input.
+template <bool Vectorized>
+__global__ void indexer_gather_keys_int8_kernel(
+    const uint8_t* cache, const void* slots, bool wide, int8_t* output,
+    float* scales, int64_t rows, int64_t pages, int page_size, int64_t stride) {
+    constexpr int LanesPerRow = Vectorized ? 8 : 64;
+    constexpr int RowsPerBlock = 256 / LanesPerRow;
+    const int64_t row = int64_t(blockIdx.x) * RowsPerBlock + threadIdx.x / LanesPerRow;
+    if (row >= rows) return;
+    const int lane = threadIdx.x % LanesPerRow;
+    const int64_t slot = index_value(slots, wide, row);
+    const bool valid = slot >= 0 && slot < pages * page_size;
+    const uint8_t* page = valid ? cache + (slot / page_size) * stride : cache;
+    if constexpr (Vectorized) {
+        uint4 value = {};
+        if (valid)
+            value = *reinterpret_cast<const uint4*>(page + (slot % page_size) * 128 + lane * 16);
+        *reinterpret_cast<uint4*>(output + row * 128 + lane * 16) = value;
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 2; ++j)
+            output[row * 128 + lane + j * 64] = valid ? reinterpret_cast<const int8_t*>(page)[(slot % page_size) * 128 + lane + j * 64] : 0;
+    }
+    if (lane == 0)
+        scales[row] = valid ? reinterpret_cast<const float*>(page + page_size * 128)[slot % page_size] : 0.f;
+}
+
 __global__ void query_lens_kernel(
     const int32_t* starts, const int32_t* lengths, int32_t* out,
     int64_t batch, int64_t cp_size, int64_t cp_rank) {
@@ -350,4 +379,34 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> dsv41_indexer_rope_int8(
     return {payload, scales, weights};
 }
 
+std::tuple<torch::Tensor, torch::Tensor> dsv41_gather_index_k_int8(
+    const torch::Tensor& cache, const torch::Tensor& slots, int64_t page_size) {
+    TORCH_CHECK(page_size > 0 && page_size <= INT_MAX / 132 && cache.is_cuda() &&
+                cache.dim() == 2 && cache.is_contiguous() && cache.size(1) == page_size * 132 &&
+                (cache.scalar_type() == at::kByte || cache.scalar_type() == at::kChar),
+                "cache must be contiguous page-planar INT8+FP32 scales");
+    TORCH_CHECK(slots.device() == cache.device() && slots.dim() == 1 && slots.is_contiguous() &&
+                (slots.scalar_type() == at::kInt || slots.scalar_type() == at::kLong),
+                "slots must be contiguous int32/int64 on the cache device");
+    const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(cache.device());
+    auto payload = torch::empty({slots.numel(), 128}, cache.options().dtype(at::kChar));
+    auto scales = torch::empty({slots.numel()}, cache.options().dtype(at::kFloat));
+    if (slots.numel()) {
+        const auto launch = [&](auto vectorized) {
+            constexpr bool Vectorized = decltype(vectorized)::value;
+            constexpr int RowsPerBlock = Vectorized ? 32 : 4;
+            indexer_gather_keys_int8_kernel<Vectorized>
+                <<<(slots.numel() + RowsPerBlock - 1) / RowsPerBlock, 256, 0, at::hip::getCurrentHIPStream()>>>(
+                    reinterpret_cast<const uint8_t*>(cache.data_ptr()), slots.data_ptr(), slots.scalar_type() == at::kLong,
+                    payload.data_ptr<int8_t>(), scales.data_ptr<float>(), slots.numel(), cache.size(0), page_size, cache.stride(0));
+        };
+        if (slots.numel() >= 32 &&
+            (reinterpret_cast<uintptr_t>(cache.data_ptr()) & 15) == 0 && (cache.stride(0) & 15) == 0)
+            launch(std::true_type{});
+        else
+            launch(std::false_type{});
+        TORCH_CHECK(hipGetLastError() == hipSuccess, "INT8 index-K gather launch failed");
+    }
+    return {payload, scales};
+}
 }  // namespace lightop::fp4_mqa

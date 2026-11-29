@@ -45,4 +45,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> dsv41_indexer_rope_int8(
     int64_t page_size = 64, int64_t ratio = 1,
     const std::optional<torch::Tensor>& norm_weight = std::nullopt, double epsilon = 1e-6);
 
+std::tuple<torch::Tensor, torch::Tensor> dsv41_gather_index_k_int8(
+    const torch::Tensor& cache, const torch::Tensor& slots, int64_t page_size);
+
 }  // namespace lightop::fp4_mqa

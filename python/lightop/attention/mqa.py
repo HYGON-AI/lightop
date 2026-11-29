@@ -8,6 +8,7 @@ from functools import lru_cache
 
 import torch
 from .. import op
+from ..kvcache.native import dsv41_gather_index_k_int8
 
 from ..gemmopt import (
     fp8_fp4_mqa_logits,
@@ -343,6 +344,7 @@ def dsv41_pair_partners(kv, score, req, pos, pad, state, ring_size):
 
 
 __all__ = [
+    "dsv41_gather_index_k_int8",
     "dsv41_indexer_rope_int8",
     "fp8_fp4_mqa_logits",
     "get_paged_mqa_logits_metadata",
