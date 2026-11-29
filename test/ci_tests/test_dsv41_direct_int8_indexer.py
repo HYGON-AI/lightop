@@ -171,3 +171,75 @@ def test_gather_vector_boundaries_and_alignment_fallback(rows, index_dtype, page
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     torch.testing.assert_close(actual_scale, expected_scale, rtol=0, atol=0)
     assert torch.equal(cache, source.view_as(cache))
+
+
+@pytest.mark.parametrize("rows",[1,17,1025])
+def test_prefill_query_uses_same_int8_contract(rows):
+    from lightop.attention import dsv41_indexer_rope_int8
+    from lightop.attention.mqa import prepare_prefill_sparse_query
+    q,f,p,w=operands(rows,32)
+    a=dsv41_indexer_rope_int8(q,f,p,w,.173)
+    b=prepare_prefill_sparse_query(q,w,f,p,64,.173,2,2048,native_int8=True)
+    for actual,expected in zip(b[:3],a):
+        torch.testing.assert_close(actual.reshape_as(expected),expected,rtol=0,atol=0)
+    torch.testing.assert_close(b[3],((p+1)//2).int(),rtol=0,atol=0)
+
+
+@pytest.mark.parametrize("rows", [1, 4, 16, 31, 32, 33, 64])
+@pytest.mark.parametrize("pattern", ["varied", "unordered", "duplicate", "invalid"])
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_short_prefill_int8_query_candidate_and_page_contract(rows, pattern, ratio):
+    """Short preparation must retain every ID, certificate and physical page.
+
+    R31/R32/R33 pin the short-row boundary and R64 the generic fallback.
+    Unsorted/duplicate/invalid inputs pin the existing sorting protocol
+    independently of the scoring or TopK kernel.
+    """
+    from lightop import op
+
+    context = 32768
+    q, small_freq, _, raw = operands(rows, 32)
+    q[0].zero_()
+    positions = torch.arange(context*ratio-rows, context*ratio,
+                             device="cuda", dtype=torch.int64)
+    frequencies = torch.ones(context*ratio, 32, device="cuda", dtype=torch.complex64)
+    frequencies[positions] = small_freq[:rows]
+    last = (((positions+1)//ratio-1)//8).cpu().tolist()
+    source = torch.stack([
+        torch.cat((torch.randperm(n, device="cuda")[:2047],
+                   torch.tensor([n], device="cuda"))).sort().values.int()
+        for n in last
+    ])
+    if pattern == "duplicate":
+        source[:, 1] = source[:, 0]
+    if pattern == "invalid":
+        source[:, :4] = torch.tensor([-1, -17, 2147483647, 1000000], device="cuda")
+    if pattern != "varied":
+        source = source[:, torch.randperm(2048, device="cuda")].contiguous()
+    physical_pages = torch.randperm(context//64, device="cuda").long()+3
+    logical = torch.arange(context*ratio, device="cuda")
+    mapping = (physical_pages[logical//(64*ratio)]*(64*ratio)+logical%(64*ratio))
+    mapping = torch.stack((mapping+64*ratio, mapping)).to(torch.int64 if ratio == 2 else torch.int32)
+    request = torch.tensor([1], device="cuda", dtype=torch.int64)
+    flags = torch.full((rows,), -77, device="cuda", dtype=torch.int32)
+    out = op.prefill_sparse_native_prepare_query(
+        q, raw, frequencies, positions, 64, .173, ratio, 2048, True,
+        source, mapping, request, context, 64, flags, 8, True)
+    payload, scale = reference_prep(q, frequencies, positions)
+    torch.testing.assert_close(out[0].view_as(payload), payload, rtol=0, atol=0)
+    torch.testing.assert_close(out[1].view_as(scale), scale, rtol=1e-7, atol=0)
+    torch.testing.assert_close(out[2], (raw*.173).float()*scale, rtol=1e-7, atol=0)
+    lengths = ((positions+1)//ratio).int()
+    kept = ((lengths+7)//8).clamp_max(2048)
+    valid = torch.where(lengths>0, 8*(kept-1)+(lengths-1)%8+1, 0)
+    assert torch.equal(out[3], lengths) and torch.equal(out[4], valid)
+    assert torch.equal(out[5], torch.arange(rows, device="cuda", dtype=torch.int32)//2)
+    assert not out[6].any()
+    expected = source.cpu().long()
+    expected[expected<0] = 2147483647
+    expected = expected.sort(-1).values.int()
+    assert torch.equal(out[7].cpu(), expected)
+    unique = [int(len([v for v in row if v!=2147483647]) ==
+                  len(set(v for v in row if v!=2147483647))) for row in expected.tolist()]
+    assert torch.equal(flags.cpu(), torch.tensor(unique, dtype=torch.int32))
+    assert torch.equal(out[8].long(), physical_pages)

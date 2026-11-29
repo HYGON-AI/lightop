@@ -484,27 +484,28 @@ def _prefill_sparse_query_lanes(q):
 
 
 def prepare_prefill_sparse_query(q, raw_weights, freqs_cis, positions, rope_dim,
-                                weight_scale, compress_ratio, width, *, query_tile=None, num_warps=4):
+                                weight_scale, compress_ratio, width, *, query_tile=None, num_warps=4, native_int8=False):
     """Native RoPE/FP4 packing, BF16 weight scaling and per-row metadata."""
     if not supports_prefill_sparse_fusion(q):
         raise ValueError("native sparse fusion requires gfx92a, gfx936 or gfx938")
     if query_tile is not None and query_tile not in (1, 2, 4, 8, 16, 32):
         raise ValueError("query_tile must be a power of two <=32")
-    return tuple(_native_prefill_fusion_backend().prefill_sparse_native_prepare_query(
+    return tuple((op if native_int8 else _native_prefill_fusion_backend()).prefill_sparse_native_prepare_query(
         q, raw_weights, freqs_cis, positions, rope_dim, weight_scale,
         compress_ratio, width, True,
-        None, None, None, 0, 64, None, _prefill_sparse_query_lanes(q)))
+        None, None, None, 0, 64, None, _prefill_sparse_query_lanes(q),
+        *([True] if native_int8 else [])))
 
 
 def _prepare_prefill_sparse_request(q, raw_weights, freqs_cis, positions, rope_dim,
                                    weight_scale, compress_ratio, width, source,
-                                   req_to_token, request_id, context_len, page_size, row_flags=None):
+                                   req_to_token, request_id, context_len, page_size, row_flags=None, native_int8=False):
     """Native combined Q/weights/row/candidate/page preparation for H=32."""
-    return tuple(_native_prefill_fusion_backend().prefill_sparse_native_prepare_query(
+    return tuple((op if native_int8 else _native_prefill_fusion_backend()).prefill_sparse_native_prepare_query(
         q, raw_weights, freqs_cis, positions, rope_dim, weight_scale,
         compress_ratio, width, True, source,
         req_to_token, request_id, context_len, page_size, row_flags,
-        _prefill_sparse_query_lanes(q)))
+        _prefill_sparse_query_lanes(q), *([True] if native_int8 else [])))
 
 
 def prepare_prefill_sparse_candidates(source, width, req_to_token, request_id,

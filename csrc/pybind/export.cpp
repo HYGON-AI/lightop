@@ -155,7 +155,11 @@ void bind_prefill_sparse_fusion(pybind11::module_& m) {
 #endif
   m.attr("PREFILL_SPARSE_SORT_ABI") = 1;
   m.attr("PREFILL_SPARSE_FUSION_ABI")=1;
-  m.def("prefill_sparse_native_prepare_query", &prefill_sparse_native_prepare_query);
+  m.def("prefill_sparse_native_prepare_query", &prefill_sparse_native_prepare_query,
+        py::arg("q"), py::arg("raw"), py::arg("frequencies"), py::arg("positions"),
+        py::arg("rope"), py::arg("weight_scale"), py::arg("ratio"), py::arg("width"), py::arg("fast"),
+        py::arg("source"), py::arg("request_map"), py::arg("request_id"), py::arg("context"),
+        py::arg("page"), py::arg("flags"), py::arg("lanes"), py::arg("native_int8") = false);
   m.def("prefill_sparse_native_prepare_candidates", &prefill_sparse_native_prepare_candidates);
   m.def("prefill_sparse_native_finalize", &prefill_sparse_native_finalize);
   m.def("prefill_sparse_sort_candidates", &prefill_sparse_sort_candidates);
