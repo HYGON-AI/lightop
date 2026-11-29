@@ -643,6 +643,24 @@ def hipblaslt_w8a8_channelwise_gemm_kme(
             b, a, scale_b, scale_a, out_dtype, n, m, k, b.shape[0] if b.dim() == 3 else 1, 'TN', bias)
     return True, res
 
+def _blockwise_gemm_torch(a, b, scale_a, scale_b, out_dtype, m, n, k,
+                          block_size, bias=None):
+    """hipBLASLt 不可用时的参考实现：fp32 反量化 + matmul（原来 gfx936/946 分支的代码）。
+
+    输出形状统一成 (1, m, n)，与 C++ 侧 hipblaslt_gemm_blockwise 的返回值一致
+    （原先 gfx936 返回 2D、gfx946 返回 3D，调用方得靠 reshape 兜着）。
+    """
+    block_width = 128 if block_size == BlockSize.block_128x128 else 64
+    k_blocks = torch.arange(k, device=a.device) // block_width
+    n_blocks = torch.arange(n, device=a.device) // block_width
+    res = (a.float() * scale_a[..., k_blocks]) @ (
+        b.float() * scale_b[..., k_blocks, :][..., n_blocks])
+    res = res.reshape(-1, m, n)
+    if bias is not None:
+        res = res + bias.reshape(-1, 1, n).float()
+    return True, res.to(out_dtype)
+
+
 def hipblaslt_w8a8_blockwise_gemm(
         a : torch.Tensor,
         b : torch.Tensor,
@@ -663,28 +681,38 @@ def hipblaslt_w8a8_blockwise_gemm(
     assert a.shape[-1] == b.shape[-2]
 
 
-    arch = torch.cuda.get_device_properties(a.device).gcnArchName.split(":", 1)[0]
-    if arch in ("gfx936", "gfx946"):
-        block_width = 128 if block_size == BlockSize.block_128x128 else 64
-        k_blocks = torch.arange(k, device=a.device) // block_width
-        n_blocks = torch.arange(n, device=a.device) // block_width
-        res = (a.float() * scale_a[..., k_blocks]) @ (
-            b.float() * scale_b[..., k_blocks, :][..., n_blocks]
-        )
-        if arch == "gfx946":
-            res = res.reshape(-1, m, n)
-            if bias is not None:
-                bias = bias.reshape(-1, 1, n)
-        if bias is not None:
-            res = res + bias.float()
-        return True, res.to(out_dtype)
+    # 938 / 946 与其它 arch 一致：优先走 hipBLASLt blockwise（原来这两个 arch 被
+    # 硬门禁挡在外面、直接走 torch 反量化）。
+    #
+    # C++ 侧只支持 batch==1 / 纯 fp8-e4m3 / NN（见 blaslt_w8a8_gemm_v2.hpp 的 TORCH_CHECK）。
+    # 注意：0174e8c 之前的 wheel，C++ 在参数不合法时只打印一行日志就继续、返回未初始化的
+    # bf16，并不会抛异常 —— 那种情况下 try/except 是兜不住的。所以这里先在 Python 侧
+    # 按同一组约束挡一道，任何 wheel 版本都不会走到"静默算错"。
+    batch = b.shape[0] if b.dim() == 3 else 1
+    if (batch != 1 or transpose_flag != "NN"
+            or a.dtype is not torch.float8_e4m3fn
+            or b.dtype is not torch.float8_e4m3fn):
+        logger.debug(
+            "hipblaslt_w8a8_blockwise_gemm: 超出 hipBLASLt 支持范围"
+            "(batch=%s, transpose=%s, a=%s, b=%s)，走 torch 实现",
+            batch, transpose_flag, a.dtype, b.dtype)
+        return _blockwise_gemm_torch(
+            a, b, scale_a, scale_b, out_dtype, m, n, k, block_size, bias)
 
-    res = torch.ops.lmslim.hipblaslt_gemm_blockwise(
-            b, a, scale_b, scale_a,
-            out_dtype,
-            n, m, k, b.shape[0] if b.dim() == 3 else 1,
-            transpose_flag, block_size, bias)
-    return True, res
+    try:
+        res = torch.ops.lmslim.hipblaslt_gemm_blockwise(
+                b, a, scale_b, scale_a,
+                out_dtype,
+                n, m, k, batch,
+                transpose_flag, block_size, bias)
+        return True, res
+    except Exception as exc:  # noqa: BLE001 - 底层是第三方库，异常类型不稳定
+        logger.warning(
+            "hipblaslt_w8a8_blockwise_gemm: hipBLASLt 不可用"
+            "(m=%s, n=%s, k=%s, out_dtype=%s, block=%s)，回退 torch 实现: %s",
+            m, n, k, out_dtype, int(block_size), exc)
+        return _blockwise_gemm_torch(
+            a, b, scale_a, scale_b, out_dtype, m, n, k, block_size, bias)
 
 def blaslt_w8a8_fp16_gemm_wrapper(a : torch.Tensor,
         b : torch.Tensor,
