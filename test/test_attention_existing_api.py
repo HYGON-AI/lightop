@@ -83,11 +83,21 @@ ADDITIONAL_ATTENTION_APIS = [
     "mqa_logits_topk_sampled_int8",
     "topk_transform_1024",
     "topk_transform_ragged_v2",
+    "adaptive_top256_logical_ids",
+    "fused_infer_attention",
+    "gather_paged_index_rows",
+    "minimax31_project_qkv",
+    "minimax_qk_norm_rope_fp8_cache",
+    "ordered_mqa_logits_bf16",
+    "ordered_top256_logical_ids",
+    "x3_filter_paged_top256",
+    "x3_paged_mqa_logits_int8",
 ]
 
 DIRECT_INT8_INDEXER_APIS = [
     "dsv41_indexer_rope_int8",
     "dsv41_gather_index_k_int8",
+    "sparse_paged_mqa_logits",
 ]
 
 

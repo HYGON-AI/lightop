@@ -17,11 +17,14 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or not torch.versi
 
 def score_paged_int8(q, cache, weights, lengths, table, width,
                      table_block_size=64, candidate_blocks=None, clean_logits=True):
-    from lightop import op
-    return op._indexer_logits_paged_int8(
+    from lightop.attention import sparse_paged_mqa_logits
+    return sparse_paged_mqa_logits(
         q, cache, weights, lengths, table, width,
-        table_block_size, candidate_blocks, 8, clean_logits,
+        is_prefill=candidate_blocks is not None,
+        table_block_size=table_block_size, candidate_blocks=candidate_blocks,
+        clean_logits=clean_logits,
     )
+
 
 def reference_prep(q, freqs, positions, ratio=1):
     values = q.cpu().float()
@@ -441,6 +444,41 @@ def test_dense_row_traversal_preserves_row_pages_and_tails(rows):
     torch.testing.assert_close(replayed[:, :513], expected_zero[:, :513], rtol=0, atol=0)
 
 
+def test_sparse_prefill_ragged_mapping_and_topk():
+    from lightop.attention import prefill_sparse_mqa_fused
+    q,f,p,w=operands(3,32)
+    # Two ragged requests, ratio two, different physical page order.
+    contexts=[1021,845];counts=[2,1];ratio=2
+    p=torch.tensor([2039,2041,1689],device="cuda",dtype=torch.int64)
+    phase=torch.randn(2050,32,device="cuda")
+    f=torch.polar(torch.ones_like(phase),phase)
+    k,scale,cache=packed_cache(40)
+    pages=torch.stack((torch.arange(1,18,device="cuda"),torch.arange(18,35,device="cuda"))).int()
+    # Include the raw-token residue in the request map; the consumer divides by ratio.
+    logical=torch.arange(17*64*ratio,device="cuda")
+    mapping=(pages[:,logical//(64*ratio)].long()*64*ratio+logical%(64*ratio)).int()
+    source=[torch.arange(128,device="cuda",dtype=torch.int32)[None].repeat(count,1).flip(1).contiguous()
+            for count in counts]
+    physical=torch.empty(3,512,device="cuda",dtype=torch.int32)
+    raw=torch.empty_like(physical)
+    prefill_sparse_mqa_fused(q,w,f,p,weight_scale=.173,rope_dim=64,k_cache=cache,
+        req_to_token=mapping,request_pool_indices=torch.tensor([0,1],device="cuda",dtype=torch.int64),
+        context_lens_per_request=contexts,rows_per_request=counts,request_block_ids=source,
+        compress_ratio=ratio,page_size=64,num_max_sparse_blocks=128,index_topk=512,
+        out_page_indices=physical,out_raw_indices=raw,budget_bytes=1<<20,native_int8=True)
+    qi,qs=reference_prep(q,f,p)
+    head_weights=((w*.173).float()*qs).cpu()
+    for row,request in enumerate([0,0,1]):
+        length=int((p[row]+1)//ratio)
+        positions=torch.arange(length)
+        slots=(mapping.cpu()[request,positions*ratio]//ratio).long()
+        dots=qi[row].cpu().int() @ k.cpu().int()[slots].T
+        scores=(dots.float().clamp_min(0)*head_weights[row,:,None]).sum(0)*scale.cpu()[slots]
+        chosen=scores.topk(512).indices.sort().values
+        torch.testing.assert_close(raw[row].cpu().long(),chosen,rtol=0,atol=0)
+        torch.testing.assert_close(physical[row].cpu().long(),slots[chosen],rtol=0,atol=0)
+
+
 @pytest.mark.parametrize("prefill_output", [True, False])
 def test_existing_dense_int8_mqa_output_stride(prefill_output):
     from lightop.attention import mqa_logits
@@ -484,6 +522,26 @@ def test_paged_rejects_misaligned_contiguous_storage(operand):
         )
 
 
+def test_public_attention_exports_and_defaults():
+    import inspect
+    from lightop import attention
+    from lightop import kvcache
+    from lightop.attention import mqa
+
+    names = ("dsv41_indexer_rope_int8", "dsv41_gather_index_k_int8",
+             "sparse_paged_mqa_logits")
+    for name in names:
+        assert attention.__all__.count(name) == 1
+        assert mqa.__all__.count(name) == 1
+        assert getattr(attention, name) is getattr(mqa, name)
+    assert kvcache.__all__.count("dsv41_gather_index_k_int8") == 1
+    assert kvcache.dsv41_gather_index_k_int8 is attention.dsv41_gather_index_k_int8
+    signature = inspect.signature(attention.sparse_paged_mqa_logits)
+    assert signature.parameters["table_block_size"].default is None
+    assert signature.parameters["candidate_blocks"].default is None
+    assert signature.parameters["clean_logits"].default is False
+
+
 @pytest.mark.parametrize("clean", [False, True])
 def test_existing_public_paged_dense_int8_dispatch(clean):
     """Full scoring and source layers retain the original public dense API."""
@@ -498,5 +556,39 @@ def test_existing_public_paged_dense_int8_dispatch(clean):
     expected = score_paged_int8(q, cache, weights, lengths, table, 259)
     for row, length in enumerate([0, 65, 259]):
         torch.testing.assert_close(actual[row, :length], expected[row, :length], rtol=0, atol=0)
+        if clean:
+            assert torch.isneginf(actual[row, length:]).all()
+
+
+@pytest.mark.parametrize("prefill", [False, True])
+def test_sparse_wrapper_rejects_mixed_formats(prefill):
+    from lightop.attention import sparse_paged_mqa_logits
+    q = torch.ones((1, 1, 32, 128), device="cuda", dtype=torch.int8)
+    cache = torch.zeros((2, 64, 1, 68), device="cuda", dtype=torch.uint8)
+    args = dict(candidate_blocks=torch.zeros((1, 1), device="cuda", dtype=torch.int32)) if prefill else {}
+    with pytest.raises(ValueError, match="132-byte K cache"):
+        sparse_paged_mqa_logits(q, cache, torch.ones(1, 32, device="cuda"),
+            torch.tensor([8], device="cuda", dtype=torch.int32),
+            torch.zeros((1, 1), device="cuda", dtype=torch.int32), 8,
+            is_prefill=prefill, **args)
+
+
+@pytest.mark.parametrize("clean", [False, True])
+def test_sparse_wrapper_preserves_fp4_decode_and_optional_mask(clean):
+    from lightop.attention import mqa
+    rows, width = 3, 259
+    payload = torch.randint(0, 256, (7, 64 * 64), device="cuda", dtype=torch.uint8)
+    scales = torch.full((7, 64), 0x7c7c7c7c, device="cuda", dtype=torch.int32)
+    cache = torch.cat((payload, scales.view(torch.uint8)), 1).view(7, 64, 1, 68)
+    q, freqs, pos, raw = operands(rows, 32)
+    packed, sf, weights = mqa.prepare_prefill_sparse_query(q, raw, freqs, pos, 64, .173, 1, 2048)[:3]
+    lengths = torch.tensor([0, 65, width], device="cuda", dtype=torch.int32)
+    table = torch.arange(33, device="cuda", dtype=torch.int32)[None].expand(rows, -1)
+    reference = mqa.paged_mqa_logits_fp4(packed, sf, cache, weights, lengths, table,
+                                       None, width, table_block_size=8)
+    actual = mqa.sparse_paged_mqa_logits((packed, sf), cache, weights, lengths, table,
+                                        width, clean_logits=clean)
+    for row, length in enumerate([0, 65, width]):
+        torch.testing.assert_close(actual[row, :length], reference[row, :length], rtol=0, atol=0)
         if clean:
             assert torch.isneginf(actual[row, length:]).all()
