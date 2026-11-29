@@ -1748,6 +1748,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("num_k_slots"), py::arg("max_request_work"));
   m.def("dsv41_gather_index_k_fp4", &lightop::fp4_mqa::dsv41_gather_index_k_fp4,
         py::arg("cache"), py::arg("slots"), py::arg("page_size"));
+  m.def("dsv41_indexer_rope_int8", &lightop::fp4_mqa::dsv41_indexer_rope_int8,
+        py::arg("input"), py::arg("frequencies"), py::arg("positions"),
+        py::arg("raw_weights") = std::nullopt, py::arg("weight_scale") = 1.0,
+        py::arg("cache") = std::nullopt, py::arg("locations") = std::nullopt,
+        py::arg("page_size") = 64, py::arg("ratio") = 1,
+        py::arg("norm_weight") = std::nullopt, py::arg("epsilon") = 1e-6);
   m.def("fp8_fp4_mqa_logits", &lightop::fp4_mqa::fp8_fp4_mqa_logits,
         py::arg("q"), py::arg("kv"), py::arg("weights"),
         py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"),

@@ -7,6 +7,7 @@ import os
 from functools import lru_cache
 
 import torch
+from .. import op
 
 from ..gemmopt import (
     fp8_fp4_mqa_logits,
@@ -342,6 +343,7 @@ def dsv41_pair_partners(kv, score, req, pos, pad, state, ring_size):
 
 
 __all__ = [
+    "dsv41_indexer_rope_int8",
     "fp8_fp4_mqa_logits",
     "get_paged_mqa_logits_metadata",
     "get_paged_mqa_logits_fp4_metadata",
@@ -860,3 +862,32 @@ def gather_paged_index_rows(keys, scales, table, requests, lengths, first, count
     from .. import op
 
     return op.gather_paged_index_rows(keys, scales, table, requests, lengths, first, count)
+
+
+def dsv41_indexer_rope_int8(
+    input, frequencies, positions, raw_weights=None, weight_scale=1.0,
+    cache=None, locations=None, page_size=64, ratio=1, norm_weight=None,
+    epsilon=1e-6,
+):
+    """Prepare BF16 [T,H,128] queries or store one-head Indexer keys as INT8.
+
+    All tensors are contiguous and on the input device. ``frequencies`` is
+    complex64 [P,32]; int32/int64 ``positions`` has T elements, each selecting
+    a valid frequency row after alignment to ``ratio`` (1 or 2).
+
+    Query mode returns INT8 [T,H,128], FP32 scales [T,H], and FP32 weights
+    [T,H] when BF16 ``raw_weights`` is supplied (otherwise an empty tensor).
+    Weights include BF16(raw_weights * weight_scale) times the Q scale.
+
+    K mode requires H=1, ``cache`` [pages,page_size*132] int8/uint8 and
+    int32/int64 ``locations`` [T]. Each page contains all INT8 payload rows
+    followed by all FP32 scales; it is not an interleaved 132-byte structure.
+    Locations <=0 or outside the cache are skipped. Outputs are empty and
+    the cache is updated in place. Optional BF16 ``norm_weight`` [128] applies
+    K RMSNorm before RoPE. RoPE rounds to BF16, then quantizes once to INT8
+    with scale max(amax,1e-6)/127 and round-to-nearest-even in [-127,127].
+    """
+    return op.dsv41_indexer_rope_int8(
+        input, frequencies, positions, raw_weights, weight_scale, cache,
+        locations, page_size, ratio, norm_weight, epsilon,
+    )

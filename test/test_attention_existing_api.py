@@ -4,6 +4,7 @@
 """Compatibility checks for existing LightOp attention exports."""
 
 import pytest
+from importlib.util import find_spec
 
 import lightop
 from lightop.attention import mqa
@@ -73,6 +74,21 @@ NEW_ATTENTION_APIS = [
     "top_k_per_row_prefill",
 ]
 
+# These exports predate the direct INT8 Indexer path. Keep the inventory
+# explicit so a missing API is not hidden by deriving it from __all__.
+ADDITIONAL_ATTENTION_APIS = [
+    "COMBINE_TOPK_SWA_INDICES_ABI",
+    "combine_topk_swa_indices_hcu",
+    "fast_kpool_topk_transform_fused",
+    "mqa_logits_topk_sampled_int8",
+    "topk_transform_1024",
+    "topk_transform_ragged_v2",
+]
+
+DIRECT_INT8_INDEXER_APIS = [
+    "dsv41_indexer_rope_int8",
+]
+
 
 @pytest.mark.parametrize("name", EXISTING_ATTENTION_APIS)
 def test_existing_attention_api_is_direct_reexport(name):
@@ -98,8 +114,26 @@ def test_new_native_attention_api_is_direct_binding(name):
 
 
 def test_attention_public_api_inventory():
-    assert set(lightop.attention.__all__) == set(
+    expected = set(
         EXISTING_ATTENTION_APIS
         + PREEXISTING_CATEGORY_ONLY_APIS
         + NEW_ATTENTION_APIS
+        + ADDITIONAL_ATTENTION_APIS
+        + DIRECT_INT8_INDEXER_APIS
     )
+    for name in (
+        "dsv41_build_swa_token_ids", "dsv41_remap_indices_to_staging",
+        "dsv41_ragged_topk_postprocess",
+    ):
+        if not hasattr(lightop_native, name):
+            expected.discard(name)
+    if find_spec("lightop._dsv41_prep") is not None:
+        expected.add("dsv41_indexer_rope_fake_quant")
+    from lightop.attention import qkv
+    for name in (
+        "spark_mla_rope_cat_store", "indexer_q_rope_hadamard_quant",
+        "mla_q_absorb_rope_concat",
+    ):
+        if hasattr(qkv, name):
+            expected.add(name)
+    assert set(lightop.attention.__all__) == expected

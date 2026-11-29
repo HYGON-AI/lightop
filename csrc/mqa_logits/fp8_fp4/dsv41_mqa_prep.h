@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <tuple>
 #include <torch/extension.h>
 
@@ -30,5 +31,18 @@ std::tuple<torch::Tensor, torch::Tensor> dsv41_gather_index_k_fp4(
     const torch::Tensor& cache,
     const torch::Tensor& slots,
     int64_t page_size);
+
+// Direct INT8 preparation. This does not apply model FP4 rounding.
+// With cache/locations supplied, write K in-place; otherwise return Q, scales,
+// and optional scale-adjusted head weights. The cache is page-planar, 132 B/row.
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> dsv41_indexer_rope_int8(
+    const torch::Tensor& input, const torch::Tensor& frequencies,
+    const torch::Tensor& positions,
+    const std::optional<torch::Tensor>& raw_weights = std::nullopt,
+    double weight_scale = 1.0,
+    const std::optional<torch::Tensor>& cache = std::nullopt,
+    const std::optional<torch::Tensor>& locations = std::nullopt,
+    int64_t page_size = 64, int64_t ratio = 1,
+    const std::optional<torch::Tensor>& norm_weight = std::nullopt, double epsilon = 1e-6);
 
 }  // namespace lightop::fp4_mqa

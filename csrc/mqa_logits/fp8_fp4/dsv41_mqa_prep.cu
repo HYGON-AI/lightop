@@ -14,6 +14,80 @@
 namespace lightop::fp4_mqa {
 namespace {
 
+__device__ __forceinline__ int64_t index_value(const void* p, bool wide, int64_t i) {
+    return wide ? static_cast<const int64_t*>(p)[i] : static_cast<const int32_t*>(p)[i];
+}
+
+// A 32-lane subgroup owns one 128-channel row. Rotation is rounded once to
+// BF16, as in the existing indexed RoPE; quantization then happens only once.
+__global__ void indexed_rope_int8_kernel(
+    const at::BFloat16* input, const float* frequencies, const void* positions,
+    bool wide_positions, int64_t frequency_rows, int64_t rows, int heads,
+    const at::BFloat16* raw_weights, float weight_scale,
+    int8_t* output, float* scales, float* weights,
+    uint8_t* cache, int64_t cache_pages, int64_t cache_stride,
+    const void* locations, bool wide_locations, int page_size, int ratio,
+    const at::BFloat16* norm_weight, float epsilon) {
+    const int64_t row = int64_t(blockIdx.x) * 8 + threadIdx.x / 32;
+    if (row >= rows) return;
+    const int lane = threadIdx.x % 32;
+    const int column = lane * 4;
+    const int64_t position = index_value(positions, wide_positions, row / heads) & ~int64_t(ratio - 1);
+    if (position < 0 || position >= frequency_rows) return;
+    float values[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) values[j] = float(input[row * 128 + column + j]);
+    if (norm_weight) {
+        float squares = 0.f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) squares += values[j] * values[j];
+        #pragma unroll
+        for (int offset = 16; offset; offset >>= 1)
+            squares += __shfl_xor(squares, offset, 32);
+        const float inverse_rms = rsqrtf(squares * (1.f / 128.f) + epsilon);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            values[j] = float(at::BFloat16(float(norm_weight[column + j]) * (values[j] * inverse_rms)));
+    }
+    if (column >= 64) {
+        const float* f = frequencies + position * 64 + column - 64;
+        #pragma unroll
+        for (int j = 0; j < 4; j += 2) {
+            #pragma clang fp contract(off)
+            const float re = values[j], im = values[j + 1];
+            values[j] = float(at::BFloat16(re * f[j] - im * f[j + 1]));
+            values[j + 1] = float(at::BFloat16(fmaf(im, f[j], re * f[j + 1])));
+        }
+    }
+    float maximum = 0.f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) maximum = fmaxf(maximum, fabsf(values[j]));
+    #pragma unroll
+    for (int offset = 16; offset; offset >>= 1)
+        maximum = fmaxf(maximum, __shfl_xor(maximum, offset, 32));
+    const float scale = fmaxf(maximum, 1.e-6f) / 127.f;
+    int8_t* destination = output ? output + row * 128 : nullptr;
+    float* scale_destination = scales ? scales + row : nullptr;
+    if (cache) {
+        const int64_t slot = index_value(locations, wide_locations, row);
+        if (slot <= 0 || slot >= cache_pages * page_size) return;
+        uint8_t* page = cache + (slot / page_size) * cache_stride;
+        destination = reinterpret_cast<int8_t*>(page) + (slot % page_size) * 128;
+        scale_destination = reinterpret_cast<float*>(page + page_size * 128) + slot % page_size;
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
+        destination[column + j] = static_cast<int8_t>(fminf(127.f, fmaxf(-127.f, nearbyintf(values[j] / scale))));
+    if (lane == 0) {
+        *scale_destination = scale;
+        if (weights) {
+            // Match the head-weight multiplication's BF16 rounding before
+            // absorbing Q's positive scale into the FP32 scorer weight.
+            weights[row] = float(at::BFloat16(float(raw_weights[row]) * weight_scale)) * scale;
+        }
+    }
+}
+
 __global__ void query_lens_kernel(
     const int32_t* starts, const int32_t* lengths, int32_t* out,
     int64_t batch, int64_t cp_size, int64_t cp_rank) {
@@ -211,6 +285,69 @@ std::tuple<torch::Tensor, torch::Tensor> dsv41_gather_index_k_fp4(
         length, page_size, cache.stride(0));
     TORCH_CHECK(hipGetLastError() == hipSuccess, "DSV41 FP4 gather kernel launch failed");
     return {payload, scales};
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> dsv41_indexer_rope_int8(
+    const torch::Tensor& input, const torch::Tensor& frequencies,
+    const torch::Tensor& positions, const std::optional<torch::Tensor>& raw_weights,
+    double weight_scale, const std::optional<torch::Tensor>& cache,
+    const std::optional<torch::Tensor>& locations, int64_t page_size, int64_t ratio,
+    const std::optional<torch::Tensor>& norm_weight, double epsilon) {
+    TORCH_CHECK(ratio == 1 || ratio == 2, "ratio must be one or two");
+    TORCH_CHECK(input.is_cuda() && input.scalar_type() == at::kBFloat16 &&
+                input.dim() == 3 && input.size(2) == 128 && input.is_contiguous(),
+                "input must be contiguous HIP BF16 [T,H,128]");
+    TORCH_CHECK(input.size(1) > 0 && input.size(1) <= 128, "invalid head count");
+    TORCH_CHECK(frequencies.device() == input.device() && frequencies.scalar_type() == at::kComplexFloat &&
+                frequencies.dim() == 2 && frequencies.size(1) == 32 && frequencies.is_contiguous(),
+                "frequencies must be complex64 [P,32] on the input device");
+    const auto indices_ok = [&](const torch::Tensor& t) {
+        return t.device() == input.device() && t.dim() == 1 && t.size(0) == input.size(0) &&
+               t.is_contiguous() && (t.scalar_type() == at::kInt || t.scalar_type() == at::kLong);
+    };
+    TORCH_CHECK(indices_ok(positions), "positions must be contiguous int32/int64 [T]");
+    TORCH_CHECK(cache.has_value() == locations.has_value(), "cache and locations must be supplied together");
+    if (norm_weight) {
+        TORCH_CHECK(input.size(1) == 1 && norm_weight->device() == input.device() &&
+                    norm_weight->scalar_type() == at::kBFloat16 && norm_weight->is_contiguous() &&
+                    norm_weight->dim() == 1 && norm_weight->numel() == 128 && epsilon > 0,
+                    "optional K RMSNorm needs BF16 [128] weight and positive epsilon");
+    }
+    if (raw_weights) {
+        TORCH_CHECK(!cache && raw_weights->device() == input.device() &&
+                    raw_weights->scalar_type() == at::kBFloat16 && raw_weights->dim() == 2 &&
+                    raw_weights->size(0) == input.size(0) && raw_weights->size(1) == input.size(1) &&
+                    raw_weights->is_contiguous(), "raw weights must be contiguous BF16 [T,H], query mode only");
+    }
+    if (cache) {
+        TORCH_CHECK(input.size(1) == 1 && page_size > 0 && page_size <= INT_MAX / 132 &&
+                    cache->device() == input.device() && cache->dim() == 2 &&
+                    (cache->scalar_type() == at::kByte || cache->scalar_type() == at::kChar) &&
+                    cache->is_contiguous() && cache->size(1) == page_size * 132 && indices_ok(*locations),
+                    "K mode requires H=1, contiguous 132-byte page-planar cache, and integer locations");
+    }
+    const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(input.device());
+    auto payload = cache ? torch::empty({0}, input.options().dtype(at::kChar))
+                         : torch::empty(input.sizes(), input.options().dtype(at::kChar));
+    auto scales = cache ? torch::empty({0}, input.options().dtype(at::kFloat))
+                        : torch::empty({input.size(0), input.size(1)}, input.options().dtype(at::kFloat));
+    auto weights = raw_weights ? torch::empty_like(scales) : torch::empty({0}, scales.options());
+    const int64_t rows = input.size(0) * input.size(1);
+    TORCH_CHECK(rows <= int64_t(INT_MAX) * 8, "too many rows");
+    if (rows) {
+        indexed_rope_int8_kernel<<<(rows + 7) / 8, 256, 0, at::hip::getCurrentHIPStream()>>>(
+            input.data_ptr<at::BFloat16>(), reinterpret_cast<const float*>(frequencies.data_ptr()),
+            positions.data_ptr(), positions.scalar_type() == at::kLong, frequencies.size(0), rows, input.size(1),
+            raw_weights ? raw_weights->data_ptr<at::BFloat16>() : nullptr, float(weight_scale),
+            cache ? nullptr : payload.data_ptr<int8_t>(), cache ? nullptr : scales.data_ptr<float>(),
+            raw_weights ? weights.data_ptr<float>() : nullptr,
+            cache ? reinterpret_cast<uint8_t*>(cache->data_ptr()) : nullptr,
+            cache ? cache->size(0) : 0, cache ? cache->stride(0) : 0,
+            locations ? locations->data_ptr() : nullptr, locations && locations->scalar_type() == at::kLong, page_size, ratio,
+            norm_weight ? norm_weight->data_ptr<at::BFloat16>() : nullptr, float(epsilon));
+        TORCH_CHECK(hipGetLastError() == hipSuccess, "direct INT8 RoPE preparation launch failed");
+    }
+    return {payload, scales, weights};
 }
 
 }  // namespace lightop::fp4_mqa
