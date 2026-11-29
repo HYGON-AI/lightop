@@ -1712,7 +1712,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ordered_mqa_logits_bf16", &lightop::mqa_bf16::ordered_mqa_logits,
         py::arg("q"), py::arg("k"), py::arg("weights"), py::arg("lengths"), py::arg("width"),
         py::arg("slots") = std::nullopt, py::arg("blocks") = std::nullopt);
-  m.def("mqa_logits", &at::native::mqa_logits, "mqa_logits",
+  m.def("mqa_logits", [](torch::Tensor q, torch::Tensor k,
+      torch::Tensor weights, torch::Tensor ks, torch::Tensor ke,
+      int m, int n, int h, int d, const torch::optional<torch::Tensor>& kv_scale,
+      bool clean_logits, const torch::optional<torch::Tensor>& out, bool native_int8) {
+        if (native_int8) {
+          TORCH_CHECK(q.scalar_type() == torch::kInt8, "native_int8 requires INT8 Q");
+          return lightop::mqa_int8::mqa_logits_int8(
+              q, k, weights, ks, ke, m, n, h, d, kv_scale, clean_logits, out);
+        }
+        return at::native::mqa_logits(q, k, weights, ks, ke, m, n, h, d,
+                                      kv_scale, clean_logits, out);
+      }, "mqa_logits",
       py::arg("Q"),
       py::arg("K"),
       py::arg("Weights"),
@@ -1724,7 +1735,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("head_dim"),
       py::arg("KV_scale") = torch::nullopt, 
       py::arg("clean_logits") = true,
-      py::arg("D_out") = torch::nullopt);
+      py::arg("D_out") = torch::nullopt,
+      py::arg("native_int8") = false);
   m.def("mqa_logits_topk_sampled_int8", &lightop::mqa_int8::mqa_logits_topk_sampled_int8,
       py::arg("q"),
       py::arg("k"),

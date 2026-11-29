@@ -243,3 +243,24 @@ def test_short_prefill_int8_query_candidate_and_page_contract(rows, pattern, rat
                   len(set(v for v in row if v!=2147483647))) for row in expected.tolist()]
     assert torch.equal(flags.cpu(), torch.tensor(unique, dtype=torch.int32))
     assert torch.equal(out[8].long(), physical_pages)
+
+
+@pytest.mark.parametrize("prefill_output", [True, False])
+def test_existing_dense_int8_mqa_output_stride(prefill_output):
+    from lightop.attention import mqa_logits
+    q=torch.randint(-127,128,(7,32,128),device="cuda",dtype=torch.int8)
+    k=torch.randint(-127,128,(259,128),device="cuda",dtype=torch.int8)
+    w=torch.randn(7,32,device="cuda")*.001
+    s=torch.rand(259,device="cuda")*.01
+    lens=torch.tensor([0,1,7,8,31,137,259],device="cuda",dtype=torch.int32)
+    # Poison the visible columns to prove clean_logit writes causal padding;
+    # only the out-of-K stride tail belongs to the caller.
+    out=torch.full((7,264),-torch.inf if prefill_output else torch.nan,device="cuda")
+    out[:,259:].fill_(-torch.inf)
+    mqa_logits(q,k,w,torch.zeros_like(lens),lens,kv_scale=s,D_out=out,
+               clean_logit=True,native_int8=True)
+    expected=torch.full_like(out.cpu(),-torch.inf)
+    for row in range(7):
+        n=int(lens[row]);dots=q[row].cpu().int() @ k[:n].cpu().int().T
+        expected[row,:n]=(dots.float().clamp_min(0)*w[row].cpu()[:,None]).sum(0)*s[:n].cpu()
+    torch.testing.assert_close(out.cpu(),expected,rtol=2e-5,atol=2e-4)

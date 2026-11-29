@@ -827,7 +827,8 @@ def mqa_logits(
     ke: torch.Tensor,
     kv_scale: Optional[torch.Tensor] = None,
     clean_logit: bool = True,
-    D_out: Optional[torch.Tensor] = None
+    D_out: Optional[torch.Tensor] = None,
+    native_int8: bool = False,
 ) -> torch.Tensor:
     """Compute MQA logits using the selected native backend.
 
@@ -842,6 +843,8 @@ def mqa_logits(
     four-byte alignment. With clean_logit=False, only in-window values are
     defined and completely skipped tiles preserve D_out.
     Weights must already include any required Q quantization scale.
+    native_int8=True selects the stride-aware INT8 backend for this call only,
+    without changing the process-wide backend for BF16/FP8 or other callers.
     """
     q_seq_len, num_heads, head_dim = Q.shape
     kv_seq_len = K.shape[0]
@@ -849,10 +852,11 @@ def mqa_logits(
     assert num_heads in [1, 2, 4, 8, 16, 32, 64, 128], "num_heads only support [1, 2, 4, 8, 16, 32, 64, 128]"
     assert head_dim == 128, "head_dim only support 128"
     
+    selection = {"native_int8": True} if native_int8 else {}
     outs = op.mqa_logits(
         Q, K, Weights, ks, ke, 
         q_seq_len, kv_seq_len, num_heads, head_dim, 
-        kv_scale, clean_logit, D_out
+        kv_scale, clean_logit, D_out, **selection
     )
     return outs
 
