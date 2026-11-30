@@ -39,11 +39,17 @@ def test_matches_reference(seq, topk, expert_num, hidden):
     # group_list must match the per-expert row counts actually emitted.
     assert torch.equal(group_list, torch.bincount(sorted_expert_ids, minlength=expert_num))
 
-    # Every (token, slot) pair in topk_ids must appear exactly once in the
-    # expanded output, i.e. this is a permutation of seq*topk rows.
+    # Each input token must appear topk times in the output.
     assert expanded_row_idx.numel() == seq * topk
     counts_per_token = torch.bincount(expanded_row_idx, minlength=seq)
     assert torch.equal(counts_per_token, torch.full((seq,), topk, device="cuda"))
+
+    # Compare all (token, expert) assignments, preserving repeated pairs.
+    assert torch.all((sorted_expert_ids >= 0) & (sorted_expert_ids < expert_num))
+    token_ids = torch.arange(seq, device=topk_ids.device)[:, None]
+    expected_pairs = (token_ids * expert_num + topk_ids).flatten()
+    actual_pairs = expanded_row_idx * expert_num + sorted_expert_ids
+    torch.testing.assert_close(actual_pairs.sort().values, expected_pairs.sort().values)
 
 
 def test_empty_input():
