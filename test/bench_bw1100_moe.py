@@ -1,0 +1,193 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Compare the BW1100 MoE operators with a PyTorch baseline.
+
+Run on one BW1100 with the LightOp wheel from the commit under test:
+    python test/bench_bw1100_moe.py
+
+The synthetic inputs are shared by both providers. Input allocation and
+quantization are outside the timed region, except for IR's output quantization.
+"""
+
+import argparse
+from functools import partial
+from statistics import median
+
+import torch
+
+
+def _median_ms(operation, warmup, repeat):
+    for _ in range(warmup):
+        operation()
+    torch.cuda.synchronize()
+    events = [
+        (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+        for _ in range(repeat)
+    ]
+    for start, end in events:
+        start.record()
+        operation()
+        end.record()
+    torch.cuda.synchronize()
+    return median(start.elapsed_time(end) for start, end in events)
+
+
+def _report(name, base, lightop, config):
+    times = [_median_ms(op, config.warmup, config.repeat) for op in (base, lightop)]
+    baseline_ms, lightop_ms = times
+    print(f"{name:<18} {baseline_ms:>9.4f} {lightop_ms:>9.4f} {baseline_ms / lightop_ms:>8.3f}x")
+
+
+def _quantize_fp8(x):
+    values = x.float()
+    scale = values.abs().amax(dim=-1).clamp_min(1e-12) / 448
+    codes = (values / scale.unsqueeze(-1)).to(torch.float8_e4m3fn)
+    return codes, scale
+
+
+def _bench_routing(config, moe):
+    x = torch.randn(config.tokens, config.hidden, device="cuda", dtype=torch.bfloat16)
+    ranks = torch.rand(config.tokens, config.experts, device="cuda")
+    topk_ids = ranks.topk(config.topk, dim=1).indices
+    flat_ids = topk_ids.flatten()
+    mapping = flat_ids.argsort(stable=True).argsort()
+    weights = torch.rand(config.tokens, config.topk, device="cuda")
+    grouped = torch.randn(
+        flat_ids.numel(), config.hidden, device="cuda", dtype=torch.bfloat16
+    )
+    bias = torch.randn(config.experts, config.hidden, device="cuda", dtype=torch.bfloat16)
+    residual = torch.randn_like(x)
+
+    def torch_finalize():
+        rows = grouped.index_select(0, mapping).reshape(config.tokens, config.topk, -1)
+        combined = ((rows.float() + bias[topk_ids].float()) * weights.unsqueeze(-1)).sum(1)
+        return (combined + residual.float()).to(torch.bfloat16)
+
+    fr = partial(
+        moe.moe_finalize_routing, "bf16", grouped, None, weights, mapping,
+        bias=bias, expert_ids=topk_ids, residual=residual,
+    )
+    torch.testing.assert_close(fr(), torch_finalize(), rtol=1e-2, atol=1e-2)
+    _report("FR BF16", torch_finalize, fr, config)
+
+    def torch_init(quantize):
+        experts, order = flat_ids.sort(stable=True)
+        rows = order // config.topk
+        counts = torch.bincount(experts, minlength=config.experts)
+        expanded = x.index_select(0, rows)
+        if quantize:
+            codes, scale = _quantize_fp8(expanded)
+            return codes, rows, counts, experts, scale
+        return expanded, rows, counts, experts
+
+    for quantize in (False, True):
+        base = partial(torch_init, quantize)
+        ir = partial(moe.moe_init_routing, x, topk_ids, config.experts, quantize_fp8=quantize)
+        actual, expected = ir(), base()
+        torch.testing.assert_close(actual[1:4], expected[1:4], rtol=0, atol=0)
+        if quantize:
+            torch.testing.assert_close(actual[4], expected[4])
+            torch.testing.assert_close(actual[0].float(), expected[0].float(), rtol=0.13, atol=0)
+        else:
+            torch.testing.assert_close(actual[0], expected[0], rtol=0, atol=0)
+        _report("IR FP8" if quantize else "IR BF16", base, ir, config)
+
+
+def _quantize_inputs(x, w, dtype):
+    divisor = 127 if dtype == torch.int8 else 448
+    xf, wf = x.float(), w.float()
+    x_scale = xf.abs().amax(dim=-1).clamp_min(1e-12) / divisor
+    w_scale = wf.abs().amax(dim=1).clamp_min(1e-12) / divisor
+    x_codes = xf / x_scale.unsqueeze(-1)
+    w_codes = wf / w_scale.unsqueeze(1)
+    if dtype == torch.int8:
+        x_codes = x_codes.round().clamp(-127, 127)
+        w_codes = w_codes.round().clamp(-127, 127)
+    return x_codes.to(dtype), x_scale, w_codes.to(dtype), w_scale
+
+
+def _torch_epilogue(y):
+    activated = torch.nn.functional.gelu(y.float().flatten(0, 1), approximate="none")
+    scale = activated.abs().amax(dim=1).clamp_min(1e-12) / 127
+    codes = (activated / scale[:, None]).round().clamp(-127, 127).to(torch.int8)
+    return codes, scale
+
+
+def _bench_grouped_matmul(config, moe):
+    rows = (config.tokens * config.topk + config.experts - 1) // config.experts
+    counts = torch.full((config.experts,), rows, dtype=torch.int64, device="cuda")
+    x = torch.randn(config.experts, rows, config.hidden, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(
+        config.experts, config.hidden, config.interm, device="cuda", dtype=torch.bfloat16
+    )
+
+    def torch_bf16():
+        return _torch_epilogue(torch.bmm(x, w))
+
+    def torch_quantized(xq, xs, wq, ws):
+        scaled = torch.bmm(xq.float(), wq.float()) * xs.unsqueeze(-1) * ws.unsqueeze(1)
+        return _torch_epilogue(scaled.to(torch.bfloat16))
+
+    bf16 = partial(moe.group_matmul_gelu_quant, x.flatten(0, 1), w, counts)
+    cases = [("GMM BF16", torch_bf16, bf16, 1)]
+    for label, dtype, op in (
+        ("GMM FP8", torch.float8_e4m3fn, moe.group_matmul_gelu_quant_fp8),
+        ("GMM INT8", torch.int8, moe.group_matmul_gelu_quant_int8),
+    ):
+        xq, xs, wq, ws = _quantize_inputs(x, w, dtype)
+        base = partial(torch_quantized, xq, xs, wq, ws)
+        lightop = partial(op, xq.flatten(0, 1), xs.flatten(), wq, ws, counts)
+        cases.append((label, base, lightop, 2 if dtype == torch.float8_e4m3fn else 1))
+
+    print(f"GMM grouped rows={rows * config.experts}")
+    for label, base, lightop, code_atol in cases:
+        codes, scales = lightop()
+        expected_codes, expected_scales = base()
+        torch.testing.assert_close(scales, expected_scales, rtol=0.05, atol=1e-5)
+        torch.testing.assert_close(codes.float(), expected_codes.float(), rtol=0, atol=code_atol)
+        _report(label, base, lightop, config)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--tokens", type=int, default=256)
+    parser.add_argument("--experts", type=int, default=8)
+    parser.add_argument("--topk", type=int, default=4)
+    parser.add_argument("--hidden", type=int, default=512, help="Hidden dimension and GMM K")
+    parser.add_argument("--interm", type=int, default=512, help="GMM N")
+    parser.add_argument("--warmup", type=int, default=5)
+    parser.add_argument("--repeat", type=int, default=20)
+    config = parser.parse_args()
+    if config.tokens < 1 or not 1 <= config.topk <= config.experts:
+        parser.error("positive tokens and 1 <= topk <= experts are required")
+    if config.hidden < 64 or config.hidden % 64:
+        parser.error("hidden must be a positive multiple of 64")
+    if not 128 <= config.interm <= 4096 or config.interm % 128:
+        parser.error("interm must be a multiple of 128 in 128..4096")
+    if config.warmup < 1 or config.repeat < 1:
+        parser.error("warmup and repeat must be positive")
+    if not torch.cuda.is_available() or torch.version.hip is None:
+        parser.error("a ROCm/DTK HCU environment is required")
+
+    import triton
+
+    from lightop import moe
+
+    properties = torch.cuda.get_device_properties(0)
+    arch = properties.gcnArchName.partition(":")[0]
+    if arch != "gfx938":
+        parser.error(f"this benchmark targets BW1100 (gfx938), found {arch}")
+    print(f"{properties.name} ({arch}), torch={torch.__version__}, triton={triton.__version__}")
+    print(f"tokens={config.tokens}, experts={config.experts}, topk={config.topk}, "
+          f"hidden={config.hidden}, interm={config.interm}")
+    print(f"GPU event median over {config.repeat} runs after {config.warmup} warmups")
+    print(f"{'Case':<18} {'Torch ms':>9} {'LightOp ms':>9} {'Speedup':>9}")
+    torch.manual_seed(0)
+    with torch.inference_mode():
+        _bench_routing(config, moe)
+        _bench_grouped_matmul(config, moe)
+
+
+if __name__ == "__main__":
+    main()

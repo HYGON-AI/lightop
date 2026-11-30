@@ -35,6 +35,13 @@ from .marlin import (
     moe_groupgemm_marlin_w4a8,
     moe_marlin_w4a16,
 )
+from .group_matmul_gelu_quant import (
+    group_matmul_gelu_quant,
+    group_matmul_gelu_quant_fp8,
+    group_matmul_gelu_quant_int8,
+)
+from .moe_finalize_routing import build_src_to_dst, moe_finalize_routing
+from .moe_init_routing import moe_init_routing
 from .permutation import (
     fuse_groupgemm_permute_quant,
     groupgemm_permute,
@@ -79,6 +86,7 @@ def __getattr__(name):
 
 
 __all__ = [
+    "build_src_to_dst",
     "bf16_router_gemm",
     "bf16_mega_gate_hcu",
     "ep_build_m_indices",
@@ -107,10 +115,15 @@ __all__ = [
     "get_moe_cuda_marlin_config_w4a8",
     "get_moe_groupgemm_config_w4a8",
     "get_moe_groupgemm_marlin_config_w4a8",
+    "group_matmul_gelu_quant",
+    "group_matmul_gelu_quant_fp8",
+    "group_matmul_gelu_quant_int8",
     "groupgemm_permute",
     "groupgemm_unpermute",
     "moe_align_block_size",
     "moe_align_block_size_out",
+    "moe_finalize_routing",
+    "moe_init_routing",
     "moe_fused_gate",
     "moe_fused_gate_sqrtsoftplus",
     "moe_fused_gate_sqrtsoftplus_v41_hcu",
