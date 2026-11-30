@@ -116,7 +116,7 @@ def _persistent_supported(q, fused_kv_cache, weights, context_lens,
 
 def paged_mqa_logits(
     q, fused_kv_cache, weights, context_lens, block_table,
-    schedule_meta, max_context_len, clean_logits=True, is_prefill=False,
+    schedule_meta, max_context_len, clean_logits=True, is_prefill=False, *, cache_layout=None,
 ):
     """Select paged-MQA backend in LightOp, without changing SGLang.
 
@@ -124,7 +124,24 @@ def paged_mqa_logits(
     1 selects the persistent kernel for supported inputs. Set
     LIGHTOP_PAGED_MQA_LOGITS_GROUP_SIZE to 1..5 (default 1). Unsupported
     inputs use the original kernel.
+
+    cache_layout="ps16" selects gfx938 FP8 E4M3FN H32/D128 decode with
+    16x16-interleaved key bytes followed by FP32 scales in each cache page.
+    It returns FP32 scores with invalid positions set to -inf.
     """
+    if cache_layout == "ps16":
+        from .. import op
+
+        if schedule_meta is not None or not clean_logits or is_prefill:
+            raise ValueError("PS16 requires decode, clean_logits=True and no schedule_meta")
+        if not hasattr(op, "fp8_paged_mqa_logits_ps16"):
+            raise RuntimeError("PS16 requires a newer LightOp native extension")
+        return op.fp8_paged_mqa_logits_ps16(
+            q, fused_kv_cache, weights, context_lens, block_table, max_context_len
+        )
+    if cache_layout is not None:
+        raise ValueError(f"unsupported paged MQA cache layout: {cache_layout!r}")
+
     backend = os.getenv("LIGHTOP_PAGED_MQA_LOGITS_BACKEND", "0")
     if backend not in ("0", "1"):
         raise ValueError("LIGHTOP_PAGED_MQA_LOGITS_BACKEND must be 0 or 1")
