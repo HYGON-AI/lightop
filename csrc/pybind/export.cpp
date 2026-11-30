@@ -605,7 +605,8 @@ torch::Tensor mqa_logits(
     int head_dim,
     const torch::optional<torch::Tensor> &KV_scale =  torch::nullopt,
     bool clean_logits = true,
-    const torch::optional<torch::Tensor> &D_out = torch::nullopt);
+    const torch::optional<torch::Tensor> &D_out = torch::nullopt,
+    bool round_per_head_bf16 = false);
 std::vector<torch::Tensor> batch_linear_assignment(torch::Tensor cost);
 void fill_zeros(Tensor &out, int bs, int hidden_size);
 void rms_rotary_embedding_fuse(Tensor &positions,Tensor &query,Tensor &key,int64_t head_size,Tensor &cos_sin_cache, bool is_neox,Tensor weight_q,Tensor weight_k,c10::optional<Tensor> residual_q,c10::optional<Tensor> residual_k,double epsilon);
@@ -1625,7 +1626,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("head_dim"),
       py::arg("KV_scale") = torch::nullopt, 
       py::arg("clean_logits") = true,
-      py::arg("D_out") = torch::nullopt);
+      py::arg("D_out") = torch::nullopt,
+      py::arg("round_per_head_bf16") = false);
   m.def("mqa_logits_topk_sampled_int8", &lightop::mqa_int8::mqa_logits_topk_sampled_int8,
       py::arg("q"),
       py::arg("k"),

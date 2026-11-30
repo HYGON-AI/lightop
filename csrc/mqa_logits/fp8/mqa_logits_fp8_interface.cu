@@ -49,7 +49,7 @@ torch::Tensor mqa_logits_fp8(const torch::Tensor &Q, const torch::Tensor &K,
                              const torch::Tensor &weights, const torch::Tensor &ks,
                              const torch::Tensor &ke, int m, int n, int h, int d,
                              const torch::optional<torch::Tensor> &kv_scale, bool clean_logits,
-                             const torch::optional<torch::Tensor> &out) {
+                             const torch::optional<torch::Tensor> &out, bool round_per_head_bf16) {
     using namespace lightop::mqa_fp8;
     TORCH_CHECK(Q.defined() && Q.is_cuda(), "mqa_logits beta FP8 requires CUDA/HIP Q");
     TORCH_CHECK(Q.scalar_type() == at::ScalarType::Float8_e4m3fn,
@@ -70,6 +70,8 @@ torch::Tensor mqa_logits_fp8(const torch::Tensor &Q, const torch::Tensor &K,
             ks.is_contiguous() && ke.is_contiguous(),
         "mqa_logits beta FP8: ks/ke must be contiguous int32 vectors with at least M elements");
     const bool scaled = kv_scale.has_value() && kv_scale->defined();
+    TORCH_CHECK(!round_per_head_bf16 || (h == 32 && scaled && clean_logits),
+                "mqa_logits round_per_head_bf16 requires H=32, per-key scales and clean_logits=True");
     if (scaled) {
         check_tensor(*kv_scale, Q, at::kFloat, "kv_scale");
         TORCH_CHECK(kv_scale->is_contiguous() && kv_scale->numel() >= n,
@@ -138,7 +140,11 @@ torch::Tensor mqa_logits_fp8(const torch::Tensor &Q, const torch::Tensor &K,
     p.ke = ke.data_ptr<int32_t>();
     p.clean_logits = clean_logits;
     const auto stream = at::cuda::getCurrentCUDAStream(Q.get_device());
-    status = launch(p, resolve(p), stream, prop.maxGridSize[0], prop.maxGridSize[1]);
+    const KernelConfig config = round_per_head_bf16
+        ? KernelConfig{KernelKind::M16, 128}
+        : resolve(p);
+    status = launch(p, config, stream, prop.maxGridSize[0], prop.maxGridSize[1],
+                    round_per_head_bf16);
     TORCH_CHECK(status == hipSuccess,
                 "mqa_logits FP8 launch/configuration failed: ", hipGetErrorString(status));
     return result;

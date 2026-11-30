@@ -10,6 +10,7 @@ torch::Tensor mqa_logits_fp8(const torch::Tensor &Q, const torch::Tensor &K,
                              const torch::Tensor &weights, const torch::Tensor &ks,
                              const torch::Tensor &ke, int m, int n, int h, int d,
                              const torch::optional<torch::Tensor> &kv_scale, bool clean_logits,
-                             const torch::optional<torch::Tensor> &out);
+                             const torch::optional<torch::Tensor> &out,
+                             bool round_per_head_bf16 = false);
 }
 } // namespace at

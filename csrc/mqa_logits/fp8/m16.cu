@@ -5,6 +5,7 @@
 #include "small_kv.hpp"
 #include "selectors.hpp"
 #include "static_switch.hpp"
+#include <hip/hip_bfloat16.h>
 namespace lightop {
 namespace mqa_fp8 {
 
@@ -41,12 +42,26 @@ __device__ __forceinline__ void load_kv_128(const MqaFp8Params &p, uint32_t lds,
     barrier();
 }
 
+// Match the GLM prefill reference before storing any per-head logits.
+__device__ __forceinline__ F4 accumulate_bf16_round(F4 sum, F4 dot, F4 scale, float weight) {
+#pragma clang fp contract(off)
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float rounded = static_cast<float>(hip_bfloat16::round_to_bfloat16(dot[j]));
+        const float scaled = rounded * scale[j];
+        const float weighted = (scaled < 0.0f ? 0.0f : scaled) * weight;
+        sum[j] += weighted;
+    }
+    return sum;
+}
+
 template <int BN, bool Clean, bool UnitScale = false, bool FullTile = false,
-          bool PreloadH8 = false, bool UseK64 = false>
+          bool PreloadH8 = false, bool UseK64 = false, bool RoundPerHead = false>
 __global__ __launch_bounds__(256) void mqa_m16(MqaFp8Params p) {
     static_assert(BN == 64 || BN == 128 || BN == 256);
     static_assert(!PreloadH8 || (BN == 64 && FullTile));
     static_assert(!UseK64 || (BN == 128 && FullTile));
+    static_assert(!RoundPerHead || (BN == 128 && Clean && !UnitScale && !PreloadH8 && !UseK64));
     constexpr int NF = BN / 64, WN = BN / 4;
     constexpr bool SplitK = BN == 128;
     // H8/BN64 keeps all eight Q tiles separate from four KV slots. The
@@ -108,6 +123,15 @@ __global__ __launch_bounds__(256) void mqa_m16(MqaFp8Params p) {
     finish_weight(weight);
     if constexpr (!PreloadH8)
         barrier();
+    F4 key_scales[NF];
+    if constexpr (RoundPerHead) {
+        const I4 descriptor = ScalarBufferLoad::make_descriptor(p.kv_scale + n0);
+#pragma unroll
+        for (int nf = 0; nf < NF; ++nf) {
+            const int first = wave * WN + nf * 16 + 4 * (lane / 16);
+            key_scales[nf] = load_scale_buffer<1, FullTile>(descriptor, first, vn);
+        }
+    }
     F4 sums[NF] = {};
     F4 zero = {};
     // Inline MMAC has independent C/D. Make zero opaque and cover its one-time VALU hazard.
@@ -129,8 +153,13 @@ __global__ __launch_bounds__(256) void mqa_m16(MqaFp8Params p) {
             F4 d0 = dot128(q0, q1, kv[nf][0], kv[nf][1], zero);
             if constexpr (NF > 1) {
                 F4 d1 = dot128(q0, q1, kv[nf + 1][0], kv[nf + 1][1], zero);
-                sums[nf] = accumulate_relu_ready(sums[nf], d0, F2{w, w});
-                sums[nf + 1] = accumulate_relu_ready(sums[nf + 1], d1, F2{w, w});
+                if constexpr (RoundPerHead) {
+                    sums[nf] = accumulate_bf16_round(sums[nf], d0, key_scales[nf], w);
+                    sums[nf + 1] = accumulate_bf16_round(sums[nf + 1], d1, key_scales[nf + 1], w);
+                } else {
+                    sums[nf] = accumulate_relu_ready(sums[nf], d0, F2{w, w});
+                    sums[nf + 1] = accumulate_relu_ready(sums[nf + 1], d1, F2{w, w});
+                }
             } else {
                 // BN64 has only one independent dot; retain a conservative dependency gap.
                 asm volatile("s_nop 8" ::"v"(d0) : "memory");
@@ -156,14 +185,14 @@ __global__ __launch_bounds__(256) void mqa_m16(MqaFp8Params p) {
     for (int nf = 0; nf < NF; ++nf) {
         const int c = nf * 16 + 4 * (lane / 16);
         F4 result = sums[nf];
-        if constexpr (FullTile && !UnitScale) {
+        if constexpr (FullTile && !UnitScale && !RoundPerHead) {
             result *= load_scale_buffer<4, true>(ScalarBufferLoad::make_descriptor(p.kv_scale + n0),
                                                  wave * WN + c, BN);
         }
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int nc = wave * WN + c + j;
-            if constexpr (!UnitScale && !FullTile) {
+            if constexpr (!UnitScale && !FullTile && !RoundPerHead) {
                 const float scale = ScalarBufferLoad::load(
                     ScalarBufferLoad::make_descriptor(p.kv_scale + n0),
                     nc < vn ? uint32_t(nc) * 4 : ScalarBufferLoad::kOOBOffset);
@@ -200,15 +229,25 @@ __global__ __launch_bounds__(256) void mqa_m16(MqaFp8Params p) {
     }
 }
 
+static bool m16_full_tiles(const MqaFp8Params &p, int bn) {
+    return p.m % 16 == 0 && p.n % bn == 0 &&
+           ((reinterpret_cast<uintptr_t>(p.out) |
+             (uint64_t(p.out_stride_m) * sizeof(float))) & 15) == 0;
+}
+
+Kernel mqa_select_m16_bf16_round(const MqaFp8Params &p) {
+    if (m16_full_tiles(p, 128))
+        return mqa_m16<128, true, false, true, false, false, true>;
+    return mqa_m16<128, true, false, false, false, false, true>;
+}
+
 Kernel mqa_select_m16(const MqaFp8Params &p, int bn) {
     if (bn == 128)
         if (Kernel grouped = mqa_select_m16_grouped(p))
             return grouped;
     return MQA_SIZE_SWITCH_3(bn, BN, 64, 128, 256, [&] {
         // Complete tiles and vector stores are separate from KS/KE window coverage.
-        const bool aligned = p.m % 16 == 0 && p.n % BN == 0 &&
-                             ((reinterpret_cast<uintptr_t>(p.out) |
-                               (uint64_t(p.out_stride_m) * sizeof(float))) & 15) == 0;
+        const bool aligned = m16_full_tiles(p, BN);
         // Mode 0: tail, 1: full, 2: specialized full tile.
         int mode = aligned ? 1 : 0;
         if constexpr (BN == 64) {
