@@ -1213,7 +1213,7 @@ std::tuple<Tensor, Tensor> bf16_mega_gate_hcu(
     const torch::optional<Tensor>& force_random,
     const torch::optional<std::tuple<Tensor, Tensor>>& out);
 std::vector<Tensor> moe_fused_gate_sqrtsoftplus_v41_hcu(torch::Tensor& input, torch::Tensor& bias, int64_t topk, int64_t num_fused_shared_experts, bool renormalize, double routed_scaling_factor, bool apply_routed_scaling_factor_on_output);
-std::vector<Tensor> moe_fused_gate_sqrtsoftplus_v41_hcu_fused(torch::Tensor& input, torch::Tensor& bias, int64_t topk, int64_t num_fused_shared_experts, bool renormalize, double routed_scaling_factor, bool apply_routed_scaling_factor_on_output, torch::optional<torch::Tensor> num_token_non_padded);
+std::vector<Tensor> moe_fused_gate_sqrtsoftplus_v41_hcu_fused(torch::Tensor& input, torch::Tensor& bias, int64_t topk, int64_t num_fused_shared_experts, bool renormalize, double routed_scaling_factor, bool apply_routed_scaling_factor_on_output, torch::optional<torch::Tensor> num_token_non_padded, bool int32_ids);
 std::vector<Tensor> moe_fused_gate_sqrtsoftplus_v41_hcu_deepep(torch::Tensor& input, torch::Tensor& bias, int64_t topk, int64_t num_fused_shared_experts, bool renormalize, double routed_scaling_factor, bool apply_routed_scaling_factor_on_output, torch::optional<torch::Tensor> num_token_non_padded);
 void topk_transform_512(
     const at::Tensor& scores,
@@ -2227,7 +2227,10 @@ m.def("moe_fused_gate_sqrtsoftplus_v41_hcu_fused",
       py::arg("num_fused_shared_experts"), py::arg("renormalize"),
       py::arg("routed_scaling_factor"),
       py::arg("apply_routed_scaling_factor_on_output"),
-      py::arg("num_token_non_padded") = py::none());
+      py::arg("num_token_non_padded") = py::none(), py::arg("int32_ids") = false);
+#ifdef USE_ROCM
+m.attr("supports_sqrtsoftplus_gate_512") = true;
+#endif
 m.def("moe_fused_gate_sqrtsoftplus_v41_hcu_deepep",
       &at::native::moe_fused_gate_sqrtsoftplus_v41_hcu_deepep,
       py::arg("input"), py::arg("bias"), py::arg("topk"),
