@@ -1541,6 +1541,72 @@ std::vector<torch::Tensor> add_rms_norm_dynamic_quant(
   TORCH_CHECK(quant_tokens.scalar_type() == at::kChar, "add_rms_norm_dynamic_quant: quant_tokens must be int8");
   TORCH_CHECK(per_token_scale.scalar_type() == at::kFloat, "add_rms_norm_dynamic_quant: per_token_scale must be float32");
   TORCH_CHECK(output_mode >= 0 && output_mode <= 2, "add_rms_norm_dynamic_quant: output_mode must be 0|1|2");
+
+  const auto device = hidden_states.device();
+  const int64_t num_tokens = hidden_states.size(0);
+  const int64_t hidden_size = hidden_states.size(1);
+
+  TORCH_CHECK(hidden_states.is_contiguous(),
+              "add_rms_norm_dynamic_quant: hidden_states must be contiguous");
+  TORCH_CHECK(residual.is_cuda() && residual.device() == device,
+              "add_rms_norm_dynamic_quant: residual must be a CUDA tensor on the same device as hidden_states");
+  TORCH_CHECK(residual.is_contiguous(),
+              "add_rms_norm_dynamic_quant: residual must be contiguous");
+  TORCH_CHECK(residual.sizes() == hidden_states.sizes(),
+              "add_rms_norm_dynamic_quant: residual shape must match hidden_states");
+
+  TORCH_CHECK(norm_weight.is_cuda() && norm_weight.device() == device,
+              "add_rms_norm_dynamic_quant: norm_weight must be a CUDA tensor on the same device as hidden_states");
+  TORCH_CHECK(norm_weight.is_contiguous(),
+              "add_rms_norm_dynamic_quant: norm_weight must be contiguous");
+  TORCH_CHECK(norm_weight.dim() == 1 && norm_weight.size(0) == hidden_size,
+              "add_rms_norm_dynamic_quant: norm_weight must be 1D with hidden_size elements");
+
+  TORCH_CHECK(smooth_scale.is_cuda() && smooth_scale.device() == device,
+              "add_rms_norm_dynamic_quant: smooth_scale must be a CUDA tensor on the same device as hidden_states");
+  TORCH_CHECK(smooth_scale.is_contiguous(),
+              "add_rms_norm_dynamic_quant: smooth_scale must be contiguous");
+  TORCH_CHECK(smooth_scale.dim() == 1 && smooth_scale.size(0) == hidden_size,
+              "add_rms_norm_dynamic_quant: smooth_scale must be 1D with hidden_size elements");
+
+  TORCH_CHECK(quant_tokens.is_cuda() && quant_tokens.device() == device,
+              "add_rms_norm_dynamic_quant: quant_tokens must be a CUDA tensor on the same device as hidden_states");
+  TORCH_CHECK(quant_tokens.is_contiguous(),
+              "add_rms_norm_dynamic_quant: quant_tokens must be contiguous");
+  TORCH_CHECK(quant_tokens.sizes() == hidden_states.sizes(),
+              "add_rms_norm_dynamic_quant: quant_tokens shape must match hidden_states");
+
+  TORCH_CHECK(per_token_scale.is_cuda() && per_token_scale.device() == device,
+              "add_rms_norm_dynamic_quant: per_token_scale must be a CUDA tensor on the same device as hidden_states");
+  TORCH_CHECK(per_token_scale.is_contiguous(),
+              "add_rms_norm_dynamic_quant: per_token_scale must be contiguous");
+  TORCH_CHECK(per_token_scale.dim() == 1 && per_token_scale.size(0) == num_tokens,
+              "add_rms_norm_dynamic_quant: per_token_scale must be 1D with num_tokens elements");
+
+  if (output_mode == 1) {
+    TORCH_CHECK(after_res.defined(),
+                "add_rms_norm_dynamic_quant: after_res is required when output_mode=1");
+    TORCH_CHECK(after_res.is_cuda() && after_res.device() == device,
+                "add_rms_norm_dynamic_quant: after_res must be a CUDA tensor on the same device as hidden_states");
+    TORCH_CHECK(after_res.is_contiguous(),
+                "add_rms_norm_dynamic_quant: after_res must be contiguous");
+    TORCH_CHECK(after_res.scalar_type() == at::kBFloat16,
+                "add_rms_norm_dynamic_quant: after_res must be bf16");
+    TORCH_CHECK(after_res.sizes() == hidden_states.sizes(),
+                "add_rms_norm_dynamic_quant: after_res shape must match hidden_states");
+  } else if (output_mode == 2) {
+    TORCH_CHECK(after_norm.defined(),
+                "add_rms_norm_dynamic_quant: after_norm is required when output_mode=2");
+    TORCH_CHECK(after_norm.is_cuda() && after_norm.device() == device,
+                "add_rms_norm_dynamic_quant: after_norm must be a CUDA tensor on the same device as hidden_states");
+    TORCH_CHECK(after_norm.is_contiguous(),
+                "add_rms_norm_dynamic_quant: after_norm must be contiguous");
+    TORCH_CHECK(after_norm.scalar_type() == at::kBFloat16,
+                "add_rms_norm_dynamic_quant: after_norm must be bf16");
+    TORCH_CHECK(after_norm.sizes() == hidden_states.sizes(),
+                "add_rms_norm_dynamic_quant: after_norm shape must match hidden_states");
+  }
+
   return addrmsnormdynamicquant_forward_hip(
       hidden_states,
       norm_weight,

@@ -7,6 +7,8 @@ from importlib import import_module
 
 from .existing import (
     AddLn,
+    add_rms_norm_dynamic_quant,
+    addrmsnormdynamicquant,
     CeluGN,
     GroupNorm,
     LayerNorm,
@@ -54,6 +56,8 @@ def __getattr__(name):
 
 
 __all__ = [
+    "add_rms_norm_dynamic_quant",
+    "addrmsnormdynamicquant",
     "rms_norm_dynamic_per_token_quant_sglang",
     "mla_qkv_a_rms_norm_dynamic_per_token_quant_sglang",
     "AddLn",

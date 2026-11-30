@@ -220,6 +220,48 @@ __global__ void rms_fused_kernel_block_align_fwd(
   }
 }
 
+template <typename scalar_t, int VEC_SIZE, int BLOCK_SIZE, int VEC_NUM_PER_THREAD>
+static inline int rms_fused_forward_capacity() {
+  int max_blocks_per_sm = 0;
+  cudaError_t occ_err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+      &max_blocks_per_sm,
+      rms_fused_kernel_block_align_fwd<scalar_t, VEC_SIZE, BLOCK_SIZE, VEC_NUM_PER_THREAD>,
+      BLOCK_SIZE, 0);
+  TORCH_CHECK(occ_err == cudaSuccess, "rmsnorm_forward: occupancy query failed: ",
+              cudaGetErrorString(occ_err));
+  int device = 0;
+  TORCH_CHECK(cudaGetDevice(&device) == cudaSuccess, "rmsnorm_forward: cudaGetDevice failed");
+  cudaDeviceProp prop;
+  TORCH_CHECK(cudaGetDeviceProperties(&prop, device) == cudaSuccess,
+              "rmsnorm_forward: cudaGetDeviceProperties failed");
+  return max_blocks_per_sm * prop.multiProcessorCount;
+}
+
+template <typename scalar_t, int VEC_SIZE, int BLOCK_SIZE, int VEC_NUM_PER_THREAD>
+static inline void launch_rms_fused_forward(
+    scalar_t* output, const scalar_t* input, const scalar_t* gamma,
+    float* global_sum, int* sync_counters, float* rstd_out,
+    int rows, int cols, int elem_per_block, int total_blocks,
+    int max_resident_blocks, float eps, cudaStream_t stream)
+{
+  // rms_fused_kernel_block_align_fwd uses a non-cooperative cross-block spin-wait
+  // (atomicAdd poll on sync_counters) when one row is split across several blocks.
+  // That only terminates when all blocks of the row are resident. Callers check
+  // this and fall back to the grid-stride kernel otherwise; keep the guard so an
+  // oversized multi-block launch can never hang.
+  const int blocks_per_row = cols / elem_per_block;
+  TORCH_CHECK(
+      blocks_per_row <= 1 || total_blocks <= max_resident_blocks,
+      "rmsnorm_forward: internal error: grid of ", total_blocks,
+      " blocks exceeds this device's resident-block capacity (", max_resident_blocks,
+      "); the multi-block-per-row kernel relies on a cross-block spin-wait that "
+      "requires all blocks of a row to be co-resident, so a larger grid would hang.");
+  rms_fused_kernel_block_align_fwd<scalar_t, VEC_SIZE, BLOCK_SIZE, VEC_NUM_PER_THREAD>
+      <<<total_blocks, BLOCK_SIZE, 0, stream>>>(
+          output, input, gamma, global_sum, sync_counters, rstd_out,
+          rows, cols, elem_per_block, eps);
+}
+
 std::tuple<Tensor,Tensor>rmsnorm_forward(const Tensor& self,const Tensor& weight,c10::optional<Tensor>& output_inplace,double ln_epsilon,bool training)
 {
     AT_ASSERTM(self.is_cuda(), "x must on HCU");
@@ -249,15 +291,25 @@ std::tuple<Tensor,Tensor>rmsnorm_forward(const Tensor& self,const Tensor& weight
         constexpr int BLOCK_SIZE = 256;
         constexpr int VEC_NUM = 8;
         constexpr int elem_per_block = BLOCK_SIZE * VEC_SIZE * VEC_NUM;
-        if (cols >= 16384 && cols % elem_per_block == 0) {
+        const bool large_dim_candidate =
+            cols >= 16384 && cols % elem_per_block == 0;
+        int max_resident_blocks = 0;
+        int total_blocks = 0;
+        if (large_dim_candidate) {
+          total_blocks = rows * (cols / elem_per_block);
+          max_resident_blocks =
+              rms_fused_forward_capacity<scalar_t, VEC_SIZE, BLOCK_SIZE, VEC_NUM>();
+        }
+        const int blocks_per_row = cols / elem_per_block;
+        if (large_dim_candidate &&
+            (blocks_per_row <= 1 || total_blocks <= max_resident_blocks)) {
           auto sum_buf = at::zeros({rows}, self.options().dtype(at::kFloat));
           auto sync_buf = at::zeros({rows}, self.options().dtype(at::kInt));
-          const int blocks_per_row = cols / elem_per_block;
-          rms_fused_kernel_block_align_fwd<scalar_t, VEC_SIZE, BLOCK_SIZE, VEC_NUM>
-              <<<rows * blocks_per_row, BLOCK_SIZE, 0, stream>>>(
-                  ret_data, self_data, weight_data,
-                  sum_buf.data_ptr<float>(), sync_buf.data_ptr<int>(),
-                  rstd_data, rows, cols, elem_per_block, static_cast<float>(eps));
+          launch_rms_fused_forward<scalar_t, VEC_SIZE, BLOCK_SIZE, VEC_NUM>(
+              ret_data, self_data, weight_data,
+              sum_buf.data_ptr<float>(), sync_buf.data_ptr<int>(), rstd_data,
+              rows, cols, elem_per_block, total_blocks, max_resident_blocks,
+              static_cast<float>(eps), stream);
         } else if (cols % 16 == 0 && cols<=131072){
           int grid = rows;
           if (rows >= 2) grid = (rows + 1) / 2;

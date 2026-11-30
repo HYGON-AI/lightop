@@ -10,7 +10,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from lightop import add_rms_norm_dynamic_quant
+from lightop.norm import add_rms_norm_dynamic_quant
 
 
 pytestmark = pytest.mark.skipif(
@@ -119,6 +119,28 @@ def test_add_rms_norm_dynamic_quant_after_norm_matches_torch(
     assert result["ok"], result
 
 
+def test_add_rms_norm_dynamic_quant_rejects_cross_device_input() -> None:
+    src = torch.zeros(4, 128, device="cuda", dtype=torch.bfloat16)
+    residual = torch.zeros_like(src, device="cpu")
+    weight = torch.ones(128, device="cuda", dtype=torch.float32)
+    smooth = torch.ones(128, device="cuda", dtype=torch.float32)
+    q = torch.empty_like(src, dtype=torch.int8)
+    scale = torch.empty(4, device="cuda", dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="same device"):
+        add_rms_norm_dynamic_quant(src, weight, smooth, residual, q, scale)
+
+
+def test_add_rms_norm_dynamic_quant_rejects_mismatched_shapes() -> None:
+    src = torch.zeros(4, 128, device="cuda", dtype=torch.bfloat16)
+    residual = torch.zeros(4, 64, device="cuda", dtype=torch.bfloat16)
+    weight = torch.ones(128, device="cuda", dtype=torch.float32)
+    smooth = torch.ones(128, device="cuda", dtype=torch.float32)
+    q = torch.empty_like(src, dtype=torch.int8)
+    scale = torch.empty(4, device="cuda", dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="shape must match"):
+        add_rms_norm_dynamic_quant(src, weight, smooth, residual, q, scale)
+
+
 def main() -> int:
     cases = []
     for h in (2048, 4096, 5120, 3072, 7168):
@@ -137,7 +159,6 @@ def main() -> int:
             extras.append(f"after_res={r['after_res']:.6g}")
         if "after_norm_vs_torch_rms" in r:
             extras.append(f"an_vs_torch={r['after_norm_vs_torch_rms']:.6g}")
-            extras.append(f"an_vs_xw={r['after_norm_vs_x_times_w']:.6g}")
         extra_s = (" " + " ".join(extras)) if extras else ""
         print(
             f"[{status}] {r['tag']} q_diff={r['q_max_diff']} "

@@ -785,24 +785,11 @@ __global__ void rms_fused_kernel_block_align(
 
 
 template <typename scalar_t, typename T_ACC, bool IS_GEMMA, bool APPLY_CLAMP>
-static inline void launch_rms_fused_large(
-    scalar_t* input, scalar_t* output, scalar_t* gamma,
-    float* global_sum, int* sync_counters,
-    int rows, int cols, T_ACC eps, T_ACC limit, cudaStream_t stream)
-{
+static inline int rms_fused_large_capacity() {
   // Match notes / softmax: BLOCK=256, VEC_NUM=8, fp32 Vec=4→tile8192, half Vec=8→tile16384
   constexpr int VEC_SIZE = (sizeof(scalar_t) == 4) ? 4 : 8;
   constexpr int BLOCK_SIZE = 256;
   constexpr int VEC_NUM_PER_THREAD = 8;
-  constexpr int elem_per_block = BLOCK_SIZE * VEC_SIZE * VEC_NUM_PER_THREAD;
-  const int blocks_per_row = cols / elem_per_block;
-  const int total_blocks = rows * blocks_per_row;
-
-  // rms_fused_kernel_block_align uses a non-cooperative cross-block spin-wait
-  // (atomicAdd poll on sync_counters) to synchronize all blocks of a row, which
-  // only terminates if every block in the launch can be resident simultaneously.
-  // Verify the grid fits in the device's resident-block capacity before launching;
-  // otherwise fail loudly instead of hanging forever.
   int max_blocks_per_sm = 0;
   cudaError_t occ_err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
       &max_blocks_per_sm,
@@ -816,19 +803,88 @@ static inline void launch_rms_fused_large(
   cudaDeviceProp prop;
   TORCH_CHECK(cudaGetDeviceProperties(&prop, device) == cudaSuccess,
               "fused_add_rms_norm: cudaGetDeviceProperties failed");
-  const int max_resident_blocks = max_blocks_per_sm * prop.multiProcessorCount;
+  return max_blocks_per_sm * prop.multiProcessorCount;
+}
+
+template <typename scalar_t, typename T_ACC, bool IS_GEMMA, bool APPLY_CLAMP>
+static inline void launch_rms_fused_large(
+    scalar_t* input, scalar_t* output, scalar_t* gamma,
+    float* global_sum, int* sync_counters,
+    int rows, int cols, int max_resident_blocks,
+    T_ACC eps, T_ACC limit, cudaStream_t stream)
+{
+  constexpr int VEC_SIZE = (sizeof(scalar_t) == 4) ? 4 : 8;
+  constexpr int BLOCK_SIZE = 256;
+  constexpr int VEC_NUM_PER_THREAD = 8;
+  constexpr int elem_per_block = BLOCK_SIZE * VEC_SIZE * VEC_NUM_PER_THREAD;
+  const int blocks_per_row = cols / elem_per_block;
+  const int total_blocks = rows * blocks_per_row;
+
+  // rms_fused_kernel_block_align uses a non-cooperative cross-block spin-wait
+  // (atomicAdd poll on sync_counters) when one row is split across several
+  // blocks. That only terminates if all blocks of the row can be resident at the
+  // same time. try_launch_rms_fused_large() checks this and falls back to the
+  // grid-stride kernel otherwise. Keep the check as a final guard so an
+  // accidental oversized multi-block launch can never hang.
   TORCH_CHECK(
-      total_blocks <= max_resident_blocks,
-      "fused_add_rms_norm: grid of ", total_blocks,
+      blocks_per_row <= 1 || total_blocks <= max_resident_blocks,
+      "fused_add_rms_norm: internal error: grid of ", total_blocks,
       " blocks exceeds this device's resident-block capacity (", max_resident_blocks,
-      "); the large-dim fused kernel relies on a cross-block spin-wait that requires "
-      "all blocks of the launch to be co-resident, so a larger grid would hang. "
-      "Reduce the batch size or hidden_size for this call.");
+      "); the multi-block-per-row kernel relies on a cross-block spin-wait that "
+      "requires all blocks of a row to be co-resident, so a larger grid would hang.");
 
   rms_fused_kernel_block_align<
       scalar_t, T_ACC, VEC_SIZE, BLOCK_SIZE, VEC_NUM_PER_THREAD, IS_GEMMA, APPLY_CLAMP>
       <<<total_blocks, BLOCK_SIZE, 0, stream>>>(
       output, input, gamma, global_sum, sync_counters, rows, cols, elem_per_block, eps, limit);
+}
+
+// Launch the large-dim kernel when it is safe: a one-block-per-row launch has no
+// cross-block dependency, while a multi-block-per-row launch needs the whole grid
+// resident. Otherwise return false so the caller can use the grid-stride row
+// kernel, which has no cross-block synchronization and is safe for any grid size.
+template <typename scalar_t, typename T_ACC, bool IS_GEMMA, bool APPLY_CLAMP>
+static inline bool try_launch_rms_fused_large(
+    torch::Tensor& input, torch::Tensor& output, torch::Tensor& weight,
+    int rows, int cols, T_ACC eps, T_ACC limit, cudaStream_t stream)
+{
+  constexpr int VEC_SIZE = (sizeof(scalar_t) == 4) ? 4 : 8;
+  constexpr int BLOCK_SIZE = 256;
+  constexpr int VEC_NUM_PER_THREAD = 8;
+  constexpr int elem_per_block = BLOCK_SIZE * VEC_SIZE * VEC_NUM_PER_THREAD;
+  const int blocks_per_row = cols / elem_per_block;
+  const int total_blocks = rows * blocks_per_row;
+  const int max_resident_blocks =
+      rms_fused_large_capacity<scalar_t, T_ACC, IS_GEMMA, APPLY_CLAMP>();
+  // A one-block-per-row launch has no cross-block dependency, so it is safe even
+  // when the grid is larger than the device's resident-block capacity.
+  if (blocks_per_row > 1 && total_blocks > max_resident_blocks) {
+    return false;
+  }
+
+  auto input_c = input.expect_contiguous();
+  auto output_c = output.expect_contiguous();
+  auto weight_c = weight.expect_contiguous();
+  const size_t need_sum = (size_t)rows * sizeof(float);
+  const size_t need_sync = (size_t)rows * sizeof(int);
+  // Per-call workspace from the PyTorch caching allocator (stream-ordered): the
+  // previous per-device static cache released its mutex before the async kernels
+  // ran, so two streams could memset and consume the same sums/sync buffers.
+  auto workspace = at::empty({static_cast<int64_t>(need_sum + need_sync)},
+                             input.options().dtype(at::kByte));
+  float* sum_ptr = reinterpret_cast<float*>(workspace.data_ptr());
+  int* sync_ptr = reinterpret_cast<int*>(sum_ptr + (size_t)rows);
+  hipMemsetAsync(sum_ptr, 0, need_sum, stream);
+  hipMemsetAsync(sync_ptr, 0, need_sync, stream);
+
+  // Use the untyped accessor: bf16 is dispatched as uint16_t, which does not
+  // match the tensor's scalar type for Tensor::data_ptr<T>().
+  launch_rms_fused_large<scalar_t, T_ACC, IS_GEMMA, APPLY_CLAMP>(
+      reinterpret_cast<scalar_t*>(input_c->data_ptr()),
+      reinterpret_cast<scalar_t*>(output_c->data_ptr()),
+      reinterpret_cast<scalar_t*>(weight_c->data_ptr()), sum_ptr, sync_ptr,
+      rows, cols, max_resident_blocks, eps, limit, stream);
+  return true;
 }
 
 template <typename scalar_t, typename weight_t, typename T_ACC, int Vec=4, int block_size=512,
@@ -944,25 +1000,11 @@ void rms_norm_opt_impl(torch::Tensor& out,    // [..., hidden_size]
   const int epb = (input.element_size() == 4) ? 8192 : 16384;
   if (ptrs_are_aligned && small_ptrs_are_aligned &&
       hidden_size >= 16384 && hidden_size % epb == 0) {
-    // Per-call workspace from the PyTorch caching allocator (stream-ordered): the
-    // previous per-device static cache released its mutex before the async kernels
-    // ran, so two streams could memset and consume the same sums/sync buffers.
-    const size_t need_sum = (size_t)num_tokens * sizeof(float);
-    const size_t need_sync = (size_t)num_tokens * sizeof(int);
-    auto workspace = at::empty({static_cast<int64_t>(need_sum + need_sync)},
-                               input.options().dtype(at::kByte));
-    float* sum_ptr = reinterpret_cast<float*>(workspace.data_ptr());
-    int* sync_ptr = reinterpret_cast<int*>(sum_ptr + (size_t)num_tokens);
-    hipMemsetAsync(sum_ptr, 0, need_sum, stream);
-    hipMemsetAsync(sync_ptr, 0, need_sync, stream);
-
+    bool launched = false;
     // bf16: dispatch as uint16_t like softmax (avoid c10::BFloat16 in hot kernel)
     if (input.scalar_type() == at::ScalarType::BFloat16) {
-      launch_rms_fused_large<uint16_t, float, IS_GEMMA, APPLY_CLAMP>(
-          reinterpret_cast<uint16_t*>(input.expect_contiguous()->data_ptr()),
-          reinterpret_cast<uint16_t*>(out.expect_contiguous()->data_ptr()),
-          reinterpret_cast<uint16_t*>(weight.expect_contiguous()->data_ptr()),
-          sum_ptr, sync_ptr, num_tokens, hidden_size,
+      launched = try_launch_rms_fused_large<uint16_t, float, IS_GEMMA, APPLY_CLAMP>(
+          input, out, weight, num_tokens, hidden_size,
           static_cast<float>(epsilon), static_cast<float>(limit), stream);
     } else {
       AT_DISPATCH_FLOATING_TYPES_AND(
@@ -971,15 +1013,17 @@ void rms_norm_opt_impl(torch::Tensor& out,    // [..., hidden_size]
         "rms_fused_kernel_block_align",
         [&] {
           using T_ACC = at::acc_type<scalar_t, true>;
-          T_ACC eps = epsilon;
-          launch_rms_fused_large<scalar_t, T_ACC, IS_GEMMA, APPLY_CLAMP>(
-              input.expect_contiguous()->data_ptr<scalar_t>(),
-              out.expect_contiguous()->data_ptr<scalar_t>(),
-              weight.expect_contiguous()->data_ptr<scalar_t>(),
-              sum_ptr, sync_ptr, num_tokens, hidden_size, eps, static_cast<T_ACC>(limit), stream);
+          launched = try_launch_rms_fused_large<scalar_t, T_ACC, IS_GEMMA, APPLY_CLAMP>(
+              input, out, weight, num_tokens, hidden_size,
+              static_cast<T_ACC>(epsilon), static_cast<T_ACC>(limit), stream);
         });
     }
-    return;
+    if (launched) {
+      return;
+    }
+    // The multi-block-per-row kernel needs every block of the grid resident. If
+    // this shape exceeds that capacity, fall through to the grid-stride row
+    // kernel below instead of throwing or risking a cross-block spin-wait hang.
   }
 
   if(hidden_size%16==0&&hidden_size<=131072&&ptrs_are_aligned){
