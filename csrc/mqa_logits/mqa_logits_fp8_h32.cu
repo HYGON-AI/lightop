@@ -9,7 +9,6 @@
 
 #include <cstring>
 #include <limits>
-#include <type_traits>
 
 namespace lightop::mqa_fp8_h32 {
 namespace {
@@ -43,13 +42,6 @@ __device__ __forceinline__ bf16x4 load_fp8x4(const uint8_t* src) {
             fp8_to_bf16_bits(src[2]), fp8_to_bf16_bits(src[3])};
 }
 
-struct RaggedKeys {
-    const uint8_t* data;
-    const float* scales;
-    const int32_t* starts;
-    const int32_t* ends;
-};
-
 struct PagedKeys {
     const uint8_t* data;
     const int32_t* lengths;
@@ -62,9 +54,8 @@ struct PagedKeys {
     bool lengths_per_row;
 };
 
-template <typename Keys>
-__global__ void mqa_logits(
-    const uint8_t* queries, const float* weights, Keys keys, float* output,
+__global__ void paged_mqa_ps16(
+    const uint8_t* queries, const float* weights, PagedKeys keys, float* output,
     int columns, int blocks_per_row) {
 #if defined(__gfx938__)
     const int lane = threadIdx.x % kWave;
@@ -79,26 +70,18 @@ __global__ void mqa_logits(
     const uint8_t* key = nullptr;
     int slot = 0;
 
-    if constexpr (std::is_same_v<Keys, PagedKeys>) {
-        const int64_t request = query / keys.next_n;
-        const int64_t length = keys.lengths_per_row ? keys.lengths[query] :
-            static_cast<int64_t>(keys.lengths[request]) - keys.next_n + query % keys.next_n + 1;
-        const int64_t page_id = pos / keys.page_size;
-        valid = valid && pos < length && page_id < keys.table_width;
-        const int physical = valid ? keys.table[request * keys.table_width + page_id] : -1;
-        valid = valid && physical >= 0 && physical < keys.pages;
-        if (valid) {
-            const uint8_t* page = keys.data + physical * keys.page_stride;
-            slot = pos % keys.page_size;
-            key = page + (slot / 16) * (16 * kDim) + (slot % 16) * 16;
-            scale = reinterpret_cast<const float*>(page + keys.page_size * kDim)[slot];
-        }
-    } else {
-        valid = valid && pos >= keys.starts[query] && pos < keys.ends[query];
-        if (valid) {
-            key = keys.data + pos * kDim;
-            scale = keys.scales[pos];
-        }
+    const int64_t request = query / keys.next_n;
+    const int64_t length = keys.lengths_per_row ? keys.lengths[query] :
+        static_cast<int64_t>(keys.lengths[request]) - keys.next_n + query % keys.next_n + 1;
+    const int64_t page_id = pos / keys.page_size;
+    valid = valid && pos < length && page_id < keys.table_width;
+    const int physical = valid ? keys.table[request * keys.table_width + page_id] : -1;
+    valid = valid && physical >= 0 && physical < keys.pages;
+    if (valid) {
+        const uint8_t* page = keys.data + physical * keys.page_stride;
+        slot = pos % keys.page_size;
+        key = page + (slot / 16) * (16 * kDim) + (slot % 16) * 16;
+        scale = reinterpret_cast<const float*>(page + keys.page_size * kDim)[slot];
     }
 
     float score = -INFINITY;
@@ -109,11 +92,7 @@ __global__ void mqa_logits(
         for (int k = 0; k < kDim / 16; ++k) {
             bf16x4 kv = {};
             if (valid) {
-                if constexpr (std::is_same_v<Keys, PagedKeys>) {
-                    kv = load_fp8x4(key + k * 256 + head_group * 4);
-                } else {
-                    kv = load_fp8x4(key + k * 16 + head_group * 4);
-                }
+                kv = load_fp8x4(key + k * 256 + head_group * 4);
             }
 #pragma unroll
             for (int pair = 0; pair < 2; ++pair) {
@@ -129,22 +108,14 @@ __global__ void mqa_logits(
 #pragma unroll
             for (int elem = 0; elem < 4; ++elem) {
                 const int head = pair * 16 + elem * 4 + head_group;
-                float value = acc[pair][elem];
-                if constexpr (std::is_same_v<Keys, RaggedKeys>) {
-                    // vLLM materializes each head score in BF16 before applying
-                    // the per-key scale and ReLU. Decode keeps the FP32 dot.
-                    value = static_cast<float>(c10::BFloat16(value)) * scale;
-                }
+                const float value = acc[pair][elem];
                 const float relu = value < 0 ? 0 : value;
                 sum += relu * weights[query * kHeads + head];
             }
         }
         sum += __shfl_xor(sum, 16, kWave);
         sum += __shfl_xor(sum, 32, kWave);
-        if constexpr (std::is_same_v<Keys, PagedKeys>) {
-            sum *= scale;
-        }
-        if (valid) score = sum;
+        if (valid) score = sum * scale;
     }
 
     if (lane < kKeysPerWave && pos < columns) {
@@ -161,8 +132,7 @@ void require_tensor(const at::Tensor& tensor, const at::Tensor& q, at::ScalarTyp
                 name, " must have dtype ", dtype, " and be on the query device");
 }
 
-template <typename Keys>
-torch::Tensor launch(const at::Tensor& q, const at::Tensor& weights, Keys keys,
+torch::Tensor launch(const at::Tensor& q, const at::Tensor& weights, PagedKeys keys,
                      int64_t rows, int64_t columns) {
     TORCH_CHECK(columns >= 0 && columns <= std::numeric_limits<int>::max(),
                 "FP8 H32 MQA output width must fit an int32");
@@ -176,41 +146,13 @@ torch::Tensor launch(const at::Tensor& q, const at::Tensor& weights, Keys keys,
     TORCH_CHECK(rows <= std::numeric_limits<int>::max() / blocks_per_row,
                 "FP8 H32 MQA launch grid is too large");
     const auto stream = at::cuda::getCurrentCUDAStream(q.get_device());
-    mqa_logits<<<rows * blocks_per_row, kWavesPerBlock * kWave, 0, stream>>>(
+    paged_mqa_ps16<<<rows * blocks_per_row, kWavesPerBlock * kWave, 0, stream>>>(
         reinterpret_cast<const uint8_t*>(q.const_data_ptr()), weights.const_data_ptr<float>(),
         keys, logits.mutable_data_ptr<float>(), static_cast<int>(columns), blocks_per_row);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return logits;
 }
 } // namespace
-
-torch::Tensor fp8_mqa_logits_bf16_scores(
-    const at::Tensor& q, const at::Tensor& k, const at::Tensor& weights,
-    const at::Tensor& starts, const at::Tensor& ends, const at::Tensor& scales) {
-    require_tensor(q, q, at::kFloat8_e4m3fn, "q");
-    require_tensor(k, q, at::kFloat8_e4m3fn, "k");
-    require_tensor(weights, q, at::kFloat, "weights");
-    require_tensor(starts, q, at::kInt, "starts");
-    require_tensor(ends, q, at::kInt, "ends");
-    require_tensor(scales, q, at::kFloat, "scales");
-    TORCH_CHECK(q.dim() == 3 && q.size(1) == kHeads && q.size(2) == kDim &&
-                k.dim() == 2 && k.size(1) == kDim &&
-                weights.sizes() == at::IntArrayRef({q.size(0), kHeads}) &&
-                starts.sizes() == at::IntArrayRef({q.size(0)}) && starts.sizes() == ends.sizes() &&
-                scales.sizes() == at::IntArrayRef({k.size(0)}),
-                "FP8 ragged MQA requires q [Q,32,128], k [K,128], weights [Q,32], "
-                "starts/ends [Q] and scales [K]");
-
-    const c10::cuda::CUDAGuard guard(q.device());
-    const auto keys = k.contiguous();
-    const auto gains = scales.contiguous();
-    const auto lo = starts.contiguous();
-    const auto hi = ends.contiguous();
-    const RaggedKeys inputs{reinterpret_cast<const uint8_t*>(keys.const_data_ptr()),
-                            gains.const_data_ptr<float>(), lo.const_data_ptr<int32_t>(),
-                            hi.const_data_ptr<int32_t>()};
-    return launch(q.contiguous(), weights.contiguous(), inputs, q.size(0), k.size(0));
-}
 
 torch::Tensor fp8_paged_mqa_logits_ps16(
     const at::Tensor& q, const at::Tensor& cache, const at::Tensor& weights,

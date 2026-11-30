@@ -13,7 +13,7 @@ KernelConfig resolve(const MqaFp8Params &p) {
 }
 
 hipError_t launch(const MqaFp8Params &p, const KernelConfig &config, hipStream_t stream,
-                  uint32_t max_grid_x, uint32_t max_grid_y) {
+                  uint32_t max_grid_x, uint32_t max_grid_y, bool round_scores_bf16) {
     LaunchGrid grid;
     if (!make_grid(p, config, max_grid_x, max_grid_y, grid)) {
         return hipErrorInvalidValue;
@@ -26,7 +26,7 @@ hipError_t launch(const MqaFp8Params &p, const KernelConfig &config, hipStream_t
         kernel = mqa_select_m64(p);
         break;
     case KernelKind::M16:
-        kernel = mqa_select_m16(p, config.block_n);
+        kernel = round_scores_bf16 ? mqa_select_m16_bf16_scores() : mqa_select_m16(p, config.block_n);
         break;
     case KernelKind::QH:
         kernel = mqa_select_qh(p, config.block_n);

@@ -4,6 +4,7 @@
 #include "mqa_logits_fp8_interface.h"
 #include "mqa_logits_fp8_dispatch.h"
 #include "../memory.h"
+#include "../mqa_logits_api.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <algorithm>
@@ -43,13 +44,12 @@ void check_disjoint(const ByteRows &out, const ByteRows &input, const char *name
     TORCH_CHECK(!lightop::mqa_beta::rows_overlap(out, input), "mqa_logits beta FP8: D_out overlaps ",
                 name);
 }
-} // namespace
 
-torch::Tensor mqa_logits_fp8(const torch::Tensor &Q, const torch::Tensor &K,
+torch::Tensor mqa_logits_fp8_impl(const torch::Tensor &Q, const torch::Tensor &K,
                              const torch::Tensor &weights, const torch::Tensor &ks,
                              const torch::Tensor &ke, int m, int n, int h, int d,
                              const torch::optional<torch::Tensor> &kv_scale, bool clean_logits,
-                             const torch::optional<torch::Tensor> &out) {
+                             const torch::optional<torch::Tensor> &out, bool round_scores_bf16) {
     using namespace lightop::mqa_fp8;
     TORCH_CHECK(Q.defined() && Q.is_cuda(), "mqa_logits beta FP8 requires CUDA/HIP Q");
     TORCH_CHECK(Q.scalar_type() == at::ScalarType::Float8_e4m3fn,
@@ -138,9 +138,37 @@ torch::Tensor mqa_logits_fp8(const torch::Tensor &Q, const torch::Tensor &K,
     p.ke = ke.data_ptr<int32_t>();
     p.clean_logits = clean_logits;
     const auto stream = at::cuda::getCurrentCUDAStream(Q.get_device());
-    status = launch(p, resolve(p), stream, prop.maxGridSize[0], prop.maxGridSize[1]);
+    const auto config = round_scores_bf16 ? KernelConfig{KernelKind::M16, 128} : resolve(p);
+    status = launch(p, config, stream, prop.maxGridSize[0], prop.maxGridSize[1], round_scores_bf16);
     TORCH_CHECK(status == hipSuccess,
                 "mqa_logits FP8 launch/configuration failed: ", hipGetErrorString(status));
     return result;
 }
+} // namespace
+
+torch::Tensor mqa_logits_fp8(const torch::Tensor &Q, const torch::Tensor &K,
+                             const torch::Tensor &weights, const torch::Tensor &ks,
+                             const torch::Tensor &ke, int m, int n, int h, int d,
+                             const torch::optional<torch::Tensor> &kv_scale, bool clean_logits,
+                             const torch::optional<torch::Tensor> &out) {
+    return mqa_logits_fp8_impl(Q, K, weights, ks, ke, m, n, h, d, kv_scale, clean_logits, out,
+                               false);
+}
 } // namespace at::native
+
+namespace lightop::mqa_fp8_h32 {
+torch::Tensor fp8_mqa_logits_bf16_scores(
+    const at::Tensor& q, const at::Tensor& k, const at::Tensor& weights,
+    const at::Tensor& starts, const at::Tensor& ends, const at::Tensor& scales) {
+    TORCH_CHECK(q.dim() == 3 && q.size(1) == 32 && q.size(2) == 128 &&
+                k.dim() == 2 && k.size(1) == 128 &&
+                q.size(0) <= std::numeric_limits<int>::max() &&
+                k.size(0) <= std::numeric_limits<int>::max() &&
+                starts.sizes() == at::IntArrayRef({q.size(0)}) && starts.sizes() == ends.sizes() &&
+                scales.sizes() == at::IntArrayRef({k.size(0)}),
+                "FP8 ragged MQA requires q [Q,32,128], k [K,128], starts/ends [Q] and scales [K]");
+    return at::native::mqa_logits_fp8_impl(
+        q.contiguous(), k.contiguous(), weights.contiguous(), starts.contiguous(), ends.contiguous(),
+        q.size(0), k.size(0), 32, 128, scales.contiguous(), true, torch::nullopt, true);
+}
+} // namespace lightop::mqa_fp8_h32
