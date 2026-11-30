@@ -12,6 +12,7 @@ from ..reshape_and_cache_cuda import reshape_and_cache_cuda
 from .dequantize_k_cache_paged import (
     dequantize_k_cache_paged_hcu_counted,
     dsv4_dequantize_k_cache_paged_out,
+    x3_dequantize_attention_rows,
 )
 from .topk_workspace import (
     prefill_gather_physical_kv,
@@ -35,6 +36,7 @@ __all__ = [
     "dsv4_pack_sparse_topk_workspace",
     "dsv4_dequantize_sparse_topk_out",
     "dsv4_dequantize_k_cache_paged_out",
+    "x3_dequantize_attention_rows",
     "dequantize_k_cache_paged_hcu_counted",
     "hcu_alloc_extend_kernel",
     "fuse_act_quant_and_store_index_k_cache",
@@ -58,3 +60,11 @@ for _name in ("fused_quantize_and_store_mla_kv_cache_dual", "main_kv_loc_to_comp
 
 from .native import dsv4_gather_upconvert_compact_k_cache_paged
 __all__.append("dsv4_gather_upconvert_compact_k_cache_paged")
+
+# Native extensions predating these optional paged-cache operators still import.
+from .. import op as _native
+
+for _name in ("compact_page_writes", "x3_decode_index_state", "x3_decode_overlap_history"):
+    if hasattr(_native, _name):
+        globals()[_name] = getattr(_native, _name)
+        __all__.append(_name)

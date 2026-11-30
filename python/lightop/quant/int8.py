@@ -32,6 +32,9 @@ if _int8_method not in ("segments", "native", "triton"):
     raise ValueError("LIGHTOP_PER_TOKEN_INT8_METHOD must be segments, native, or triton")
 
 
+try_stage_moe_int8_out = getattr(lightop_native, "try_stage_moe_int8_out", None)
+
+
 def per_token_quant_int8(x):
     """Apply symmetric per-token INT8 quantization.
 
@@ -83,6 +86,11 @@ def per_token_quant_int8(x):
         _wide_int8(x_q, x, scales, 64)
         return x_q, scales
     return _per_token_quant_int8_triton(x)
+
+
+def per_token_quant_int8_x3_decode(x):
+    """Quantize contiguous gfx936 BF16 rows with widths 1792, 2048, 4096 or 14336."""
+    return tuple(lightop_native.x3_per_token_int8(x))
 
 
 def per_token_dynamic_quant_int8(
@@ -139,4 +147,5 @@ __all__ = [
     "per_token_dynamic_quant_int8",
     "per_token_group_quant_int8",
     "per_token_quant_int8",
+    "per_token_quant_int8_x3_decode",
 ]

@@ -145,6 +145,18 @@ def paged_mqa_logits(
     )
 
 
+def ordered_mqa_logits_bf16(q, k, weights, lengths, width, *, slots=None, blocks=None):
+    """Score BF16 index keys using ordered FP32 dot and 32-head reductions.
+
+    Optional int32 slots map logical positions to physical keys independently
+    per query. Optional sorted logical block IDs select groups of eight keys.
+    Invalid positions are filled with negative infinity.
+    """
+    from .. import op
+
+    return op.ordered_mqa_logits_bf16(q, k, weights, lengths, width, slots, blocks)
+
+
 def paged_mqa_logits_fp4(q, q_sf, kv_cache, weights, context_lens, block_table,
                          schedule_meta=None, max_context_len=None,
                          table_block_size=64, out=None, rows_per_request=1):
@@ -252,6 +264,20 @@ def dsv41_select_candidate_blocks(logits, seq_lens, topk_blocks, block_size=8):
     return out_mask, out_block_ids
 
 
+def adaptive_top256_logical_ids(scores, lengths, *, sort_indices=False):
+    """Return Top256 logical positions, optionally in ascending position order, with -1 for padding."""
+    from .. import op
+
+    return op.adaptive_top256_logical_ids(scores, lengths, sort_indices)
+
+
+def ordered_top256_logical_ids(selected, prefix=0):
+    """Return ascending int64 logical IDs, with virtual prefix IDs mapped to -1."""
+    from .. import op
+
+    return op.ordered_top256_logical_ids(selected, prefix)
+
+
 def dsv41_ragged_topk_postprocess(scores, selected, offsets, slots, out_pages,
                                   out_raw=None, mask_scores=False):
     """Filter/sort ragged selections and write physical and optional raw IDs.
@@ -321,6 +347,9 @@ __all__ = [
     "get_paged_mqa_logits_fp4_metadata",
     "get_paged_sparse_mqa_logits_metadata",
     "mqa_logits",
+    "x3_paged_mqa_logits_int8",
+    "x3_filter_paged_top256",
+    "gather_paged_index_rows",
     "paged_mqa_logits",
     "paged_mqa_logits_persisten",
     "paged_mqa_logits_fp4",
@@ -330,6 +359,9 @@ __all__ = [
     "dsv41_pair_partners",
     "dsv41_build_swa_token_ids",
     "dsv41_remap_indices_to_staging",
+    "adaptive_top256_logical_ids",
+    "ordered_top256_logical_ids",
+    "ordered_mqa_logits_bf16",
     "dsv41_ragged_topk_postprocess",
     "page_mqa_logits_sparse_mask",
 ]
@@ -801,3 +833,30 @@ def paged_mqa_topk_sampled_int8(q, kv, weights, lengths, block_table,
         q, kv, weights, lengths, block_table, page_table_1,
         cu_seqlens_q, max_context_len,
     )
+
+
+def x3_paged_mqa_logits_int8(query, keys, scales, weights, positions, requests, valid, table, width):
+    """Score paged INT8 index keys and return FP32 logits and per-query lengths.
+
+    Keys and scales may be views of packed storage with independent row strides.
+    Only the prefix below each returned length is initialized.
+    """
+    from .. import op
+
+    return op.x3_paged_mqa_logits_int8(
+        query, keys, scales, weights, positions, requests, valid, table, width,
+    )
+
+
+def x3_filter_paged_top256(indices, scores, lengths):
+    """Remove invalid indices from sorted Top256 selections and left-pad with -1."""
+    from .. import op
+
+    return op.x3_filter_paged_top256(indices, scores, lengths)
+
+
+def gather_paged_index_rows(keys, scales, table, requests, lengths, first, count):
+    """Gather and dequantize a logical slice of paged INT8 index keys to BF16."""
+    from .. import op
+
+    return op.gather_paged_index_rows(keys, scales, table, requests, lengths, first, count)
