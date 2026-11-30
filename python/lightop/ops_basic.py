@@ -1,10 +1,31 @@
-"""Elementwise helpers ported from custom_ops."""
+"""Standalone elementwise activation and natural-log wrappers.
+
+GELU and SiLU do not add new device math: they call the ``gelu_kernel``,
+``gelu_tanh_kernel`` and ``silu_kernel`` functors already used by the gated
+``gelu_and_mul_opt``, ``gelu_tanh_and_mul_opt`` and ``silu_and_mul_opt``
+operators in ``csrc/kernels/activation_kernels_opt.cu``.
+
+``log`` is a genuinely new operator. LightOp previously had no elementwise
+natural-log entry: ``mqa_logits`` is an attention kernel and
+``fuse_logsoftmax`` is a softmax epilogue, so neither is a general
+``torch.log`` implementation. The CUDA fast path is implemented in
+``csrc/kernels/log_opt.cu``; other devices/dtypes fall back to ``torch.log``.
+"""
 
 from __future__ import annotations
 
 import torch
 
 from . import op
+
+__all__ = [
+    "gelu",
+    "gelu_out",
+    "silu",
+    "silu_out",
+    "log",
+    "log_out",
+]
 
 
 def gelu(x: torch.Tensor, approximate: str = "none") -> torch.Tensor:

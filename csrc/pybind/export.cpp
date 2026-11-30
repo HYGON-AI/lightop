@@ -656,7 +656,8 @@ void silu_and_mul_opt(torch::Tensor& out,torch::Tensor& input);
 void gelu_and_mul_opt(torch::Tensor& out,torch::Tensor& input);
 void gelu_tanh_and_mul_opt(torch::Tensor& out,torch::Tensor& input); 
 void relu2_opt(torch::Tensor& out,torch::Tensor& input); 
-// P1 custom_ops ports
+// Elementwise activations: gelu/silu reuse the functors in
+// kernels/activation_kernels_opt.cu; log is a new natural-log operator.
 Tensor gelu_opt(const Tensor& input, c10::string_view approximate);
 Tensor gelu_opt_out(const Tensor& input, Tensor& output, c10::string_view approximate);
 Tensor silu_opt(const Tensor& input);

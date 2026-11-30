@@ -4,6 +4,15 @@
 // Elementwise natural log for LightOP. CUDA-style source; hipify at build.
 // Vec8 half/bf16 + Vec4 fp32. gfx938: packed HCU cvt + amdgcn log2 * ln2.
 // fp16 nvec=8 (retry after cheap log2); bf16 nvec=8; fp32 nvec=4 from 1M elems.
+//
+// Scope note: LightOp has no general torch.log-equivalent operator before this
+// file. The existing "log" names are different computations and are not
+// reused here: mqa_logits produces attention logits, and fuse_logsoftmax /
+// LogSoftMax epilogues fuse log-sum-exp into softmax. Those cannot implement
+// elementwise natural log without a matmul or a softmax reduction, so
+// lightop.log is a new operator rather than a second implementation of an
+// existing one. Its Python wrapper falls back to torch.log outside the
+// supported CUDA/dtype fast path.
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

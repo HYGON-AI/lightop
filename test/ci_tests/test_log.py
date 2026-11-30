@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Accuracy: lightop.log vs torch.log."""
+"""Accuracy: lightop.log vs torch.log.
+
+lightop.log is a new elementwise natural-log operator. It is not a second
+implementation of an existing LightOp op: mqa_logits is an attention kernel and
+fuse_logsoftmax is a softmax epilogue, so neither provides torch.log semantics.
+This test also pins the public entry points to the same Python objects from the
+top-level and activation category packages.
+"""
 from __future__ import annotations
 
 import torch
@@ -32,6 +39,14 @@ def _check(got: torch.Tensor, ref: torch.Tensor, tag: str, dtype: torch.dtype) -
     assert ok, f"log {tag} dtype={dtype} max_abs={max_abs} nan_ok={nan_ok} inf_ok={inf_ok}"
 
 
+def test_log_category_exports() -> None:
+    import lightop
+    import lightop.activation
+
+    assert lightop.activation.log is lightop.log
+    assert lightop.activation.log_out is lightop.log_out
+
+
 def test_log() -> None:
     assert torch.cuda.is_available()
     torch.manual_seed(2)
@@ -50,4 +65,5 @@ def test_log() -> None:
 
 
 if __name__ == "__main__":
+    test_log_category_exports()
     test_log()
