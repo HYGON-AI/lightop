@@ -1661,6 +1661,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("candidate_query_lens") = std::nullopt);
   m.attr("_fp8_fp4_mqa_logits_supports_candidates") = true;
   m.def("paged_mqa_logits", &lightop::deep_gemm::paged_mqa_logits,"paged_mqa_logits");
+  m.attr("PAGED_MQA_GROUPED_INT8_VERSION") = 3;
+  m.def("paged_mqa_logits_grouped_int8",
+        &lightop::deep_gemm::paged_mqa_logits_grouped_int8,
+        "Request-grouped INT8 paged MQA logits on gfx936/80CU",
+        py::arg("q"), py::arg("kv"), py::arg("weights"),
+        py::arg("context_lens"), py::arg("block_table"),
+        py::arg("max_context_len"), py::arg("persistent_ctas"),
+        py::arg("waves"), py::arg("tiles"), py::arg("rows_per_request"));
   m.def("paged_mqa_logits_persisten", &lightop::deep_gemm::paged_mqa_logits_persisten,
         "dense persistent paged MQA logits with per-request KV reuse",
         py::arg("q"), py::arg("fused_kv_cache"), py::arg("weights"),
@@ -1945,6 +1953,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
  m.def("cp_gather_and_upconvert_fp8_kv_cache", &at::native::cp_gather_and_upconvert_fp8_kv_cache, "cp_gather_and_upconvert_fp8_kv_cache");   
  m.def("prefill_gather_and_upconvert_fp8_kv_cache", &at::native::prefill_gather_and_upconvert_fp8_kv_cache, "prefill_gather_and_upconvert_fp8_kv_cache");
  m.def("decode_gather_and_up_convert", &at::native::decode_gather_and_up_convert, "decode_gather_and_up_convert");
+ m.attr("DECODE_GATHER_NO_ROPE_DEDUP_VERSION") = 1;
  m.def(
      "decode_gather_and_up_convert_with_indices",
      &at::native::decode_gather_and_up_convert_with_indices,
