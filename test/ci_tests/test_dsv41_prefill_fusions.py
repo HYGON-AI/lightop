@@ -333,7 +333,9 @@ def test_overlap_snapshots_page_before_commit(integer):
     caches = [torch.randn(rows, 1, width) for rows in (5, 5, 6, 6)]
     actual = [value.cuda() for value in caches]
     args = [x, g, pos, slots, req, pos, valid, last, valid]
-    pairs, gates, mask = op.x3_decode_overlap_history(
+    from lightop.kvcache import gather_and_update_paged_history
+
+    pairs, gates, mask = gather_and_update_paged_history(
         *(t.cuda() for t in args), table, *actual, 256, padding
     )
     for out, fresh, state, pages, got_state, got_pages in (
@@ -365,7 +367,9 @@ def test_index_complete_pending_idle_and_negative_slot(integer):
     positions = torch.zeros(5, dtype=integer)
     tails = torch.randn(5, 3, 128, dtype=torch.bfloat16)
     state = [t.cuda() for t in (keys, positions, tails)]
-    out, compact, complete, starts = op.x3_decode_index_state(
+    from lightop.kvcache import append_paged_index_history
+
+    out, compact, complete, starts = append_paged_index_history(
         *(t.cuda() for t in (x, pos, req, valid, slots)), *state, 4, 256
     )
     blocks = torch.zeros(4, 4, 128, dtype=torch.bfloat16)

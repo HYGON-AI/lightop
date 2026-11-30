@@ -193,7 +193,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #include "../mqa_logits/sparse/paged_sparse_mqa_logits_metadata.h"
 #include "../mqa_logits/sparse/paged_sparse_mqa_logits.h"
 #include "../kernels/index_k_int8_dequant/index_k_int8_dequant.h"
-#include "../kernels/kvcache/x3_decode_history.h"
 #include "../lmslimquant_native/bindings.h"
 #include "../lmslimquant_native/hipblaslt/blaslt_w8a8_gemm.hpp"
 #include "../lmslimquant_native/hipblaslt/blaslt_w8a8_gemm_v2.hpp"
@@ -204,10 +203,25 @@ void interleave_rows_(at::Tensor, int64_t, const at::Tensor&);
 void make_interleave_plan_(at::Tensor, int64_t, int64_t);
 }
 
+namespace lightop {
+std::vector<at::Tensor> gather_and_update_paged_history(
+    const at::Tensor& projected, const at::Tensor& gates, const at::Tensor& positions,
+    const at::Tensor& slots, const at::Tensor& requests, const at::Tensor& prefix,
+    const at::Tensor& valid, const at::Tensor& last, const at::Tensor& writes,
+    const at::Tensor& table, const at::Tensor& state_v, const at::Tensor& state_g,
+    const at::Tensor& page_v, const at::Tensor& page_g, int64_t page_size, int64_t padding);
+std::vector<at::Tensor> append_paged_index_history(
+    const at::Tensor& projected, const at::Tensor& positions, const at::Tensor& requests,
+    const at::Tensor& valid, const at::Tensor& slots, const at::Tensor& keys,
+    const at::Tensor& state_pos, const at::Tensor& tails, int64_t padding, int64_t page_size);
+std::vector<at::Tensor> compact_page_writes(
+    const at::Tensor& positions, const at::Tensor& slots, const at::Tensor& requests,
+    const at::Tensor& prefix, const at::Tensor& valid, const at::Tensor& last,
+    const std::optional<at::Tensor>& writes, int64_t base, int64_t request_count,
+    int64_t padding_request, int64_t page_size);
+} // namespace lightop
+
 enum GRAD_TYPE {nograd, wgrad, xgrad};
-namespace at::native {
-std::vector<at::Tensor> x3_per_token_int8(const at::Tensor&);
-}
 namespace lightop::deep_gemm {
 std::vector<torch::Tensor> x3_paged_mqa_logits_int8(
     const torch::Tensor& q, const torch::Tensor& keys, const torch::Tensor& scales,
@@ -1751,15 +1765,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "DSV4.1 candidate block selection and dense mask expansion",
         py::arg("logits"), py::arg("seq_lens"), py::arg("block_size"),
         py::arg("out_mask"), py::arg("out_block_ids"));
-  m.def("x3_decode_overlap_history", &lightop::x3_decode_overlap_history);
-  m.def("x3_decode_index_state", &lightop::x3_decode_index_state);
+  m.def("gather_and_update_paged_history", &lightop::gather_and_update_paged_history,
+        "Gather adjacent rows and update request and page history",
+        py::arg("projected"), py::arg("gates"), py::arg("positions"), py::arg("slots"),
+        py::arg("requests"), py::arg("prefix"), py::arg("valid"), py::arg("last"), py::arg("writes"),
+        py::arg("table"), py::arg("state_values"), py::arg("state_gates"), py::arg("page_values"),
+        py::arg("page_gates"), py::arg("page_size"), py::arg("padding_request"));
+  m.def("append_paged_index_history", &lightop::append_paged_index_history,
+        "Append a projected index row and return its grouped history",
+        py::arg("projected"), py::arg("positions"), py::arg("requests"), py::arg("valid"),
+        py::arg("slots"), py::arg("keys"), py::arg("state_positions"), py::arg("tails"),
+        py::arg("padding_request"), py::arg("page_size"));
   m.def("compact_page_writes", &lightop::compact_page_writes, py::arg("positions"),
         py::arg("slots"), py::arg("requests"), py::arg("prefix"), py::arg("valid"),
         py::arg("last"), py::arg("writes"), py::arg("base"), py::arg("request_count"),
         py::arg("padding_request"), py::arg("page_size"));
-  #ifdef USE_ROCM
-  m.def("x3_per_token_int8", &at::native::x3_per_token_int8);
-#endif
   m.def("x3_paged_mqa_logits_int8", &lightop::deep_gemm::x3_paged_mqa_logits_int8);
   m.def("gather_paged_index_rows", &lightop::deep_gemm::gather_paged_index_rows,
         py::arg("keys"), py::arg("scales"), py::arg("table"), py::arg("requests"),
@@ -1876,6 +1896,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("scales"), py::arg("smooth") = py::none(),
       py::arg("weights") = py::none(), py::arg("gate_output") = py::none());
   m.attr("per_token_quant_int8_out_supports_gate") = true;
+#ifdef USE_ROCM
+  m.attr("per_token_quant_int8_out_supports_wide_bf16") = true;
+#endif
   m.def("markov_gemv_add_argmax", &lightop::sampling::markov_gemv_add_argmax,
         py::arg("latent"), py::arg("weight"), py::arg("base_logits"),
         "BF16 rank-256 Markov GEMV + BF16/FP32 logits add + greedy argmax (BS1-4)");

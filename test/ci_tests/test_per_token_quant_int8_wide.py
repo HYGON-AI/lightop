@@ -156,16 +156,15 @@ def test_moe_quant_staging(num_rows, id_dtype):
 
 
 @pytest.mark.parametrize("width", [1792, 2048, 4096, 14336])
-def test_x3_dense_and_shared_ffn_token_quant(width):
+def test_native_per_token_int8_wide_matches_reference(width):
     import torch
     from lightop import op
-    from lightop.quant import per_token_quant_int8_x3_decode
     from lightop._lmslim_native.layers.gemm.int8_utils import per_token_quant_int8
 
     if (not torch.cuda.is_available() or torch.version.hip is None
             or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx936"):
         pytest.skip("requires gfx936")
-    assert hasattr(op, "x3_per_token_int8")
+    assert op.per_token_quant_int8_out_supports_wide_bf16
     x = torch.randn(17, width, device="cuda", dtype=torch.bfloat16)
     x[0].zero_()
     x[1, 0] = float("nan")
@@ -174,8 +173,11 @@ def test_x3_dense_and_shared_ffn_token_quant(width):
     x[3, :4] = torch.tensor([127, 2.5, -2.5, -1.5], device=x.device)
     x[4].mul_(1.0e-13)
     expected = per_token_quant_int8(x)
-    actual = per_token_quant_int8_x3_decode(x)
+    default = api.per_token_quant_int8(x)
+    assert torch.equal(default[0], expected[0])
+    assert torch.equal(default[1].view(torch.int32), expected[1].view(torch.int32))
+    actual = api.per_token_quant_int8(x, use_native=True)
     assert torch.equal(expected[0], actual[0])
     assert torch.equal(expected[1].view(torch.int32), actual[1].view(torch.int32))
-    values, scales = per_token_quant_int8_x3_decode(x[:0])
+    values, scales = api.per_token_quant_int8(x[:0], use_native=True)
     assert values.shape == (0, width) and scales.shape == (0, 1)

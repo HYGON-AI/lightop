@@ -64,7 +64,7 @@ __all__.append("dsv4_gather_upconvert_compact_k_cache_paged")
 # Native extensions predating these optional paged-cache operators still import.
 from .. import op as _native
 
-for _name in ("compact_page_writes", "x3_decode_index_state", "x3_decode_overlap_history"):
+for _name in ("compact_page_writes", "append_paged_index_history", "gather_and_update_paged_history"):
     if hasattr(_native, _name):
         globals()[_name] = getattr(_native, _name)
         __all__.append(_name)
