@@ -1732,6 +1732,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("candidate_query_lens") = std::nullopt);
   m.attr("_fp8_fp4_mqa_logits_supports_candidates") = true;
   m.def("paged_mqa_logits", &lightop::deep_gemm::paged_mqa_logits,"paged_mqa_logits");
+  m.attr("PAGED_MQA_GROUPED_INT8_VERSION") = 3;
+  m.def("paged_mqa_logits_grouped_int8",
+        &lightop::deep_gemm::paged_mqa_logits_grouped_int8,
+        "Request-grouped INT8 paged MQA logits on gfx936/80CU",
+        py::arg("q"), py::arg("kv"), py::arg("weights"),
+        py::arg("context_lens"), py::arg("block_table"),
+        py::arg("max_context_len"), py::arg("persistent_ctas"),
+        py::arg("waves"), py::arg("tiles"), py::arg("rows_per_request"));
   m.def("paged_mqa_logits_persisten", &lightop::deep_gemm::paged_mqa_logits_persisten,
         "dense persistent paged MQA logits with per-request KV reuse",
         py::arg("q"), py::arg("fused_kv_cache"), py::arg("weights"),
@@ -1902,6 +1910,22 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("markov_gemv_add_argmax", &lightop::sampling::markov_gemv_add_argmax,
         py::arg("latent"), py::arg("weight"), py::arg("base_logits"),
         "BF16 rank-256 Markov GEMV + BF16/FP32 logits add + greedy argmax (BS1-4)");
+  m.def("dsv41_markov_fp8_partials",
+        static_cast<void (*)(const torch::Tensor&, const torch::Tensor&,
+            const torch::Tensor&, const torch::Tensor&, const torch::Tensor&,
+            const torch::Tensor&, int64_t, int64_t, torch::Tensor, int64_t, bool, int64_t)>(
+                &lightop::sampling::dsv41_markov_fp8_partials),
+        py::arg("base"), py::arg("prev"), py::arg("embedding"), py::arg("embedding_scale"),
+        py::arg("weight"), py::arg("weight_scale"), py::arg("vocab_start"),
+        py::arg("vocab_size"), py::arg("out"), py::arg("tile_rows") = 128,
+        py::arg("packed_argmax") = false, py::arg("k_stage") = 256);
+  m.def("dsv41_markov_compact_partials", &lightop::sampling::dsv41_markov_compact_partials,
+        py::arg("partials"), py::arg("out"));
+  m.def("dsv41_markov_merge_partials",
+        static_cast<void (*)(const torch::Tensor&, int64_t, int64_t, torch::Tensor, bool)>(
+            &lightop::sampling::dsv41_markov_merge_partials),
+        py::arg("partials"), py::arg("rows"), py::arg("world_size"), py::arg("out"),
+        py::arg("packed_argmax") = false);
   m.def("top_k_sampling_from_probs", &lightop::sampling::top_k_sampling_from_probs, "top_k_sampling_from_probs");
   m.def("top_p_sampling_from_probs", &lightop::sampling::top_p_sampling_from_probs, "top_p_sampling_from_probs");
   m.def("top_k_top_p_sampling_from_probs", &lightop::sampling::top_k_top_p_sampling_from_probs, "top_k_top_p_sampling_from_probs");
@@ -2031,6 +2055,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
  m.def("cp_gather_and_upconvert_fp8_kv_cache", &at::native::cp_gather_and_upconvert_fp8_kv_cache, "cp_gather_and_upconvert_fp8_kv_cache");   
  m.def("prefill_gather_and_upconvert_fp8_kv_cache", &at::native::prefill_gather_and_upconvert_fp8_kv_cache, "prefill_gather_and_upconvert_fp8_kv_cache");
  m.def("decode_gather_and_up_convert", &at::native::decode_gather_and_up_convert, "decode_gather_and_up_convert");
+ m.attr("DECODE_GATHER_NO_ROPE_DEDUP_VERSION") = 1;
  m.def(
      "decode_gather_and_up_convert_with_indices",
      &at::native::decode_gather_and_up_convert_with_indices,
