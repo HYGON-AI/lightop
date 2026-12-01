@@ -10,5 +10,5 @@ namespace lightop::mqa_fp8 {
 // No public Python/C ABI is added by these declarations.
 KernelConfig resolve(const MqaFp8Params &params);
 hipError_t launch(const MqaFp8Params &params, const KernelConfig &config, hipStream_t stream,
-                  uint32_t max_grid_x, uint32_t max_grid_y);
+                  uint32_t max_grid_x, uint32_t max_grid_y, bool round_per_head_bf16 = false);
 } // namespace lightop::mqa_fp8

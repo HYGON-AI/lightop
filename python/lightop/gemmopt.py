@@ -780,7 +780,9 @@ def mqa_logits(
     ke: torch.Tensor,
     kv_scale: Optional[torch.Tensor] = None,
     clean_logit: bool = True,
-    D_out: Optional[torch.Tensor] = None
+    D_out: Optional[torch.Tensor] = None,
+    *,
+    round_per_head_bf16: bool = False,
 ) -> torch.Tensor:
     """Compute MQA logits using the selected native backend.
 
@@ -795,6 +797,10 @@ def mqa_logits(
     four-byte alignment. With clean_logit=False, only in-window values are
     defined and completely skipped tiles preserve D_out.
     Weights must already include any required Q quantization scale.
+
+    round_per_head_bf16 follows GLM-5.3 prefill rounding on gfx938 with
+    FP8 E4M3FN Q/K, H=32, D=128, FP32 per-key scales and clean_logit=True.
+    Each dot is rounded to BF16 before scale, ReLU and head weighting.
     """
     q_seq_len, num_heads, head_dim = Q.shape
     kv_seq_len = K.shape[0]
@@ -802,12 +808,14 @@ def mqa_logits(
     assert num_heads in [1, 2, 4, 8, 16, 32, 64, 128], "num_heads only support [1, 2, 4, 8, 16, 32, 64, 128]"
     assert head_dim == 128, "head_dim only support 128"
     
-    outs = op.mqa_logits(
-        Q, K, Weights, ks, ke, 
-        q_seq_len, kv_seq_len, num_heads, head_dim, 
-        kv_scale, clean_logit, D_out
+    args = (
+        Q, K, Weights, ks, ke,
+        q_seq_len, kv_seq_len, num_heads, head_dim,
+        kv_scale, clean_logit, D_out,
     )
-    return outs
+    if round_per_head_bf16:
+        return op.mqa_logits(*args, round_per_head_bf16=True)
+    return op.mqa_logits(*args)
 
 
 def dsv41_mqa_query_lens(

@@ -19,6 +19,7 @@
 #include "internal/rocblas-auxiliary.h"
 #include "mqa_logits_asm.h"
 #include "mqa_logits_api.h"
+#include "fp8/mqa_logits_fp8_interface.h"
 
 #include <torch/extension.h>
 #include <ATen/dtk_macros.h>
@@ -3151,7 +3152,8 @@ torch::Tensor mqa_logits(
     int head_dim,
     const torch::optional<torch::Tensor> &KV_scale =  torch::nullopt,
     bool clean_logits = true,
-    const torch::optional<torch::Tensor> &D_out = torch::nullopt) {
+    const torch::optional<torch::Tensor> &D_out = torch::nullopt,
+    bool round_per_head_bf16 = false) {
     const int M = q_seq_len;
     const int N = kv_seq_len;
     auto qtype = Q.scalar_type();
@@ -3162,6 +3164,9 @@ torch::Tensor mqa_logits(
           (qtype == torch::kInt8 && ktype == torch::kInt8))) {
             TORCH_CHECK(false, "Q和K的类型必须同时为FP16、同时为BF16、同时为FP8_E4M3, 或同时为INT8!");
     }
+    if (round_per_head_bf16)
+        return mqa_logits_fp8(Q, K, Weights, KS, KE, q_seq_len, kv_seq_len, num_heads,
+                              head_dim, KV_scale, clean_logits, D_out, true);
     if (auto beta = lightop::mqa_beta::try_dispatch(
             Q, K, Weights, KS, KE, q_seq_len, kv_seq_len, num_heads, head_dim,
             KV_scale, clean_logits, D_out))
