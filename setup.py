@@ -606,6 +606,15 @@ def get_extensions():
     for _src_dir, _src_pat in _CSRC_DIRS:
         op_files += glob.glob(f'./csrc/{_src_dir}/{_src_pat}')
 
+    # GLM-5.3's new MQA entry points require gfx938 code objects in the wheel.
+    if IS_HIP_EXTENSION and any(
+        flag.split(":", 1)[0] == "--offload-arch=gfx938"
+        for flag in _get_rocm_arch_flags(extra_compile_args["nvcc"])
+    ):
+        extra_compile_args["cxx"].append("-DLIGHTOP_BUILD_GFX938_MQA")
+    else:
+        op_files.remove("./csrc/mqa_logits/mqa_logits_fp8_h32.cu")
+
     # This kernel defines its own module and needs stricter FP contraction
     # than lightop.op. Compile it exactly once, in the standalone extension.
     indexer_prep = "./csrc/kernels/mla/dsv41_indexer_prep.cu"

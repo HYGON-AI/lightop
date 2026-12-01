@@ -2,12 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "mqa_logits_api.h"
+#include "mqa_logits_fp8_h32.h"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 
-#include <cstring>
 #include <limits>
 
 namespace lightop::mqa_fp8_h32 {
@@ -136,8 +136,6 @@ torch::Tensor launch(const at::Tensor& q, const at::Tensor& weights, PagedKeys k
                      int64_t rows, int64_t columns) {
     TORCH_CHECK(columns >= 0 && columns <= std::numeric_limits<int>::max(),
                 "FP8 H32 MQA output width must fit an int32");
-    const auto* arch = at::cuda::getDeviceProperties(q.get_device())->gcnArchName;
-    TORCH_CHECK(std::strncmp(arch, "gfx938", 6) == 0, "FP8 H32 MQA requires gfx938");
     auto logits = at::empty({rows, columns}, q.options().dtype(at::kFloat));
     if (logits.numel() == 0) return logits;
 
@@ -157,6 +155,7 @@ torch::Tensor launch(const at::Tensor& q, const at::Tensor& weights, PagedKeys k
 torch::Tensor fp8_paged_mqa_logits_ps16(
     const at::Tensor& q, const at::Tensor& cache, const at::Tensor& weights,
     const at::Tensor& lengths, const at::Tensor& table, int64_t columns) {
+    require_gfx938(q);
     require_tensor(q, q, at::kFloat8_e4m3fn, "q");
     require_tensor(cache, q, at::kByte, "cache");
     require_tensor(weights, q, at::kFloat, "weights");

@@ -135,7 +135,7 @@ def paged_mqa_logits(
         if schedule_meta is not None or not clean_logits or is_prefill:
             raise ValueError("PS16 requires decode, clean_logits=True and no schedule_meta")
         if not hasattr(op, "fp8_paged_mqa_logits_ps16"):
-            raise RuntimeError("PS16 requires a newer LightOp native extension")
+            raise RuntimeError("PS16 requires a LightOp extension built for gfx938")
         return op.fp8_paged_mqa_logits_ps16(
             q, fused_kv_cache, weights, context_lens, block_table, max_context_len
         )

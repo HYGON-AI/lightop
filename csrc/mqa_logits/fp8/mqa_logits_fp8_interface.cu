@@ -5,6 +5,7 @@
 #include "mqa_logits_fp8_dispatch.h"
 #include "../memory.h"
 #include "../mqa_logits_api.h"
+#include "../mqa_logits_fp8_h32.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <algorithm>
@@ -167,6 +168,7 @@ torch::Tensor fp8_mqa_logits_bf16_scores(
                 starts.sizes() == at::IntArrayRef({q.size(0)}) && starts.sizes() == ends.sizes() &&
                 scales.sizes() == at::IntArrayRef({k.size(0)}),
                 "FP8 ragged MQA requires q [Q,32,128], k [K,128], starts/ends [Q] and scales [K]");
+    require_gfx938(q);
     return at::native::mqa_logits_fp8_impl(
         q.contiguous(), k.contiguous(), weights.contiguous(), starts.contiguous(), ends.contiguous(),
         q.size(0), k.size(0), 32, 128, scales.contiguous(), true, torch::nullopt, true);

@@ -804,7 +804,7 @@ def mqa_logits(
         if kv_scale is None or not clean_logit or D_out is not None:
             raise ValueError("BF16 score rounding requires kv_scale, clean_logit=True and no D_out")
         if not hasattr(op, "fp8_mqa_logits_bf16_scores"):
-            raise RuntimeError("BF16 score rounding requires a newer LightOp native extension")
+            raise RuntimeError("BF16 score rounding requires a LightOp extension built for gfx938")
         return op.fp8_mqa_logits_bf16_scores(Q, K, Weights, ks, ke, kv_scale)
 
     q_seq_len, num_heads, head_dim = Q.shape

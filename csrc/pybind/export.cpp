@@ -1626,12 +1626,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("KV_scale") = torch::nullopt, 
       py::arg("clean_logits") = true,
       py::arg("D_out") = torch::nullopt);
+#if defined(LIGHTOP_BUILD_GFX938_MQA)
   m.def("fp8_mqa_logits_bf16_scores", &lightop::mqa_fp8_h32::fp8_mqa_logits_bf16_scores,
       py::arg("q"), py::arg("k"), py::arg("weights"), py::arg("starts"),
       py::arg("ends"), py::arg("scales"));
   m.def("fp8_paged_mqa_logits_ps16", &lightop::mqa_fp8_h32::fp8_paged_mqa_logits_ps16,
       py::arg("q"), py::arg("cache"), py::arg("weights"), py::arg("lengths"),
       py::arg("table"), py::arg("columns"));
+#endif
   m.def("mqa_logits_topk_sampled_int8", &lightop::mqa_int8::mqa_logits_topk_sampled_int8,
       py::arg("q"),
       py::arg("k"),

@@ -6,17 +6,23 @@
 import pytest
 import torch
 
-from lightop.attention import mqa_logits, paged_mqa_logits
-
 
 @pytest.fixture(scope="module")
 def device():
-    if not torch.cuda.is_available():
-        pytest.skip("requires an HCU")
-    arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
-    if arch.split(":")[0] != "gfx938":
-        pytest.skip("requires gfx938")
-    return torch.device("cuda", 0)
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires gfx938 on ROCm")
+    device = torch.device("cuda", torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(device)
+    if props.gcnArchName.split(":", 1)[0] != "gfx938":
+        pytest.skip(f"requires gfx938, got {props.gcnArchName}")
+    return device
+
+
+@pytest.fixture(scope="module")
+def mqa_ops(device):
+    from lightop.attention import mqa_logits, paged_mqa_logits
+
+    return mqa_logits, paged_mqa_logits
 
 
 def _fp8(shape, generator, device):
@@ -24,7 +30,8 @@ def _fp8(shape, generator, device):
 
 
 @pytest.mark.parametrize("rows,columns", [(0, 35), (17, 0), (17, 71), (129, 257)])
-def test_ragged_mqa_rounds_each_head_before_applying_scale(device, rows, columns):
+def test_ragged_mqa_rounds_each_head_before_applying_scale(device, mqa_ops, rows, columns):
+    mqa_logits, _ = mqa_ops
     rng = torch.Generator(device).manual_seed(53)
     q = _fp8((rows, 32, 128), rng, device)
     k = _fp8((columns, 128), rng, device)
@@ -63,7 +70,8 @@ def _pack_ps16(values, scales):
 
 
 @pytest.mark.parametrize("page,next_n,per_row", [(16, 2, False), (64, 1, False), (128, 4, True)])
-def test_ps16_graph_replay_reads_live_metadata(device, page, next_n, per_row):
+def test_ps16_graph_replay_reads_live_metadata(device, mqa_ops, page, next_n, per_row):
+    _, paged_mqa_logits = mqa_ops
     rng = torch.Generator(device).manual_seed(page)
     values = _fp8((2, page, 128), rng, device)
     gain = torch.rand((2, page), generator=rng, device=device)
@@ -104,7 +112,8 @@ def test_ps16_graph_replay_reads_live_metadata(device, page, next_n, per_row):
         torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
 
 
-def test_ps16_rejects_overlapping_pages(device):
+def test_ps16_rejects_overlapping_pages(device, mqa_ops):
+    _, paged_mqa_logits = mqa_ops
     q = torch.empty((1, 1, 32, 128), device=device, dtype=torch.float8_e4m3fn)
     shape = (2, 16, 1, 132)
     cache = torch.empty(shape, device=device, dtype=torch.uint8).as_strided(shape, (4, 132, 132, 1))
