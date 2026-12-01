@@ -89,6 +89,22 @@ __global__ void index_select_row_vec_kernel(
 }
 
 template <typename VecT, typename ScalarT>
+__global__ void index_select_1024_kernel(
+    const ScalarT* __restrict__ src,
+    const int64_t* __restrict__ index,
+    ScalarT* __restrict__ dst,
+    int64_t src_batch) {
+    constexpr int vectors_per_row = 1024 * sizeof(ScalarT) / sizeof(VecT);
+    const int64_t src_row = index[blockIdx.x];
+    if (src_row < 0 || src_row >= src_batch) {
+        return;
+    }
+    auto* out = reinterpret_cast<VecT*>(dst) + static_cast<int64_t>(blockIdx.x) * vectors_per_row;
+    const auto* in = reinterpret_cast<const VecT*>(src) + src_row * vectors_per_row;
+    out[threadIdx.x] = in[threadIdx.x];
+}
+
+template <typename VecT, typename ScalarT>
 __global__ void index_select_multirow_vec_kernel(
     const ScalarT* __restrict__ src,
     const int64_t* __restrict__ index,
@@ -110,7 +126,7 @@ __global__ void index_select_multirow_vec_kernel(
         }
         const int64_t src_row = index[ob];
         if (src_row < 0 || src_row >= src_batch) {
-            return;
+            continue;
         }
         const ScalarT* in = src + src_row * dim;
         ScalarT* out = dst + static_cast<int64_t>(ob) * dim;
@@ -148,14 +164,15 @@ void launch_index_select(
     const bool aligned = (dim % vec_elems == 0) &&
                          (reinterpret_cast<uintptr_t>(src) % kVecBytes == 0) &&
                          (reinterpret_cast<uintptr_t>(out) % kVecBytes == 0);
-    // NMZ index-select: a 1024-wide row is 4KB (fp32) / 2KB (16-bit). One CTA
-    // per output row wins while the output batch is 128-512 rows; larger
-    // batches keep the multirow path, whose 16B/lane loads sustain bandwidth.
-    // The FP32 2048-wide row path is an independent measured win; 16-bit
-    // 2048-wide rows stay on the multirow path.
-    const bool row_vector_1024 = (dim == 1024 && dst_batch <= 512 && aligned);
+    if (dim == 1024 && dst_batch <= 512 && aligned) {
+        // Fixed-width path: one aligned vector per thread, with natural row order.
+        constexpr int threads = 1024 * sizeof(ScalarT) / sizeof(VecT);
+        index_select_1024_kernel<VecT, ScalarT><<<dst_batch, threads, 0, stream>>>(
+            src, index, out, src_batch);
+        return;
+    }
     const bool row_vector_f32_2048 = (sizeof(ScalarT) == 4 && dim == 2048 && aligned);
-    if (dim >= kLargeDimThreshold || row_vector_1024 || row_vector_f32_2048) {
+    if (dim >= kLargeDimThreshold || row_vector_f32_2048) {
         int threads = 256;
         if (dim >= 16384) {
             threads = 512;
@@ -206,6 +223,10 @@ void index_select_opt_impl(torch::Tensor src, torch::Tensor index, torch::Tensor
     const int64_t src_batch = src.size(0);
     TORCH_CHECK(out.size(0) == dst_batch && out.size(1) == dim,
                 "custom_index_select: out shape mismatch");
+    if (dst_batch == 0 || dim == 0) {
+        return;
+    }
+
 
     const at::cuda::OptionalCUDAGuard device_guard(src.device());
     auto stream = at::cuda::getCurrentCUDAStream();

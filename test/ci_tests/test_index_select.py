@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import torch
-from lightop import index_select
+from lightop import index_select, index_select_out
 
 
 def _tol(dtype: torch.dtype):
@@ -37,6 +37,18 @@ def test_index_select_nmz_shape() -> None:
         src = torch.randn(1024, 128, device="cuda", dtype=dtype)
         index = torch.randint(0, 1024, (1024,), device="cuda")
         torch.testing.assert_close(index_select(src, 0, index), src.index_select(0, index), atol=0, rtol=0)
+
+
+def test_index_select_invalid_row_does_not_skip_valid_rows() -> None:
+    src = torch.arange(16 * 128, device="cuda", dtype=torch.float32).view(16, 128)
+    index = torch.tensor([-1, 1, 2, 3, 4, 5, 6, 7], device=src.device)
+    out = torch.full((index.numel(), src.size(1)), -1.0, device=src.device)
+
+    index_select_out(src, 0, index, out)
+
+    torch.testing.assert_close(out[0], torch.full_like(out[0], -1.0))
+    torch.testing.assert_close(out[1:], torch.index_select(src, 0, index[1:]))
+    assert index_select(src, 0, index[:0]).shape == (0, src.size(1))
 
 
 if __name__ == "__main__":
