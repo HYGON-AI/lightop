@@ -1000,30 +1000,88 @@ __global__ void topk_short_row_kernel(
 }
 
 template <typename T>
-__device__ __forceinline__ bool topk_short_above(T a, int ai, T b, int bi) {
-    return topk_above(a, ai, b, bi)
-        || (!topk_above(b, bi, a, ai) && ai < bi);
+struct TopKSortKey;
+
+template <>
+struct TopKSortKey<float> {
+    using key_t = uint32_t;
+    static __device__ __forceinline__ key_t to_key(float v) {
+        if (v != v) return 0xFFFFFFFFu;
+        uint32_t u = __float_as_uint(v);
+        return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    }
+};
+
+template <>
+struct TopKSortKey<at::Half> {
+    using key_t = uint32_t;
+    static __device__ __forceinline__ key_t to_key(at::Half v) {
+        uint16_t u = v.x;
+        if ((u & 0x7FFFu) > 0x7C00u) return 0xFFFFu;
+        return (u & 0x8000u) ? static_cast<uint32_t>(~u & 0xFFFFu)
+                             : static_cast<uint32_t>(u | 0x8000u);
+    }
+};
+
+template <>
+struct TopKSortKey<at::BFloat16> {
+    using key_t = uint32_t;
+    static __device__ __forceinline__ key_t to_key(at::BFloat16 v) {
+        uint16_t u = v.x;
+        if ((u & 0x7FFFu) > 0x7F80u) return 0xFFFFu;
+        return (u & 0x8000u) ? static_cast<uint32_t>(~u & 0xFFFFu)
+                             : static_cast<uint32_t>(u | 0x8000u);
+    }
+};
+
+template <>
+struct TopKSortKey<double> {
+    using key_t = uint64_t;
+    static __device__ __forceinline__ key_t to_key(double v) {
+        if (v != v) return 0xFFFFFFFFFFFFFFFFull;
+        uint64_t u = static_cast<uint64_t>(__double_as_longlong(v));
+        return (u & 0x8000000000000000ull) ? ~u : (u | 0x8000000000000000ull);
+    }
+};
+
+template <typename key_t>
+__device__ __forceinline__ bool topk_key_above(key_t ak, int ai, key_t bk, int bi) {
+    return (ak > bk) || (ak == bk && ai < bi);
 }
 
-template <typename T>
-__device__ __forceinline__ void topk_short_exchange(T& value, int& index,
-                                                    int stride, bool keep_larger) {
-    const T peer = __shfl_xor(value, stride, WARP_SIZE);
-    const int peer_index = __shfl_xor(index, stride, WARP_SIZE);
-    if (topk_short_above(peer, peer_index, value, index) == keep_larger) {
-        value = peer;
+template <typename key_t, int Width>
+__device__ __forceinline__ void topk_key_exchange(
+    key_t& key, int& index, int stride, bool keep_larger)
+{
+    const key_t peer_key = __shfl_xor(key, stride, Width);
+    const int peer_index = __shfl_xor(index, stride, Width);
+    if (topk_key_above(peer_key, peer_index, key, index) == keep_larger) {
+        key = peer_key;
         index = peer_index;
     }
 }
 
-// Sort two 64-element halves in opposite directions. The larger element
-// of each cross-half pair leaves a bitonic sequence containing the top 64.
+template <typename key_t, int Width>
+__device__ __forceinline__ void warp_bitonic_sort_keys(key_t& key, int& index, int lane) {
+    #pragma unroll
+    for (int size = 2; size <= Width; size *= 2) {
+        #pragma unroll
+        for (int stride = size / 2; stride > 0; stride /= 2) {
+            const bool keep_larger = ((lane & size) == 0) == ((lane & stride) == 0);
+            topk_key_exchange<key_t, Width>(key, index, stride, keep_larger);
+        }
+    }
+}
+
+// Sort two 64-element halves in opposite directions using sortable keys.
+// The larger element of each cross-half pair leaves a bitonic sequence
+// containing the top 64.
 template <typename scalar_t, typename index_t>
 __global__ void topk_two_half_kernel(
-    const scalar_t* src, scalar_t* values, index_t* indices,
-    int batch, int dim, int k)
+    const scalar_t* __restrict__ src, scalar_t* __restrict__ values,
+    index_t* __restrict__ indices, int batch, int dim, int k)
 {
-    using cmp_t = typename CmpType<scalar_t>::type;
+    using key_t = typename TopKSortKey<scalar_t>::key_t;
     const int lane = threadIdx.x % WARP_SIZE;
     const int row = blockIdx.x * WARPS_PER_BLOCK + threadIdx.x / WARP_SIZE;
     if (row >= batch) return;
@@ -1031,31 +1089,261 @@ __global__ void topk_two_half_kernel(
     const scalar_t* row_src = src + static_cast<int64_t>(row) * dim;
     int first_index = lane;
     int second_index = lane + WARP_SIZE < dim ? lane + WARP_SIZE : -1;
-    cmp_t first = static_cast<cmp_t>(row_src[first_index]);
-    cmp_t second = second_index >= 0
-        ? static_cast<cmp_t>(row_src[second_index]) : neg_inf<cmp_t>();
+    key_t first = TopKSortKey<scalar_t>::to_key(row_src[first_index]);
+    key_t second = second_index >= 0
+        ? TopKSortKey<scalar_t>::to_key(row_src[second_index]) : static_cast<key_t>(0);
 
     #pragma unroll
     for (int size = 2; size <= WARP_SIZE; size *= 2) {
         #pragma unroll
         for (int stride = size / 2; stride > 0; stride /= 2) {
             const bool keep_larger = ((lane & size) == 0) == ((lane & stride) == 0);
-            topk_short_exchange(first, first_index, stride, keep_larger);
-            topk_short_exchange(second, second_index, stride, !keep_larger);
+            topk_key_exchange<key_t, WARP_SIZE>(first, first_index, stride, keep_larger);
+            topk_key_exchange<key_t, WARP_SIZE>(second, second_index, stride, !keep_larger);
         }
     }
-    if (topk_short_above(second, second_index, first, first_index)) {
+    if (topk_key_above(second, second_index, first, first_index)) {
         first = second;
         first_index = second_index;
     }
     #pragma unroll
     for (int stride = WARP_SIZE / 2; stride > 0; stride /= 2) {
-        topk_short_exchange(first, first_index, stride, (lane & stride) == 0);
+        topk_key_exchange<key_t, WARP_SIZE>(first, first_index, stride, (lane & stride) == 0);
     }
     if (lane < k) {
         const int64_t offset = static_cast<int64_t>(row) * k + lane;
-        values[offset] = static_cast<scalar_t>(first);
+        values[offset] = row_src[first_index];
         indices[offset] = static_cast<index_t>(first_index);
+    }
+}
+
+// Four 64-element quarters (128 < dim <= 256): sort (q0, q1) and (q2, q3) in
+// opposite directions, merge each pair into top-64 bitonic sequences, sort the
+// two top-64 halves in opposite directions, and extract the final top-K.
+template <typename scalar_t, typename index_t>
+__global__ void topk_four_quarter_kernel(
+    const scalar_t* __restrict__ src, scalar_t* __restrict__ values,
+    index_t* __restrict__ indices, int batch, int dim, int k)
+{
+    using key_t = typename TopKSortKey<scalar_t>::key_t;
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int row = blockIdx.x * WARPS_PER_BLOCK + threadIdx.x / WARP_SIZE;
+    if (row >= batch) return;
+
+    const scalar_t* row_src = src + static_cast<int64_t>(row) * dim;
+    int i0 = lane;
+    int i1 = lane + WARP_SIZE;
+    int i2 = lane + 2 * WARP_SIZE < dim ? lane + 2 * WARP_SIZE : -1;
+    int i3 = lane + 3 * WARP_SIZE < dim ? lane + 3 * WARP_SIZE : -1;
+
+    key_t k0 = TopKSortKey<scalar_t>::to_key(row_src[i0]);
+    key_t k1 = TopKSortKey<scalar_t>::to_key(row_src[i1]);
+    key_t k2 = i2 >= 0 ? TopKSortKey<scalar_t>::to_key(row_src[i2]) : static_cast<key_t>(0);
+    key_t k3 = i3 >= 0 ? TopKSortKey<scalar_t>::to_key(row_src[i3]) : static_cast<key_t>(0);
+
+    #pragma unroll
+    for (int size = 2; size <= WARP_SIZE; size *= 2) {
+        #pragma unroll
+        for (int stride = size / 2; stride > 0; stride /= 2) {
+            const bool keep_larger = ((lane & size) == 0) == ((lane & stride) == 0);
+            topk_key_exchange<key_t, WARP_SIZE>(k0, i0, stride, keep_larger);
+            topk_key_exchange<key_t, WARP_SIZE>(k1, i1, stride, !keep_larger);
+            topk_key_exchange<key_t, WARP_SIZE>(k2, i2, stride, keep_larger);
+            topk_key_exchange<key_t, WARP_SIZE>(k3, i3, stride, !keep_larger);
+        }
+    }
+    if (topk_key_above(k1, i1, k0, i0)) { k0 = k1; i0 = i1; }
+    if (topk_key_above(k3, i3, k2, i2)) { k2 = k3; i2 = i3; }
+    #pragma unroll
+    for (int stride = WARP_SIZE / 2; stride > 0; stride /= 2) {
+        const bool keep_larger = (lane & stride) == 0;
+        topk_key_exchange<key_t, WARP_SIZE>(k0, i0, stride, keep_larger);
+        topk_key_exchange<key_t, WARP_SIZE>(k2, i2, stride, !keep_larger);
+    }
+    if (topk_key_above(k2, i2, k0, i0)) { k0 = k2; i0 = i2; }
+    #pragma unroll
+    for (int stride = WARP_SIZE / 2; stride > 0; stride /= 2) {
+        topk_key_exchange<key_t, WARP_SIZE>(k0, i0, stride, (lane & stride) == 0);
+    }
+    if (lane < k) {
+        const int64_t offset = static_cast<int64_t>(row) * k + lane;
+        values[offset] = row_src[i0];
+        indices[offset] = static_cast<index_t>(i0);
+    }
+}
+
+template <typename scalar_t, int VW>
+__device__ __forceinline__ void load_vec_aligned16(const scalar_t* ptr, scalar_t* out) {
+    if constexpr (sizeof(scalar_t) * VW == sizeof(uint4)) {
+        uint4 v = *reinterpret_cast<const uint4*>(ptr);
+        *reinterpret_cast<uint4*>(out) = v;
+    } else {
+        #pragma unroll
+        for (int i = 0; i < VW; ++i) out[i] = ptr[i];
+    }
+}
+
+template <typename key_t, int K>
+__device__ __forceinline__ void warp_consider_key(
+    key_t cand_key, int cand_idx,
+    key_t& top_key, int& top_idx, key_t& threshold, int lane)
+{
+    unsigned long long mask = static_cast<unsigned long long>(__ballot(cand_key > threshold));
+    while (mask != 0) {
+        int src_lane = __ffsll(mask) - 1;
+        mask &= mask - 1;
+        key_t ck = __shfl(cand_key, src_lane);
+        if (ck <= threshold) continue;
+        int ci = __shfl(cand_idx, src_lane);
+        unsigned long long beat_mask = static_cast<unsigned long long>(__ballot(lane < K && ck > top_key));
+        int pos = __ffsll(beat_mask) - 1;
+        key_t prev_key = __shfl_up(top_key, 1);
+        int prev_idx = __shfl_up(top_idx, 1);
+        if (lane == pos) {
+            top_key = ck;
+            top_idx = ci;
+        } else if (lane > pos && lane < K) {
+            top_key = prev_key;
+            top_idx = prev_idx;
+        }
+        threshold = __shfl(top_key, K - 1);
+    }
+}
+
+template <typename scalar_t, int K>
+__device__ __forceinline__ void warp_stream_scan_range(
+    const scalar_t* __restrict__ row,
+    int vec_start, int vec_end,
+    int scalar_start, int scalar_end,
+    bool aligned16, int lane,
+    typename TopKSortKey<scalar_t>::key_t& top_key,
+    int& top_idx,
+    typename TopKSortKey<scalar_t>::key_t& threshold)
+{
+    constexpr int VW = VecWidth<scalar_t>::value;
+    using key_t = typename TopKSortKey<scalar_t>::key_t;
+
+    if (aligned16 && sizeof(scalar_t) * VW == sizeof(uint4)) {
+        for (int j = vec_start + lane; j < vec_end; j += WARP_SIZE) {
+            scalar_t vals[VW];
+            load_vec_aligned16<scalar_t, VW>(&row[j * VW], vals);
+            key_t keys[VW];
+            key_t best = 0;
+            #pragma unroll
+            for (int v = 0; v < VW; ++v) {
+                keys[v] = TopKSortKey<scalar_t>::to_key(vals[v]);
+                if (keys[v] > best) best = keys[v];
+            }
+            if (__ballot(best > threshold) != 0) {
+                int base = j * VW;
+                #pragma unroll
+                for (int v = 0; v < VW; ++v) {
+                    warp_consider_key<key_t, K>(keys[v], base + v, top_key, top_idx, threshold, lane);
+                }
+            }
+        }
+        for (int j = scalar_start + lane; j < scalar_end; j += WARP_SIZE) {
+            key_t ck = TopKSortKey<scalar_t>::to_key(row[j]);
+            warp_consider_key<key_t, K>(ck, j, top_key, top_idx, threshold, lane);
+        }
+    } else {
+        int start = vec_start * VW;
+        int end = scalar_end > vec_end * VW ? scalar_end : vec_end * VW;
+        for (int j = start + lane; j < end; j += WARP_SIZE) {
+            key_t ck = TopKSortKey<scalar_t>::to_key(row[j]);
+            warp_consider_key<key_t, K>(ck, j, top_key, top_idx, threshold, lane);
+        }
+    }
+}
+
+// Single-warp streaming top-K with shared warp-wide threshold and zero LDS.
+template <typename scalar_t, typename index_t, int K>
+__global__ void topk_warp_stream_kernel(
+    const scalar_t* __restrict__ src,
+    scalar_t* __restrict__ value,
+    index_t* __restrict__ indice,
+    int batch_size,
+    int dim_size)
+{
+    constexpr int VW = VecWidth<scalar_t>::value;
+    using key_t = typename TopKSortKey<scalar_t>::key_t;
+
+    const int b = blockIdx.x * WARPS_PER_BLOCK + threadIdx.x / WARP_SIZE;
+    if (b >= batch_size) return;
+
+    const int lane = threadIdx.x % WARP_SIZE;
+    const scalar_t* row = src + static_cast<int64_t>(b) * dim_size;
+    const bool aligned16 = (reinterpret_cast<uintptr_t>(row) & 15) == 0;
+    const int vec_dim = dim_size / VW;
+
+    key_t top_key = 0;
+    int top_idx = -1;
+    key_t threshold = 0;
+
+    warp_stream_scan_range<scalar_t, K>(
+        row, 0, vec_dim, vec_dim * VW, dim_size, aligned16, lane, top_key, top_idx, threshold);
+
+    if (lane < K) {
+        const int64_t out_off = static_cast<int64_t>(b) * K + lane;
+        value[out_off] = row[top_idx];
+        indice[out_off] = static_cast<index_t>(top_idx);
+    }
+}
+
+// Multi-warp streaming top-K for wide rows: each warp maintains a register-only
+// warp-wide top-K, then warp 0 merges WARPS_PER_ROW * K candidates via bitonic sort.
+template <typename scalar_t, typename index_t, int K, int WARPS_PER_ROW>
+__global__ void topk_multiwarp_stream_kernel(
+    const scalar_t* __restrict__ src,
+    scalar_t* __restrict__ value,
+    index_t* __restrict__ indice,
+    int batch_size,
+    int dim_size)
+{
+    constexpr int VW = VecWidth<scalar_t>::value;
+    constexpr int MERGE_W = WARPS_PER_ROW * K;
+    using key_t = typename TopKSortKey<scalar_t>::key_t;
+
+    const int b = blockIdx.x;
+    if (b >= batch_size) return;
+
+    const int warp_id = threadIdx.x / WARP_SIZE;
+    const int lane = threadIdx.x % WARP_SIZE;
+    const scalar_t* row = src + static_cast<int64_t>(b) * dim_size;
+    const bool aligned16 = (reinterpret_cast<uintptr_t>(row) & 15) == 0;
+
+    const int vec_dim = dim_size / VW;
+    const int vecs_per_warp = vec_dim / WARPS_PER_ROW;
+    const int vec_start = warp_id * vecs_per_warp;
+    const int vec_end = (warp_id == WARPS_PER_ROW - 1) ? vec_dim : (vec_start + vecs_per_warp);
+    const int scalar_start = vec_dim * VW;
+    const int scalar_end = (warp_id == WARPS_PER_ROW - 1) ? dim_size : scalar_start;
+
+    key_t top_key = 0;
+    int top_idx = -1;
+    key_t threshold = 0;
+
+    warp_stream_scan_range<scalar_t, K>(
+        row, vec_start, vec_end, scalar_start, scalar_end, aligned16, lane, top_key, top_idx, threshold);
+
+    __shared__ key_t smem_keys[MERGE_W];
+    __shared__ int smem_idxs[MERGE_W];
+
+    if (lane < K) {
+        smem_keys[warp_id * K + lane] = top_key;
+        smem_idxs[warp_id * K + lane] = top_idx;
+    }
+    __syncthreads();
+
+    if (warp_id == 0) {
+        key_t mk = lane < MERGE_W ? smem_keys[lane] : static_cast<key_t>(0);
+        int mi = lane < MERGE_W ? smem_idxs[lane] : -1;
+        warp_bitonic_sort_keys<key_t, MERGE_W>(mk, mi, lane);
+        if (lane < K) {
+            const int64_t out_off = static_cast<int64_t>(b) * K + lane;
+            value[out_off] = row[mi];
+            indice[out_off] = static_cast<index_t>(mi);
+        }
     }
 }
 
@@ -1075,11 +1363,6 @@ void launch_topk_kernel(
     int num_blocks_4warp = (batch_size + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK;
 
 #ifdef USE_ROCM
-    if (k == 8 && dim_size > 64 && dim_size <= 128) {
-        topk_two_half_kernel<scalar_t, index_t><<<num_blocks_4warp, BLOCK_SIZE, 0, stream>>>(
-            src, value, indice, batch_size, dim_size, k);
-        return;
-    }
     if ((k == 4 || k == 8) && dim_size <= 64) {
         const int rows_per_block = dim_size <= 32 ? BLOCK_SIZE / 32 : BLOCK_SIZE / 64;
         const int blocks = (batch_size - 1) / rows_per_block + 1;
@@ -1089,6 +1372,42 @@ void launch_topk_kernel(
         } else {
             topk_short_row_kernel<scalar_t, index_t, 64><<<blocks, BLOCK_SIZE, 0, stream>>>(
                 src, value, indice, batch_size, dim_size, k);
+        }
+        return;
+    }
+    if ((k == 4 || k == 8) && dim_size <= 128) {
+        topk_two_half_kernel<scalar_t, index_t><<<num_blocks_4warp, BLOCK_SIZE, 0, stream>>>(
+            src, value, indice, batch_size, dim_size, k);
+        return;
+    }
+    if ((k == 4 || k == 8) && dim_size <= 256) {
+        topk_four_quarter_kernel<scalar_t, index_t><<<num_blocks_4warp, BLOCK_SIZE, 0, stream>>>(
+            src, value, indice, batch_size, dim_size, k);
+        return;
+    }
+    if (k == 4) {
+        if (dim_size <= 4096) {
+            topk_warp_stream_kernel<scalar_t, index_t, 4><<<num_blocks_4warp, BLOCK_SIZE, 0, stream>>>(
+                src, value, indice, batch_size, dim_size);
+        } else if (dim_size <= 16384) {
+            topk_multiwarp_stream_kernel<scalar_t, index_t, 4, 4><<<batch_size, BLOCK_SIZE_MW, 0, stream>>>(
+                src, value, indice, batch_size, dim_size);
+        } else {
+            topk_multiwarp_stream_kernel<scalar_t, index_t, 4, 8><<<batch_size, BLOCK_SIZE_MW_XL, 0, stream>>>(
+                src, value, indice, batch_size, dim_size);
+        }
+        return;
+    }
+    if (k == 8) {
+        if (dim_size <= 4096) {
+            topk_warp_stream_kernel<scalar_t, index_t, 8><<<num_blocks_4warp, BLOCK_SIZE, 0, stream>>>(
+                src, value, indice, batch_size, dim_size);
+        } else if (dim_size <= 16384) {
+            topk_multiwarp_stream_kernel<scalar_t, index_t, 8, 4><<<batch_size, BLOCK_SIZE_MW, 0, stream>>>(
+                src, value, indice, batch_size, dim_size);
+        } else {
+            topk_multiwarp_stream_kernel<scalar_t, index_t, 8, 8><<<batch_size, BLOCK_SIZE_MW_XL, 0, stream>>>(
+                src, value, indice, batch_size, dim_size);
         }
         return;
     }
