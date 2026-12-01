@@ -441,6 +441,9 @@ Tensor fused_bmm(torch::Tensor x, torch::Tensor w, torch::Tensor output, torch::
 Tensor sum_opt(const Tensor& x,int dim);
 Tensor mean_opt(const Tensor& x,int dim);
 std::tuple<Tensor,Tensor> topk_opt(const Tensor& x,int k,int dim,bool sorted);
+Tensor tensor_embedding(Tensor& dst, const Tensor& index, const Tensor& weight);
+Tensor tensor_index_select(const Tensor& input, int64_t dim, const Tensor& index,
+                           const std::optional<Tensor>& out, bool assume_valid);
 Tensor activation_silu(const Tensor& input, const std::optional<Tensor>& out);
 Tensor activation_gelu(const Tensor& input, c10::string_view approximate, const std::optional<Tensor>& out);
 bool try_index_add_unique_gfx936(Tensor& dst, const Tensor& index, const Tensor& src);
@@ -1478,6 +1481,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("sum_opt", &at::native::sum_opt, "sum_opt");
   m.def("mean_opt", &at::native::mean_opt, "mean_opt");
   m.def("topk_opt", &at::native::topk_opt, "topk_opt");
+  m.def("tensor_embedding", &at::native::tensor_embedding, "Look up preallocated embedding rows");
+  m.def("tensor_index_select", &at::native::tensor_index_select, "Index select with a gfx936 row path");
   m.def("activation_silu", &at::native::activation_silu, "Elementwise SiLU");
   m.def("activation_gelu", &at::native::activation_gelu, "Elementwise GELU");
   m.def("try_index_add_unique_gfx936", &at::native::try_index_add_unique_gfx936, "Try in-place unique row addition");
