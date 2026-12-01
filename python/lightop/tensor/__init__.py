@@ -7,6 +7,7 @@ from ..batch_linear_assignment import batch_linear_assignment
 from ..ds_cat import ds_cat
 from ..fill_zeros import fill_zeros
 from ..reduce import mean, sum
+from .extrema import reduce_max, reduce_min
 from .indexing import scatter_rows
 from .elementwise import log
 from .. import op as lightop_native
@@ -18,6 +19,8 @@ __all__ = [
     "ds_cat",
     "fill_zeros",
     "log",
+    "reduce_max",
+    "reduce_min",
     "mean",
     "reshape_to_float",
     "scatter_rows",
