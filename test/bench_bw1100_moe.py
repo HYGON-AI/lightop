@@ -200,18 +200,62 @@ def _bench_projection(config, moe):
     _report("SwiGLU BF16", swiglu_base, swiglu, config)
 
 
+
+def _unpack_signed_int4(packed):
+    nibbles = torch.stack((packed & 15, packed >> 4), dim=-1).flatten(-2)
+    return (nibbles.to(torch.int8) ^ 8) - 8
+
+
+def _bench_w4a4(config, moe):
+    m, e, k, n = config.tokens * config.topk, config.experts, config.hidden, config.interm
+    group_rows, extra = divmod(m, e)
+    counts = [group_rows + (expert < extra) for expert in range(e)]
+    sizes = torch.tensor(counts, device="cuda")
+    x = torch.randint(0, 256, (m, k // 2), device="cuda", dtype=torch.uint8)
+    w = torch.randint(0, 256, (e, k, n // 2), device="cuda", dtype=torch.uint8)
+    xs = torch.rand(m, device="cuda") * 0.05 + 0.01
+    ws = torch.rand(e, n, device="cuda") * 0.05 + 0.01
+    kwargs = dict(fmt="w4a4", x_scale=xs, weight_scale=ws)
+    projection = partial(moe.group_matmul, x, w, sizes, **kwargs)
+    swiglu = partial(moe.group_matmul_swiglu_quant, x, w, sizes, **kwargs)
+
+    last_expert = min(m, e) - 1
+    rows = torch.tensor([0, m - 1], device=x.device)
+    expected = []
+    for row, expert in ((0, 0), (m - 1, last_expert)):
+        acc = _unpack_signed_int4(x[row]).float() @ _unpack_signed_int4(w[expert]).float()
+        expected.append((acc * xs[row] * ws[expert]).bfloat16())
+    reference = torch.stack(expected)
+    torch.testing.assert_close(projection().index_select(0, rows), reference, rtol=0.008, atol=0.001)
+    gate, up = reference.float().chunk(2, dim=-1)
+    activated = torch.nn.functional.silu(gate) * up
+    scales = activated.abs().amax(dim=-1).clamp_min(1e-12) / 127
+    codes = (activated / scales[:, None]).round().clamp(-127, 127).to(torch.int8)
+    actual, actual_scale = swiglu()
+    torch.testing.assert_close(actual.index_select(0, rows), codes, rtol=0, atol=1)
+    torch.testing.assert_close(actual_scale.index_select(0, rows), scales, rtol=0.001, atol=1e-8)
+    del actual, actual_scale
+
+    print(f"Native W4A4 ND: M={m} E={e} K={k} N={n}, SwiGLU width={n // 2}")
+    for label, fn in (("Projection W4A4", projection), ("SwiGLU W4A4", swiglu)):
+        print(f"{label:<18} {_median_ms(fn, config.warmup, config.repeat):.4f} ms (LightOp)")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--include-projection-attention", action="store_true",
                         help="Also compare 021-023 against PyTorch on representative BF16 inputs")
-    parser.add_argument("--attention-only", action="store_true",
+    standalone = parser.add_mutually_exclusive_group()
+    standalone.add_argument("--w4a4-only", action="store_true",
+                            help="Measure the two native packed INT4 projections on ND weights")
+    standalone.add_argument("--attention-only", action="store_true",
                         help="Measure BF16 causal attention without allocating MoE inputs")
     parser.add_argument("--attention-heads", type=int, default=4, help="Query and KV head count")
     parser.add_argument("--tokens", type=int, default=256)
     parser.add_argument("--experts", type=int, default=8)
     parser.add_argument("--topk", type=int, default=4)
     parser.add_argument("--hidden", type=int, default=512, help="Hidden dimension and GMM K")
-    parser.add_argument("--interm", type=int, default=512, help="GMM N")
+    parser.add_argument("--interm", type=int, default=512, help="GEMM output N (SwiGLU output width N/2)")
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--repeat", type=int, default=20)
     config = parser.parse_args()
@@ -219,9 +263,12 @@ def main():
         parser.error("attention head count must be positive")
     if config.tokens < 1 or not 1 <= config.topk <= config.experts:
         parser.error("positive tokens and 1 <= topk <= experts are required")
-    if config.hidden < 64 or config.hidden % 64:
+    if config.w4a4_only:
+        if min(config.hidden, config.interm) < 2 or config.hidden % 2 or config.interm % 2:
+            parser.error("packed INT4 requires positive even K and N")
+    elif config.hidden < 64 or config.hidden % 64:
         parser.error("hidden must be a positive multiple of 64")
-    if not 128 <= config.interm <= 4096 or config.interm % 128:
+    if not config.w4a4_only and (not 128 <= config.interm <= 4096 or config.interm % 128):
         parser.error("interm must be a multiple of 128 in 128..4096")
     if config.warmup < 1 or config.repeat < 1:
         parser.error("warmup and repeat must be positive")
@@ -242,9 +289,13 @@ def main():
     if config.attention_only or config.include_projection_attention:
         print(f"Attention B=1 Hq=Hkv={config.attention_heads} D=128, causal BF16, BNSD storage")
     print(f"GPU event median over {config.repeat} runs after {config.warmup} warmups")
-    print(f"{'Case':<18} {'Torch ms':>9} {'LightOp ms':>9} {'Speedup':>9}")
+    if not config.w4a4_only:
+        print(f"{'Case':<18} {'Torch ms':>9} {'LightOp ms':>9} {'Speedup':>9}")
     torch.manual_seed(0)
     with torch.inference_mode():
+        if config.w4a4_only:
+            _bench_w4a4(config, moe)
+            return
         if config.attention_only:
             _bench_attention(config)
             return

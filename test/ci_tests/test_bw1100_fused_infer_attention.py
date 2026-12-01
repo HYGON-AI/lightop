@@ -43,3 +43,35 @@ def test_long_bw1100_prefill_checks_layout_before_native_dispatch():
     query = backing.expand(1, 2000000, 32, 128)
     with pytest.raises(ValueError, match="contiguous BNSD"):
         fused_infer_attention(query, query, query, causal=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an HCU")
+@torch.inference_mode()
+def test_bw1100_long_causal_prefill_matches_sampled_fp32_attention():
+    if getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0] != "gfx938":
+        pytest.skip("long prefill scheduling is specific to BW1100")
+    if torch.cuda.mem_get_info()[0] < 16 * 1024**3:
+        pytest.skip("324000-token prefill needs 16 GiB of free device memory")
+    seq, heads, dim = 324000, 32, 128
+    gen = torch.Generator(device="cuda").manual_seed(21032)
+    q, k, v = [
+        torch.randn(1, heads, seq, dim, device="cuda", dtype=torch.bfloat16, generator=gen)
+        for _ in range(3)
+    ]
+    out, lse = fused_infer_attention(
+        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), causal=True,
+    )
+    assert out.shape == (1, seq, heads, dim) and out.dtype == torch.bfloat16
+    assert lse.shape == (1, heads, seq, 1) and lse.dtype == torch.float32
+    # Compute only the sampled query rows in FP32, retaining all keys and values.
+    rows = torch.tensor([0, 65535, seq // 2, seq - 1], device="cuda")
+    masked = torch.arange(seq, device="cuda")[None, :] > rows[:, None]
+    for head in (0, 15, 31):
+        queries = q[0, head].index_select(0, rows).float()
+        logits = (queries @ k[0, head].float().T) * dim**-0.5
+        logits.masked_fill_(masked, -torch.inf)
+        expected = logits.softmax(-1) @ v[0, head].float()
+        torch.testing.assert_close(out[0, :, head].index_select(0, rows).float(), expected,
+                                   rtol=0.025, atol=0.012)
+        torch.testing.assert_close(lse[0, head, :, 0].index_select(0, rows), logits.logsumexp(-1),
+                                   rtol=0, atol=0.001)
