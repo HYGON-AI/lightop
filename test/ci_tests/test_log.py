@@ -50,7 +50,8 @@ def test_log_category_exports() -> None:
 def test_log() -> None:
     assert torch.cuda.is_available()
     torch.manual_seed(2)
-    shapes = [(128, 4096), (1, 1024), (7, 1024), (131, 33)]
+    # Include representative xpu-perf NMZ e2892de workload shapes.
+    shapes = [(1, 1024), (128, 1024), (4096, 1024), (128, 4096), (7, 1024), (131, 33)]
     for dtype in (torch.float32, torch.float16, torch.bfloat16):
         for shape in shapes:
             x = torch.rand(shape, device="cuda", dtype=dtype) + 0.1

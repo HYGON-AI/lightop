@@ -3,7 +3,10 @@
 
 // Elementwise natural log for LightOP. CUDA-style source; hipify at build.
 // Vec8 half/bf16 + Vec4 fp32. gfx938: packed HCU cvt + amdgcn log2 * ln2.
-// fp16 nvec=8 (retry after cheap log2); bf16 nvec=8; fp32 nvec=4 from 1M elems.
+// Large: fp16 nvec=1; bf16 nvec=8; fp32 nvec=4 from 1M elems.
+// Small: half n <= 1K, bf16 n <= 64K, fp32 n <= 16K use 128 threads x 4 elems
+// so tiny NMZ shapes become several vectorized blocks instead of one block
+// walking a wide scalar tail. Larger sizes keep the wide kernels.
 //
 // Scope note: LightOp has no general torch.log-equivalent operator before this
 // file. The existing "log" names are different computations and are not
@@ -43,6 +46,17 @@ struct Bf16Vec8 {
 
 struct FloatVec4 {
     float val[4];
+};
+
+// Small-shape path: one 8-byte vector per thread. Half/BF16 need 4 elements so
+// a 128-thread block covers 512 elements, matching the usual elementwise
+// granularity instead of the wide 64-element/thread path.
+struct HalfVec4 {
+    __half val[4];
+};
+
+struct Bf16Vec4 {
+    at::BFloat16 val[4];
 };
 
 __device__ __forceinline__ float bf16_to_float(at::BFloat16 v) {
@@ -212,6 +226,115 @@ __global__ void log_bf16_kernel(
     }
 }
 
+// Small half/BF16 shapes otherwise launch only a few blocks (BF16 under 64K:
+// at most four) and walk a wide, bounds-checked tail. This path uses 128
+// threads x 4 elements (512-element blocks), giving the 1024-wide NMZ cases
+// 2..128 blocks and a four-element tail. Keep the wide kernels above these
+// per-dtype thresholds.
+__global__ void __launch_bounds__(128, 8) log_half_small_kernel(
+    int64_t n,
+    const __half* __restrict__ input,
+    __half* __restrict__ output) {
+    constexpr int kBlock = 128;
+    constexpr int vec = 4;
+    constexpr int bws = kBlock * vec;
+    int64_t off = (int64_t)blockIdx.x * bws;
+    int64_t idx = off + (int64_t)threadIdx.x * vec;
+    if (n - off >= bws) {
+        HalfVec4 in_v = *reinterpret_cast<const HalfVec4*>(input + idx);
+        HalfVec4 out_v;
+        #pragma unroll
+        for (int k = 0; k < vec; k += 2) {
+#if defined(__gfx938__)
+            log_half_pair(&in_v.val[k], &out_v.val[k]);
+#else
+            out_v.val[k] = __float2half(log_fast(__half2float(in_v.val[k])));
+            out_v.val[k + 1] = __float2half(log_fast(__half2float(in_v.val[k + 1])));
+#endif
+        }
+        *reinterpret_cast<HalfVec4*>(output + idx) = out_v;
+        return;
+    }
+    #pragma unroll
+    for (int k = 0; k < vec; ++k) {
+        int64_t i = idx + k;
+        if (i < n) {
+#if defined(__gfx938__)
+            output[i] = __hmul(hlog2(input[i]), __float2half(0.693147180559945309417f));
+#else
+            output[i] = __float2half(log_fast(__half2float(input[i])));
+#endif
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128, 8) log_bf16_small_kernel(
+    int64_t n,
+    const at::BFloat16* __restrict__ input,
+    at::BFloat16* __restrict__ output) {
+    constexpr int kBlock = 128;
+    constexpr int vec = 4;
+    constexpr int bws = kBlock * vec;
+    int64_t off = (int64_t)blockIdx.x * bws;
+    int64_t idx = off + (int64_t)threadIdx.x * vec;
+    if (n - off >= bws) {
+        Bf16Vec4 in_v = *reinterpret_cast<const Bf16Vec4*>(input + idx);
+        Bf16Vec4 out_v;
+        #pragma unroll
+        for (int k = 0; k < vec; k += 2) {
+#if defined(__gfx938__)
+            log_bf16_pair(&in_v.val[k], &out_v.val[k]);
+#else
+            out_v.val[k] = float_to_bf16(log_fast(bf16_to_float(in_v.val[k])));
+            out_v.val[k + 1] = float_to_bf16(log_fast(bf16_to_float(in_v.val[k + 1])));
+#endif
+        }
+        *reinterpret_cast<Bf16Vec4*>(output + idx) = out_v;
+        return;
+    }
+    #pragma unroll
+    for (int k = 0; k < vec; ++k) {
+        int64_t i = idx + k;
+        if (i < n) {
+            float x = bf16_to_float(input[i]);
+            output[i] = float_to_bf16(log_fast(x));
+        }
+    }
+}
+
+// fp32 small shapes: 512 elements per block (128 threads x float4) so the
+// 1024-wide NMZ cases split into 2..32 fully vectorized blocks instead of a
+// single 2048-element block that falls into the scalar bounds-checked tail.
+// The 2048-element simple kernel stays for medium sizes, where it already
+// launches enough blocks and avoids the extra block scheduling.
+__global__ void __launch_bounds__(128) log_float_small_kernel(
+    int64_t n,
+    const float* __restrict__ input,
+    float* __restrict__ output) {
+    constexpr int kBlock = 128;
+    constexpr int vec = 4;
+    constexpr int bws = kBlock * vec;
+    int64_t off = (int64_t)blockIdx.x * bws;
+    int64_t idx = off + (int64_t)threadIdx.x * vec;
+    if (n - off >= bws) {
+        FloatVec4 in_v = *reinterpret_cast<const FloatVec4*>(input + idx);
+        FloatVec4 out_v;
+        #pragma unroll
+        for (int k = 0; k < vec; ++k) {
+            out_v.val[k] = log_acc(in_v.val[k]);
+        }
+        *reinterpret_cast<FloatVec4*>(output + idx) = out_v;
+        return;
+    }
+    #pragma unroll
+    for (int k = 0; k < vec; ++k) {
+        int64_t i = idx + k;
+        if (i < n) {
+            output[i] = log_acc(input[i]);
+        }
+    }
+}
+
 __global__ void log_float_simple_kernel(
     int64_t n,
     const float* __restrict__ input,
@@ -287,27 +410,55 @@ __global__ void log_float_kernel(
 
 void launch_log_half(const __half* input, __half* output, int64_t n, cudaStream_t stream) {
     constexpr int kBlock = 256;
-    int grid = static_cast<int>((n + kBlock * 8 - 1) / (kBlock * 8));
-    log_half_kernel<<<dim3(grid), dim3(kBlock), 0, stream>>>(
-        n,
-        input,
-        output);
+    constexpr int64_t kSmallMaxElems = 1024;
+    constexpr int kSmallBlock = 128;
+    if (n <= kSmallMaxElems) {
+        int grid = static_cast<int>((n + kSmallBlock * 4 - 1) / (kSmallBlock * 4));
+        log_half_small_kernel<<<dim3(grid), dim3(kSmallBlock), 0, stream>>>(
+            n,
+            input,
+            output);
+    } else {
+        int grid = static_cast<int>((n + kBlock * 8 - 1) / (kBlock * 8));
+        log_half_kernel<<<dim3(grid), dim3(kBlock), 0, stream>>>(
+            n,
+            input,
+            output);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
 void launch_log_bf16(const at::BFloat16* input, at::BFloat16* output, int64_t n, cudaStream_t stream) {
     constexpr int kBlock = 256;
-    int grid = static_cast<int>((n + kBlock * 64 - 1) / (kBlock * 64));
-    log_bf16_kernel<<<dim3(grid), dim3(kBlock), 0, stream>>>(
-        n,
-        input,
-        output);
+    constexpr int64_t kSmallMaxElems = 64 * 1024;
+    constexpr int kSmallBlock = 128;
+    if (n <= kSmallMaxElems) {
+        int grid = static_cast<int>((n + kSmallBlock * 4 - 1) / (kSmallBlock * 4));
+        log_bf16_small_kernel<<<dim3(grid), dim3(kSmallBlock), 0, stream>>>(
+            n,
+            input,
+            output);
+    } else {
+        int grid = static_cast<int>((n + kBlock * 64 - 1) / (kBlock * 64));
+        log_bf16_kernel<<<dim3(grid), dim3(kBlock), 0, stream>>>(
+            n,
+            input,
+            output);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
 void launch_log_float(const float* input, float* output, int64_t n, cudaStream_t stream) {
     constexpr int64_t kNvecMinElems = 1024 * 1024;
-    if (n >= kNvecMinElems) {
+    constexpr int64_t kSmallMaxElems = 16 * 1024;
+    constexpr int kSmallBlock = 128;
+    if (n <= kSmallMaxElems) {
+        int grid = static_cast<int>((n + kSmallBlock * 4 - 1) / (kSmallBlock * 4));
+        log_float_small_kernel<<<dim3(grid), dim3(kSmallBlock), 0, stream>>>(
+            n,
+            input,
+            output);
+    } else if (n >= kNvecMinElems) {
         constexpr int kBlock = 256;
         int grid = static_cast<int>((n + kBlock * 16 - 1) / (kBlock * 16));
         log_float_kernel<<<dim3(grid), dim3(kBlock), 0, stream>>>(
