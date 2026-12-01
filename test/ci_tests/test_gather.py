@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from lightop import gather
@@ -64,6 +65,31 @@ def test_gather() -> None:
     got = gather(dst, index, src, special=True)
     ref = src.index_select(0, row_ids[:, 0])
     _check(got, ref, torch.bfloat16, "large-batch-special")
+
+
+def test_gather_nmz_shape() -> None:
+    # xpu-perf NMZ e2892de: 1024 source/destination rows, width 128.
+    torch.manual_seed(2026)
+    for dtype in (torch.float32, torch.float16, torch.bfloat16):
+        src = torch.randn(1024, 128, device="cuda", dtype=dtype)
+        index = torch.randint(0, 1024, src.shape, device="cuda")
+        actual = gather(torch.empty_like(src), index, src, special=False)
+        torch.testing.assert_close(actual, src.gather(0, index), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("width", [128, 65536])
+@pytest.mark.parametrize("special", [False, True])
+def test_gather_float64(width: int, special: bool) -> None:
+    src = torch.randn(4, width, device="cuda", dtype=torch.float64)
+    if special:
+        index = torch.tensor([[3], [1]], device=src.device).expand(2, width)
+    else:
+        index = torch.randint(0, src.size(0), (2, width), device=src.device)
+    dst = torch.empty_like(index, dtype=src.dtype)
+    expected = torch.gather(src, 0, index)
+    actual = gather(dst, index, src, special=special)
+    assert actual is dst
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 if __name__ == "__main__":

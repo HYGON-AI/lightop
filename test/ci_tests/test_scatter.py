@@ -93,6 +93,18 @@ def test_scatter() -> None:
     _check(got, ref, torch.float16, "large-batch-special")
 
 
+def test_scatter_nmz_shape() -> None:
+    # xpu-perf NMZ e2892de: 1024 source/destination rows, width 128.
+    torch.manual_seed(2026)
+    for dtype in (torch.float32, torch.float16, torch.bfloat16):
+        src = torch.randn(1024, 128, device="cuda", dtype=dtype)
+        dst = torch.zeros_like(src)
+        index = torch.randperm(1024, device="cuda")[:, None].expand_as(src).contiguous()
+        expected = dst.scatter(0, index, src)
+        actual = scatter(dst, index, src, special=False)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 if __name__ == "__main__":
     test_scatter()
     print("All scatter checks passed.")

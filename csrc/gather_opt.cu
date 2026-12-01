@@ -311,22 +311,17 @@ torch::Tensor gather_opt(
     const int dst_batch_size = static_cast<int>(dst.size(0));
     const int dim_size = static_cast<int>(dst.size(1));
 
-    int kElementsPerVec = (src.scalar_type() == at::ScalarType::Float || 
-                           src.scalar_type() == at::ScalarType::Double) ? 4 : 8;
-    TORCH_CHECK(dim_size % kElementsPerVec == 0, 
-                "dim_size must be multiple of ", kElementsPerVec);
+    if (src.scalar_type() == at::ScalarType::Double) {
+        const auto gather_index = special
+            ? index.narrow(1, 0, 1).expand(dst.sizes())
+            : index;
+        return at::gather_out(dst, src, 0, gather_index);
+    }
 
-    // special_embedding_* kernels only support Float/Half/BFloat16; auto-detecting
-    // row-uniform indices must not force an unsupported Double tensor into that
-    // path (it would hard-error below even though the general kernel handles it).
-    const auto scalar_type_for_special = src.scalar_type();
-    const bool special_supports_dtype =
-        scalar_type_for_special == at::ScalarType::Float ||
-        scalar_type_for_special == at::ScalarType::Half ||
-        scalar_type_for_special == at::ScalarType::BFloat16;
-    const bool is_row_uniform =
-        (index.dim() == 2 && index.stride(1) == 0) && special_supports_dtype;
-    const bool use_special = special || is_row_uniform;
+    const int kElementsPerVec = src.scalar_type() == at::ScalarType::Float ? 4 : 8;
+    TORCH_CHECK(dim_size % kElementsPerVec == 0,
+                "dim_size must be multiple of ", kElementsPerVec);
+    const bool use_special = special || (index.dim() == 2 && index.stride(1) == 0);
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
@@ -375,8 +370,6 @@ torch::Tensor gather_opt(
             gather_kernel_wide<at::Half><<<grid, block, 0, stream>>>(src.data_ptr<at::Half>(), index.data_ptr<int64_t>(), dst.data_ptr<at::Half>(), dst_batch_size, dim_size);
         else if (src.scalar_type() == at::ScalarType::BFloat16)
             gather_kernel_wide<at::BFloat16><<<grid, block, 0, stream>>>(src.data_ptr<at::BFloat16>(), index.data_ptr<int64_t>(), dst.data_ptr<at::BFloat16>(), dst_batch_size, dim_size);
-        else if (src.scalar_type() == at::ScalarType::Double)
-            gather_kernel_wide<double><<<grid, block, 0, stream>>>(src.data_ptr<double>(), index.data_ptr<int64_t>(), dst.data_ptr<double>(), dst_batch_size, dim_size);
     } else {
         if (src.scalar_type() == at::ScalarType::Float)
             gather_kernel_general<float><<<grid, block, 0, stream>>>(src.data_ptr<float>(), index.data_ptr<int64_t>(), dst.data_ptr<float>(), dst_batch_size, dim_size);
@@ -384,8 +377,6 @@ torch::Tensor gather_opt(
             gather_kernel_general<at::Half><<<grid, block, 0, stream>>>(src.data_ptr<at::Half>(), index.data_ptr<int64_t>(), dst.data_ptr<at::Half>(), dst_batch_size, dim_size);
         else if (src.scalar_type() == at::ScalarType::BFloat16)
             gather_kernel_general<at::BFloat16><<<grid, block, 0, stream>>>(src.data_ptr<at::BFloat16>(), index.data_ptr<int64_t>(), dst.data_ptr<at::BFloat16>(), dst_batch_size, dim_size);
-        else if (src.scalar_type() == at::ScalarType::Double)
-            gather_kernel_general<double><<<grid, block, 0, stream>>>(src.data_ptr<double>(), index.data_ptr<int64_t>(), dst.data_ptr<double>(), dst_batch_size, dim_size);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return dst;

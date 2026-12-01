@@ -40,6 +40,13 @@ def test_embedding() -> None:
     _check_case(rows=64, dim=256, count=8193, dtype=torch.bfloat16, seed=40)
 
 
+def test_embedding_nmz_shape() -> None:
+    # xpu-perf NMZ e2892de: 1024 source/destination rows, width 128.
+    torch.manual_seed(2026)
+    for dtype in (torch.float32, torch.float16, torch.bfloat16):
+        _check_case(rows=1024, dim=128, count=1024, dtype=dtype, seed=50)
+
+
 if __name__ == "__main__":
     test_embedding()
     print("All embedding checks passed.")
