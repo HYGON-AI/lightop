@@ -88,20 +88,58 @@ __global__ void index_select_row_vec_kernel(
     }
 }
 
-template <typename VecT, typename ScalarT>
-__global__ void index_select_1024_kernel(
+template <typename VecT, typename ScalarT, int Vectors, int Threads>
+__global__ void index_select_fixed_kernel(
     const ScalarT* __restrict__ src,
     const int64_t* __restrict__ index,
     ScalarT* __restrict__ dst,
     int64_t src_batch) {
-    constexpr int vectors_per_row = 1024 * sizeof(ScalarT) / sizeof(VecT);
     const int64_t src_row = index[blockIdx.x];
     if (src_row < 0 || src_row >= src_batch) {
         return;
     }
-    auto* out = reinterpret_cast<VecT*>(dst) + static_cast<int64_t>(blockIdx.x) * vectors_per_row;
-    const auto* in = reinterpret_cast<const VecT*>(src) + src_row * vectors_per_row;
-    out[threadIdx.x] = in[threadIdx.x];
+    auto* out = reinterpret_cast<VecT*>(dst) + static_cast<int64_t>(blockIdx.x) * Vectors;
+    const auto* in = reinterpret_cast<const VecT*>(src) + src_row * Vectors;
+    #pragma unroll
+    for (int i = threadIdx.x; i < Vectors; i += Threads) {
+        out[i] = in[i];
+    }
+}
+
+template <typename VecT, typename ScalarT, int Dim, int Lanes, int Rows>
+__global__ void index_select_narrow_rows_kernel(
+    const ScalarT* __restrict__ src,
+    const int64_t* __restrict__ index,
+    ScalarT* __restrict__ dst,
+    int64_t dst_batch,
+    int64_t src_batch) {
+    constexpr int vectors = Dim * sizeof(ScalarT) / sizeof(VecT);
+    const int64_t row = static_cast<int64_t>(blockIdx.x) * Rows + threadIdx.x / Lanes;
+    if (row >= dst_batch) {
+        return;
+    }
+    const int64_t src_row = index[row];
+    if (src_row < 0 || src_row >= src_batch) {
+        return;
+    }
+
+    auto* out = reinterpret_cast<VecT*>(dst) + row * vectors;
+    const auto* in = reinterpret_cast<const VecT*>(src) + src_row * vectors;
+    #pragma unroll
+    for (int i = threadIdx.x % Lanes; i < vectors; i += Lanes) {
+        out[i] = in[i];
+    }
+}
+
+template <typename VecT, typename ScalarT, int Dim>
+void launch_narrow_rows(const ScalarT* src, const int64_t* index, ScalarT* dst,
+                        int64_t dst_batch, int64_t src_batch, cudaStream_t stream) {
+    constexpr int vectors = Dim * sizeof(ScalarT) / sizeof(VecT);
+    constexpr int lanes = vectors < kWavefront ? vectors : kWavefront;
+    constexpr int rows = lanes <= 32 ? 8 : 4;
+    const auto blocks = (dst_batch - 1) / rows + 1;
+    index_select_narrow_rows_kernel<VecT, ScalarT, Dim, lanes, rows>
+        <<<blocks, rows * lanes, 0, stream>>>(src, index, dst, dst_batch, src_batch);
 }
 
 template <typename VecT, typename ScalarT>
@@ -164,15 +202,36 @@ void launch_index_select(
     const bool aligned = (dim % vec_elems == 0) &&
                          (reinterpret_cast<uintptr_t>(src) % kVecBytes == 0) &&
                          (reinterpret_cast<uintptr_t>(out) % kVecBytes == 0);
-    if (dim == 1024 && dst_batch <= 512 && aligned) {
+    // Group narrow rows into wave segments and unroll the fixed copy.
+    if (aligned && dst_batch >= 512 && dst_batch <= 2048) {
+        if (dim == 128) {
+            launch_narrow_rows<VecT, ScalarT, 128>(src, index, out, dst_batch, src_batch, stream);
+            return;
+        }
+        if (dim == 256) {
+            launch_narrow_rows<VecT, ScalarT, 256>(src, index, out, dst_batch, src_batch, stream);
+            return;
+        }
+        if (dim == 512) {
+            launch_narrow_rows<VecT, ScalarT, 512>(src, index, out, dst_batch, src_batch, stream);
+            return;
+        }
+    }
+    if (aligned && dim == 1024 && ((sizeof(ScalarT) == 4 && dst_batch <= 4096) || dst_batch <= 1024)) {
         // Fixed-width path: one aligned vector per thread, with natural row order.
-        constexpr int threads = 1024 * sizeof(ScalarT) / sizeof(VecT);
-        index_select_1024_kernel<VecT, ScalarT><<<dst_batch, threads, 0, stream>>>(
+        constexpr int vectors = 1024 * sizeof(ScalarT) / sizeof(VecT);
+        index_select_fixed_kernel<VecT, ScalarT, vectors, vectors><<<dst_batch, vectors, 0, stream>>>(
             src, index, out, src_batch);
         return;
     }
-    const bool row_vector_f32_2048 = (sizeof(ScalarT) == 4 && dim == 2048 && aligned);
-    if (dim >= kLargeDimThreshold || row_vector_f32_2048) {
+    if (aligned && dim == 2048) {
+        constexpr int vectors = 2048 * sizeof(ScalarT) / sizeof(VecT);
+        constexpr int threads = 256;
+        index_select_fixed_kernel<VecT, ScalarT, vectors, threads><<<dst_batch, threads, 0, stream>>>(
+            src, index, out, src_batch);
+        return;
+    }
+    if (dim >= kLargeDimThreshold) {
         int threads = 256;
         if (dim >= 16384) {
             threads = 512;

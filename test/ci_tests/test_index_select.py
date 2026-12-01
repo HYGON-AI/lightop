@@ -31,12 +31,17 @@ def test_index_select() -> None:
 
 
 def test_index_select_nmz_shape() -> None:
-    # xpu-perf NMZ e2892de: 1024 source/destination rows, width 128.
+    # xpu-perf NMZ e2892de: 1024 source/destination rows with narrow widths.
     torch.manual_seed(2026)
+    index = torch.randint(0, 1024, (1024,), device="cuda")
     for dtype in (torch.float32, torch.float16, torch.bfloat16):
-        src = torch.randn(1024, 128, device="cuda", dtype=dtype)
-        index = torch.randint(0, 1024, (1024,), device="cuda")
-        torch.testing.assert_close(index_select(src, 0, index), src.index_select(0, index), atol=0, rtol=0)
+        for width in (128, 256, 512):
+            src = torch.randn(1024, width, device="cuda", dtype=dtype)
+            expected = src.index_select(0, index)
+            out = torch.empty_like(expected)
+            index_select_out(src, 0, index, out)
+            torch.testing.assert_close(out, expected, atol=0, rtol=0)
+            torch.testing.assert_close(index_select(src, 0, index), expected, atol=0, rtol=0)
 
 
 def test_index_select_invalid_row_does_not_skip_valid_rows() -> None:
