@@ -32,8 +32,12 @@ def topk(x, k, dim=-1, largest=True, sorted=True, *, out=None):
     """Select top-k values and indices, optionally into caller-provided tensors.
 
     ``out`` is a pair of tensors with the input value dtype and int64 indices.
-    The native HCU out path applies to contiguous last-dimension, unsorted
-    largest-k calls with k=16. Other out calls use :func:`torch.topk`.
+    On gfx936, aligned contiguous FP32, FP16, or BF16 inputs can use the
+    native out path for widths 256, 512, 1024, and 2048 when selecting the
+    largest 16 values over the last dimension with ``sorted=False``.
+    Provide contiguous outputs on the input device with last dimension
+    size 16. Other out calls use :func:`torch.topk`. Omitting ``out``
+    preserves the original behavior.
     """
     if out is not None:
         values, indices = out

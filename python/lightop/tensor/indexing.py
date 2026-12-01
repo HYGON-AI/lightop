@@ -12,5 +12,7 @@ def scatter_rows(dst: torch.Tensor, index: torch.Tensor, src: torch.Tensor) -> t
     ``dst`` and ``src`` are contiguous 2D floating tensors with the same width
     and dtype. All tensors are on the same GPU. Indices outside the destination
     rows are ignored. Duplicate destinations have no defined write order.
+    This is an inference operation and the source and destination may not
+    overlap.
     """
     return lightop_native.tensor_scatter_rows(dst, index, src)

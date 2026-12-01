@@ -10,7 +10,8 @@ def index_select(x, dim, index, *, out=None, assume_valid=False):
     """Select rows. Set ``assume_valid`` for known in-range indices.
 
     The native gfx936 path applies to aligned contiguous BF16 input along
-    axis 0, with width 1024 and 1024 int64 indices. Other calls use PyTorch.
+    axis 0, with width 1024 and 1024 int64 indices. Supply ``out`` to reuse
+    an output of shape (1024, 1024). The default uses PyTorch.
     """
     native = getattr(lightop_native, "tensor_index_select", None)
     if (native is not None and type(x) is torch.Tensor and type(index) is torch.Tensor
@@ -22,8 +23,10 @@ def index_select(x, dim, index, *, out=None, assume_valid=False):
 def embedding(dst, index, weight):
     """Copy embedding rows into ``dst`` using 1D in-range indices.
 
-    On gfx936 the native path applies to aligned FP16 weight and destination
-    tensors with width 1024 and 4096 int64 indices. Other calls use PyTorch.
+    Use 2D weight and destination tensors with one index per output row.
+    On gfx936 the native path applies to aligned contiguous FP16 buffers
+    of width 1024 with 4096 int64 indices. Other supported calls use
+    :func:`torch.index_select`.
     """
     native = getattr(lightop_native, "tensor_embedding", None)
     if native is not None and type(dst) is torch.Tensor and type(index) is torch.Tensor and type(weight) is torch.Tensor:
@@ -32,7 +35,13 @@ def embedding(dst, index, weight):
 
 
 def gather_rows(dst, index, src):
-    """Gather whole rows into ``dst`` using 1D in-range indices."""
+    """Gather whole rows into a preallocated 2D output.
+
+    Supply one in-range index per output row. The gfx936 native path uses
+    aligned contiguous FP32 input and output buffers of width 8192 with
+    256 contiguous int64 indices. Other supported calls use
+    :func:`torch.index_select`.
+    """
     native = getattr(lightop_native, "tensor_gather_rows_out", None)
     if native is not None and type(dst) is torch.Tensor and type(index) is torch.Tensor and type(src) is torch.Tensor:
         return native(dst, index, src)
