@@ -7,7 +7,7 @@ from ..batch_linear_assignment import batch_linear_assignment
 from ..ds_cat import ds_cat
 from ..fill_zeros import fill_zeros
 from ..reduce import mean, sum
-from .row_read import embedding, index_select
+from .row_read import embedding, gather_rows, index_select
 from .index_add import index_add_
 from .extrema import reduce_max, reduce_min
 from .indexing import scatter_rows
@@ -25,6 +25,7 @@ __all__ = [
     "reduce_min",
     "index_add_",
     "embedding",
+    "gather_rows",
     "index_select",
     "mean",
     "reshape_to_float",

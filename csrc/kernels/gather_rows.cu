@@ -8,6 +8,7 @@
 #include <c10/core/InferenceMode.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <cuda_runtime.h>
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -70,6 +71,20 @@ __global__ void gather_row_tiles(const T* input, const int64_t* indices, T* outp
     }
   }
 }
+#ifdef USE_ROCM
+__global__ __launch_bounds__(256) void gather_fp32_8192(const float* src, const int64_t* indices,
+                                                       float* dst, int64_t source_rows) {
+  constexpr int vectors = 8192 / 4;
+  const int row = blockIdx.x;
+  const int64_t selected = indices[row];
+  const bool valid = selected >= 0 && selected < source_rows;
+  const auto* input = reinterpret_cast<const float4*>(src);
+  auto* output = reinterpret_cast<float4*>(dst) + static_cast<int64_t>(row) * vectors;
+  for (int i = threadIdx.x; i < vectors; i += 256) {
+    output[i] = valid ? input[selected * vectors + i] : float4{};
+  }
+}
+#endif
 } // namespace
 
 static Tensor tensor_gather_rows(const Tensor& input, const Tensor& index, const std::optional<Tensor>& out) {
@@ -157,5 +172,32 @@ Tensor tensor_embedding(Tensor& dst, const Tensor& index, const Tensor& weight) 
   }
 #endif
   return at::index_select_out(dst, weight, 0, index);
+}
+Tensor tensor_gather_rows_out(Tensor& dst, const Tensor& index, const Tensor& src) {
+  TORCH_CHECK(src.dim() == 2 && dst.dim() == 2 && index.dim() == 1 &&
+                  dst.size(0) == index.size(0) && dst.size(1) == src.size(1),
+              "gather_rows requires 2D input/dst and one index per output row");
+#ifdef USE_ROCM
+  if (src.is_cuda() && index.device() == src.device() && dst.device() == src.device() &&
+      src.scalar_type() == at::kFloat && dst.scalar_type() == at::kFloat && index.scalar_type() == at::kLong &&
+      src.size(1) == 8192 && index.size(0) == 256 && src.is_contiguous() && dst.is_contiguous() &&
+      index.is_contiguous() && !src.requires_grad() && !dst.requires_grad() &&
+      (c10::InferenceMode::is_enabled() || !dst.is_inference()) &&
+      reinterpret_cast<uintptr_t>(src.data_ptr()) % vector_bytes == 0 &&
+      reinterpret_cast<uintptr_t>(dst.data_ptr()) % vector_bytes == 0 &&
+      std::strncmp(at::cuda::getDeviceProperties(src.get_device())->gcnArchName,
+                   "gfx936", 6) == 0) {
+    at::assert_no_overlap(dst, src);
+    at::assert_no_overlap(dst, index);
+    const c10::cuda::CUDAGuard guard(src.device());
+    const auto stream = at::cuda::getCurrentCUDAStream();
+    gather_fp32_8192<<<256, 256, 0, stream>>>(
+        src.data_ptr<float>(), index.data_ptr<int64_t>(), dst.data_ptr<float>(), src.size(0));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    dst.unsafeGetTensorImpl()->bump_version();
+    return dst;
+  }
+#endif
+  return at::index_select_out(dst, src, 0, index);
 }
 } // namespace at::native

@@ -442,6 +442,7 @@ Tensor sum_opt(const Tensor& x,int dim);
 Tensor mean_opt(const Tensor& x,int dim);
 std::tuple<Tensor,Tensor> topk_opt(const Tensor& x,int k,int dim,bool sorted);
 Tensor tensor_embedding(Tensor& dst, const Tensor& index, const Tensor& weight);
+Tensor tensor_gather_rows_out(Tensor& dst, const Tensor& index, const Tensor& src);
 Tensor tensor_index_select(const Tensor& input, int64_t dim, const Tensor& index,
                            const std::optional<Tensor>& out, bool assume_valid);
 Tensor activation_silu(const Tensor& input, const std::optional<Tensor>& out);
@@ -1482,6 +1483,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("mean_opt", &at::native::mean_opt, "mean_opt");
   m.def("topk_opt", &at::native::topk_opt, "topk_opt");
   m.def("tensor_embedding", &at::native::tensor_embedding, "Look up preallocated embedding rows");
+  m.def("tensor_gather_rows_out", &at::native::tensor_gather_rows_out, "Gather into preallocated rows");
   m.def("tensor_index_select", &at::native::tensor_index_select, "Index select with a gfx936 row path");
   m.def("activation_silu", &at::native::activation_silu, "Elementwise SiLU");
   m.def("activation_gelu", &at::native::activation_gelu, "Elementwise GELU");

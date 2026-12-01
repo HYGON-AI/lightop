@@ -29,3 +29,11 @@ def embedding(dst, index, weight):
     if native is not None and type(dst) is torch.Tensor and type(index) is torch.Tensor and type(weight) is torch.Tensor:
         return native(dst, index, weight)
     return torch.index_select(weight, 0, index, out=dst)
+
+
+def gather_rows(dst, index, src):
+    """Gather whole rows into ``dst`` using 1D in-range indices."""
+    native = getattr(lightop_native, "tensor_gather_rows_out", None)
+    if native is not None and type(dst) is torch.Tensor and type(index) is torch.Tensor and type(src) is torch.Tensor:
+        return native(dst, index, src)
+    return torch.index_select(src, 0, index, out=dst)
