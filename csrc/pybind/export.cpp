@@ -441,6 +441,7 @@ Tensor fused_bmm(torch::Tensor x, torch::Tensor w, torch::Tensor output, torch::
 Tensor sum_opt(const Tensor& x,int dim);
 Tensor mean_opt(const Tensor& x,int dim);
 std::tuple<Tensor,Tensor> topk_opt(const Tensor& x,int k,int dim,bool sorted);
+Tensor tensor_log(const Tensor& input, const std::optional<Tensor>& out);
 bool try_topk_k16_out(const Tensor& input, Tensor& values, Tensor& indices);
 Tensor gemm_opt(const Tensor& x,const Tensor& y, c10::optional<at::ScalarType> out_dtype);
 Tensor gemm_w4_a16(const Tensor& x,const Tensor& y,const Tensor& scale_m,const Tensor& zero_m);
@@ -1471,6 +1472,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("sum_opt", &at::native::sum_opt, "sum_opt");
   m.def("mean_opt", &at::native::mean_opt, "mean_opt");
   m.def("topk_opt", &at::native::topk_opt, "topk_opt");
+  m.def("tensor_log", &at::native::tensor_log, "Natural logarithm with a BF16 path on gfx936");
   m.def("try_topk_k16_out", &at::native::try_topk_k16_out, "Try native Top-K into preallocated outputs");
   m.def("gemm_opt", &at::native::gemm_opt, "gemm_opt",
         pybind11::arg("x"), pybind11::arg("weight"), pybind11::arg("out_dtype") = pybind11::none());
