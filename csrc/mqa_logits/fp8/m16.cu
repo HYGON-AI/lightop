@@ -150,12 +150,15 @@ __global__ __launch_bounds__(256) void mqa_m16(MqaFp8Params p) {
             F4 d0 = dot128(q0, q1, kv[nf][0], kv[nf][1], zero);
             if constexpr (NF > 1) {
                 F4 d1 = dot128(q0, q1, kv[nf + 1][0], kv[nf + 1][1], zero);
-                sums[nf] = accumulate_relu_ready(sums[nf], apply_score_rounding(d0, nf), F2{w, w});
-                sums[nf + 1] = accumulate_relu_ready(sums[nf + 1], apply_score_rounding(d1, nf + 1), F2{w, w});
+                sums[nf] = accumulate_relu_ready<RoundScoresBF16>(
+                    sums[nf], apply_score_rounding(d0, nf), F2{w, w});
+                sums[nf + 1] = accumulate_relu_ready<RoundScoresBF16>(
+                    sums[nf + 1], apply_score_rounding(d1, nf + 1), F2{w, w});
             } else {
                 // BN64 has only one independent dot; retain a conservative dependency gap.
                 asm volatile("s_nop 8" ::"v"(d0) : "memory");
-                sums[nf] = accumulate_relu_ready(sums[nf], apply_score_rounding(d0, nf), F2{w, w});
+                sums[nf] = accumulate_relu_ready<RoundScoresBF16>(
+                    sums[nf], apply_score_rounding(d0, nf), F2{w, w});
             }
         }
         if (local + 1 < count)

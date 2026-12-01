@@ -55,6 +55,22 @@ def test_ragged_mqa_rounds_each_head_before_applying_scale(device, mqa_ops, rows
         assert (continuous[live] - expected[live]).abs().max() > 1e-3
 
 
+def test_ragged_mqa_preserves_nan_in_valid_scores(device, mqa_ops):
+    mqa_logits, _ = mqa_ops
+    q = torch.ones((2, 32, 128), device=device)
+    q[0, 0, 0] = float("nan")
+    q = q.to(torch.float8_e4m3fn)
+    k = torch.ones((2, 128), device=device).to(torch.float8_e4m3fn)
+    weights = torch.ones((2, 32), device=device)
+    scales = torch.ones(2, device=device)
+    starts = torch.zeros(2, device=device, dtype=torch.int32)
+    ends = torch.tensor([1, 2], device=device, dtype=torch.int32)
+
+    actual = mqa_logits(q, k, weights, starts, ends, scales, round_scores_bf16=True)
+    expected = torch.tensor([[float("nan"), float("-inf")], [4096, 4096]], device=device)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+
+
 def _pack_ps16(values, scales):
     pages, page, dim = values.shape
     payload = (
