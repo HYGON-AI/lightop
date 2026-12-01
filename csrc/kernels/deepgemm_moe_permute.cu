@@ -960,7 +960,7 @@ __global__ void ep_gather_kernel(
     const int num_tokens                         
 ) {
   
-    constexpr int VEC_SIZE = 8;
+    constexpr int VEC_SIZE = 16 / sizeof(scalar_t);
     using VecType = AlignedVector<scalar_t, VEC_SIZE>;
 
     const int col_offset_base = blockIdx.x * blockDim.x * VEC_SIZE;
@@ -1326,23 +1326,14 @@ void ep_gather(
             TORCH_CHECK(hidden_size % VEC_SIZE == 0, "Hidden size must be divisible by vector size");
 
             int threads_per_block = 256;
-            int elements_per_thread = VEC_SIZE;
-            int elements_per_block = threads_per_block * elements_per_thread;
-            int grid_x = (hidden_size + elements_per_block - 1) / elements_per_block;
-            int grid_y = num_tokens;
-
-            bool is_deepseek_config = (hidden_size == 7168) && (VEC_SIZE == 8);
-            // 7168 * 8 128线程*8 = 7168 loop 8次
-            if (is_deepseek_config) {
+            const bool is_deepseek_config = hidden_size == 7168 && VEC_SIZE == 8;
+            const bool is_4096_config = hidden_size == 4096 && num_tokens >= 256 && num_tokens <= 512;
+            if (is_deepseek_config || is_4096_config) {
                 threads_per_block = 128;
-                grid_x = 7;
             }
-
-            if(num_tokens >= 256 && num_tokens <= 512 && hidden_size == 4096) {
-                threads_per_block = 128;
-                grid_x = 4;
-            };
-            // if (grid_y > 65535) grid_y = 65535;
+            const int elements_per_block = threads_per_block * VEC_SIZE;
+            const int grid_x = (hidden_size + elements_per_block - 1) / elements_per_block;
+            const int grid_y = num_tokens;
             dim3 block(threads_per_block);
             dim3 grid(grid_x, grid_y);
 
