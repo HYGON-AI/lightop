@@ -134,7 +134,8 @@ __global__ void fused_quantize_and_store_mla_kv_kernel(
     const float eps,
     const int num_tokens,
     const int nope_blocks                   
-) {
+,
+    const int64_t num_locations) {
     constexpr int NOPE_THREADS_PER_TOKEN = 32; 
     constexpr int ROPE_THREADS_PER_TOKEN = 8;  
     constexpr int VEC_NOPE = 16;
@@ -155,6 +156,8 @@ __global__ void fused_quantize_and_store_mla_kv_kernel(
         int nope_idx = group_id * 128 + lane_in_group * VEC_NOPE;
 
         int64_t token_loc = loc[token_idx];
+        // Store path: reject both ends before any pointer arithmetic.
+        if (token_loc < 0 || token_loc >= num_locations) return;
         uint8_t* dst_ptr = kv_buffer + token_loc * buffer_stride_bytes;
         scalar_t input_vec[VEC_NOPE];
         *(NopeVecType*)input_vec = *(NopeVecType*)(k_nope + token_idx * 512 + nope_idx);
@@ -211,6 +214,8 @@ __global__ void fused_quantize_and_store_mla_kv_kernel(
         int rope_idx = lane_id * VEC_ROPE;
         
         int64_t token_loc = loc[token_idx];
+        // Store path: reject both ends before any pointer arithmetic.
+        if (token_loc < 0 || token_loc >= num_locations) return;
         uint8_t* dst_ptr = kv_buffer + token_loc * buffer_stride_bytes;
         RopeVecType rope_val = *(RopeVecType*)(k_rope + token_idx * 64 + rope_idx);
         *(RopeVecType*)(dst_ptr + ROPE_BYTE_OFFSET + rope_idx * sizeof(scalar_t)) = rope_val;
@@ -245,7 +250,8 @@ void fused_quantize_and_store_mla_kv_cache(
     TORCH_CHECK(kv_buffer.scalar_type() == torch::kUInt8, "kv_buffer must be UInt8");
     TORCH_CHECK(k_nope.scalar_type() == k_rope.scalar_type(), "Precision must match");
     int num_tokens = loc.size(0);
-    int64_t buffer_stride_bytes = kv_buffer.stride(0); 
+    int64_t buffer_stride_bytes = kv_buffer.stride(0);
+    const int64_t num_locations = kv_buffer.size(0);  // row-addressed store bound
     bool is_e4m3 = (fp8_dtype == "fp8_e4m3" || fp8_dtype == "fp8_e4m3fn");
     int threads_per_block = 256; 
     int nope_threads = num_tokens * 32;
@@ -270,7 +276,8 @@ void fused_quantize_and_store_mla_kv_cache(
                         buffer_stride_bytes,
                         eps,
                         num_tokens,
-                        nope_blocks
+                        nope_blocks,
+                        num_locations
                     );
             } else {
                 fused_quantize_and_store_mla_kv_kernel<scalar_t, false>
@@ -282,7 +289,8 @@ void fused_quantize_and_store_mla_kv_cache(
                         buffer_stride_bytes,
                         eps,
                         num_tokens,
-                        nope_blocks
+                        nope_blocks,
+                        num_locations
                     );
             }
         }
@@ -305,7 +313,9 @@ __global__ void fused_quantize_and_store_mla_kv_dual_kernel(
     const float eps,
     const int num_tokens,
     const int nope_blocks
-) {
+,
+    const int64_t num_locations,
+    const int64_t mirror_locations) {
     constexpr int NOPE_THREADS_PER_TOKEN = 32;
     constexpr int ROPE_THREADS_PER_TOKEN = 8;
     constexpr int VEC_NOPE = 16;
@@ -326,6 +336,8 @@ __global__ void fused_quantize_and_store_mla_kv_dual_kernel(
         int nope_idx = group_id * 128 + lane_in_group * VEC_NOPE;
 
         int64_t token_loc = loc[token_idx];
+        // Store path: reject both ends before any pointer arithmetic.
+        if (token_loc < 0 || token_loc >= num_locations) return;
         uint8_t* dst_ptr = kv_buffer + token_loc * buffer_stride_bytes;
         scalar_t input_vec[VEC_NOPE];
         *(NopeVecType*)input_vec = *(NopeVecType*)(k_nope + token_idx * nope_stride + nope_idx);
@@ -350,7 +362,9 @@ __global__ void fused_quantize_and_store_mla_kv_dual_kernel(
             float* scale_dst = reinterpret_cast<float*>(dst_ptr + 512);
             scale_dst[group_id] = scale;
             if constexpr (MIRROR) {
-                reinterpret_cast<float*>(mirror_buffer + mirror_loc[token_idx] * mirror_stride_bytes + 512)[group_id] = scale;
+                const int64_t m_scale = mirror_loc[token_idx];
+                if (m_scale >= 0 && m_scale < mirror_locations)
+                    reinterpret_cast<float*>(mirror_buffer + m_scale * mirror_stride_bytes + 512)[group_id] = scale;
             }
         }
         float inv_s = (scale == 0.f) ? 0.f : 1.0f / scale;
@@ -372,7 +386,9 @@ __global__ void fused_quantize_and_store_mla_kv_dual_kernel(
         }
         *(Fp8VecType*)(dst_ptr + nope_idx) = *(Fp8VecType*)out_vec;
         if constexpr (MIRROR) {
-            *(Fp8VecType*)(mirror_buffer + mirror_loc[token_idx] * mirror_stride_bytes + nope_idx) = *(Fp8VecType*)out_vec;
+            const int64_t m_nope = mirror_loc[token_idx];
+            if (m_nope >= 0 && m_nope < mirror_locations)
+                *(Fp8VecType*)(mirror_buffer + m_nope * mirror_stride_bytes + nope_idx) = *(Fp8VecType*)out_vec;
         }
         if constexpr (CONCAT) {
             *(NopeVecType*)(concat_out + int64_t(token_idx) * 576 + nope_idx) = *(NopeVecType*)input_vec;
@@ -391,11 +407,15 @@ __global__ void fused_quantize_and_store_mla_kv_dual_kernel(
         int rope_idx = lane_id * VEC_ROPE;
 
         int64_t token_loc = loc[token_idx];
+        // Store path: reject both ends before any pointer arithmetic.
+        if (token_loc < 0 || token_loc >= num_locations) return;
         uint8_t* dst_ptr = kv_buffer + token_loc * buffer_stride_bytes;
         RopeVecType rope_val = *(RopeVecType*)(k_rope + token_idx * rope_stride + rope_idx);
         *(RopeVecType*)(dst_ptr + ROPE_BYTE_OFFSET + rope_idx * sizeof(scalar_t)) = rope_val;
         if constexpr (MIRROR) {
-            *(RopeVecType*)(mirror_buffer + mirror_loc[token_idx] * mirror_stride_bytes + ROPE_BYTE_OFFSET + rope_idx * sizeof(scalar_t)) = rope_val;
+            const int64_t m_rope = mirror_loc[token_idx];
+            if (m_rope >= 0 && m_rope < mirror_locations)
+                *(RopeVecType*)(mirror_buffer + m_rope * mirror_stride_bytes + ROPE_BYTE_OFFSET + rope_idx * sizeof(scalar_t)) = rope_val;
         }
         if constexpr (CONCAT) {
             *(RopeVecType*)(concat_out + int64_t(token_idx) * 576 + 512 + rope_idx) = rope_val;
@@ -424,7 +444,8 @@ static void launch_mla_kv_dual(
             MIRROR ? mirror_loc->data_ptr<int64_t>() : nullptr,
             CONCAT ? concat_out->data_ptr<at::BFloat16>() : nullptr,
             MIRROR ? mirror_buffer->stride(0) : 0,
-            k_nope.stride(0), k_rope.stride(0), eps, tokens, nb);
+            k_nope.stride(0), k_rope.stride(0), eps, tokens, nb,
+            kv_buffer.size(0), MIRROR ? mirror_buffer->size(0) : 0);
 }
 
 void fused_quantize_and_store_mla_kv_cache_dual(
@@ -613,7 +634,8 @@ __global__ void quantize_nope_fp8_rope_bf16_pack_store_kernel(
     const float eps,
     const int num_tokens,
     const int nope_blocks
-) {
+,
+    const int64_t num_locations) {
     constexpr int VEC = 16;
     constexpr int GROUP_SIZE = 64;
     constexpr int NUM_GROUPS = 7;
@@ -643,6 +665,8 @@ __global__ void quantize_nope_fp8_rope_bf16_pack_store_kernel(
         int elem_offset = group_id * GROUP_SIZE + lane_in_group * VEC;
 
         int64_t cache_loc = static_cast<int64_t>(loc[token_idx]);
+        // Store path: reject both ends before any pointer arithmetic.
+        if (cache_loc < 0 || cache_loc >= num_locations) return;
         int64_t page_idx = cache_loc / page_size;
         int64_t token_offset = cache_loc % page_size;
         uint8_t* page_base = buf + page_idx * buf_stride_0;
@@ -701,6 +725,8 @@ __global__ void quantize_nope_fp8_rope_bf16_pack_store_kernel(
         if (token_idx >= num_tokens) return;
 
         int64_t cache_loc = static_cast<int64_t>(loc[token_idx]);
+        // Store path: reject both ends before any pointer arithmetic.
+        if (cache_loc < 0 || cache_loc >= num_locations) return;
         int64_t page_idx = cache_loc / page_size;
         int64_t token_offset = cache_loc % page_size;
         uint8_t* token_base =
@@ -813,7 +839,8 @@ void launch_quantize_nope_fp8_rope_bf16_pack_store(
                     page_size,
                     eps,
                     num_tokens,
-                    nope_blocks
+                    nope_blocks,
+                    static_cast<int64_t>(buf.size(0)) * page_size
                 );
         }
     );
@@ -837,7 +864,8 @@ __global__ void fused_concat_and_store_mla_kv_kernel(
     const int nope_blocks,
     const int nope_threads_per_token,
     const int rope_threads_per_token
-) {
+,
+    const int64_t num_locations) {
     constexpr int VEC = 8;
     using SrcVec = at::native::memory::aligned_vector<src_t, VEC>;
     using DstVec = at::native::memory::aligned_vector<dst_t, VEC>;
@@ -855,6 +883,7 @@ __global__ void fused_concat_and_store_mla_kv_kernel(
         if (token_idx >= num_tokens) return;
 
         token_loc = loc[token_idx];
+        if (token_loc < 0 || token_loc >= num_locations) return;
         src_base = k_nope + token_idx * nope_stride;
         src_row_stride = nope_stride;
         dst_col_offset = 0;
@@ -866,6 +895,7 @@ __global__ void fused_concat_and_store_mla_kv_kernel(
         if (token_idx >= num_tokens) return;
 
         token_loc = loc[token_idx];
+        if (token_loc < 0 || token_loc >= num_locations) return;
         src_base = k_rope + token_idx * rope_stride;
         src_row_stride = rope_stride;
         dst_col_offset = nope_dim;
@@ -954,7 +984,7 @@ static void launch_fused_concat_and_store_mla_kv_cache(
             nope_blocks,
             nope_threads_per_token,
             rope_threads_per_token
-        );
+        , kv_buffer.size(0));
 }
 
 template <typename src_t>

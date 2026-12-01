@@ -302,7 +302,9 @@ def dsv41_remap_indices_to_staging(indices, selected_pages, page_size, max_pages
     Selected pages may be unordered; valid destination pages must be unique.
     With static_selected_pages, negative entries are padding. Otherwise normal
     PyTorch negative page-index wrapping applies. Valid token pages must be
-    below max_pages. Missing pages map to -page_size + the token offset.
+    below max_pages. Pages that are missing from the map -- and pages at or
+    above max_pages -- map to the explicit sentinel -1 instead of a folded
+    -page_size + offset; consumers must skip every negative ID.
     """
     from .. import op
 
