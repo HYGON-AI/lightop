@@ -618,6 +618,102 @@ __global__ void fused_add_rms_kernel_opt(scalar_t* input,scalar_t* residual,scal
   }
 }
 
+// Single-warp (64-lane) fast path for small hidden sizes (cols <= 512):
+// zero shared memory and zero __syncthreads() barrier.
+template <typename scalar_t, typename T_ACC, int Vec, bool IS_GEMMA=false, bool APPLY_CLAMP=false>
+__global__ void fused_rms_kernel_opt_warp(
+    scalar_t* __restrict__ input, scalar_t* __restrict__ output,
+    const scalar_t* __restrict__ gamma, int cols, T_ACC eps, int num_tokens, T_ACC limit)
+{
+  const int row = blockIdx.x;
+  if (row >= num_tokens) return;
+  const int lane = threadIdx.x;
+  const int tcol = cols / Vec;
+  using LoadT = at::native::memory::aligned_vector<scalar_t, Vec>;
+
+  scalar_t input_vec[Vec];
+  T_ACC val = 0;
+  const int64_t idx = (static_cast<int64_t>(row) * tcol + lane) * Vec;
+  if (lane < tcol) {
+    *(LoadT*)input_vec = *(const LoadT*)(input + idx);
+    #pragma unroll
+    for (int ii = 0; ii < Vec; ++ii) {
+      const T_ACC x = static_cast<T_ACC>(to_float(input_vec[ii]));
+      val += x * x;
+    }
+  }
+  #pragma unroll
+  for (int offset = C10_WARP_SIZE / 2; offset > 0; offset >>= 1) {
+#ifdef USE_ROCM
+    val += __shfl_xor(val, offset, C10_WARP_SIZE);
+#else
+    val += __shfl_xor_sync(0xffffffff, val, offset, C10_WARP_SIZE);
+#endif
+  }
+  const T_ACC trstd = c10::cuda::compat::rsqrt(val / cols + eps);
+  if (lane < tcol) {
+    scalar_t weight_vec[Vec];
+    *(LoadT*)weight_vec = *(const LoadT*)(gamma + lane * Vec);
+    #pragma unroll
+    for (int ii = 0; ii < Vec; ++ii) {
+      T_ACC w_val = static_cast<T_ACC>(to_float(weight_vec[ii]));
+      if constexpr (IS_GEMMA) { w_val += 1.0f; }
+      T_ACC normalized = static_cast<T_ACC>(to_float(input_vec[ii])) * trstd * w_val;
+      if constexpr (APPLY_CLAMP) {
+        normalized = clamp_with_limit(normalized, limit);
+      }
+      from_float(input_vec[ii], static_cast<float>(normalized));
+    }
+    *(LoadT*)(output + idx) = *(LoadT*)input_vec;
+  }
+}
+
+template <typename scalar_t, typename T_ACC, int Vec, int block_size, bool IS_GEMMA=false, bool APPLY_CLAMP=false>
+__global__ void fused_rms_kernel_opt_1pass(
+    scalar_t* __restrict__ input, scalar_t* __restrict__ output,
+    const scalar_t* __restrict__ gamma, int cols, T_ACC eps, int num_tokens, T_ACC limit)
+{
+  constexpr int share_size = block_size / C10_WARP_SIZE;
+  __shared__ T_ACC val_shared[share_size];
+  __shared__ T_ACC s_rstd;
+  const int tcol = cols / Vec;
+  const int j = threadIdx.x;
+  using LoadT = at::native::memory::aligned_vector<scalar_t, Vec>;
+
+  for (int i = blockIdx.x; i < num_tokens; i += gridDim.x) {
+    T_ACC val = 0;
+    scalar_t input_vec[Vec];
+    const int64_t idx = (static_cast<int64_t>(i) * tcol + j) * Vec;
+    if (j < tcol) {
+      *(LoadT*)input_vec = *(const LoadT*)(input + idx);
+      #pragma unroll
+      for (int ii = 0; ii < Vec; ++ii) {
+        const T_ACC x = static_cast<T_ACC>(to_float(input_vec[ii]));
+        val += x * x;
+      }
+    }
+    val = BlockReduceSum_NEW<T_ACC, block_size>(val, val_shared);
+    if (j == 0) s_rstd = c10::cuda::compat::rsqrt(val / cols + eps);
+    __syncthreads();
+    const T_ACC trstd = s_rstd;
+    if (j < tcol) {
+      #pragma unroll
+      for (int ii = 0; ii < Vec; ++ii) {
+        const int jj = j * Vec + ii;
+        T_ACC w_val = static_cast<T_ACC>(to_float(gamma[jj]));
+        if constexpr (IS_GEMMA) { w_val += 1.0f; }
+        T_ACC normalized = static_cast<T_ACC>(to_float(input_vec[ii])) * trstd * w_val;
+        if constexpr (APPLY_CLAMP) {
+          normalized = clamp_with_limit(normalized, limit);
+        }
+        from_float(input_vec[ii], static_cast<float>(normalized));
+      }
+      *(LoadT*)(output + idx) = *(LoadT*)input_vec;
+    }
+    if (i + gridDim.x < num_tokens) __syncthreads();
+  }
+}
+
 template <typename scalar_t,typename T_ACC,int Vec=4,int block_size=512, bool IS_GEMMA=false, bool APPLY_CLAMP=false>
 __global__ void fused_rms_kernel_opt(scalar_t* input,scalar_t* output,scalar_t* gamma,int cols,T_ACC eps,int num_tokens,T_ACC limit)
 {
@@ -1048,18 +1144,30 @@ void rms_norm_opt_impl(torch::Tensor& out,    // [..., hidden_size]
         }
       }
 #endif
-      // Prefer Vec so tcol <= block_size (single HBM read of X into regs).
-      if (hidden_size<=1024){
-          fused_rms_kernel_opt<scalar_t,T_ACC,8,128, IS_GEMMA, APPLY_CLAMP><<<grid,  128, 0, stream>>>(self_data,out_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
+      // Prefer Vec so tcol <= block_size (single HBM read of X into regs), and
+      // keep grid = num_tokens for hidden_size <= 8192 to preserve full CU parallelism.
+      if (hidden_size <= 128) {
+          fused_rms_kernel_opt_warp<scalar_t,T_ACC,2, IS_GEMMA, APPLY_CLAMP><<<num_tokens, 64, 0, stream>>>(self_data,out_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
+      }
+      else if (hidden_size <= 256) {
+          fused_rms_kernel_opt_warp<scalar_t,T_ACC,4, IS_GEMMA, APPLY_CLAMP><<<num_tokens, 64, 0, stream>>>(self_data,out_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
+      }
+      else if (hidden_size <= 512) {
+          fused_rms_kernel_opt_warp<scalar_t,T_ACC,8, IS_GEMMA, APPLY_CLAMP><<<num_tokens, 64, 0, stream>>>(self_data,out_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
+      }
+      else if (hidden_size<=1024){
+          fused_rms_kernel_opt_1pass<scalar_t,T_ACC,8,128, IS_GEMMA, APPLY_CLAMP><<<num_tokens,  128, 0, stream>>>(self_data,out_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
       }
       else if(hidden_size<=2048){
-          fused_rms_kernel_opt<scalar_t,T_ACC,8,256, IS_GEMMA, APPLY_CLAMP><<<grid,  256, 0, stream>>>(self_data,out_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
+          fused_rms_kernel_opt_1pass<scalar_t,T_ACC,8,256, IS_GEMMA, APPLY_CLAMP><<<grid,  256, 0, stream>>>(self_data,out_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
       }
       else if(hidden_size<=4096){
-           fused_rms_kernel_opt<scalar_t,T_ACC,8,512, IS_GEMMA, APPLY_CLAMP><<<grid,  512, 0, stream>>>(self_data,out_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
+           const int g4k = (sizeof(scalar_t) == 4) ? num_tokens : grid;
+           fused_rms_kernel_opt_1pass<scalar_t,T_ACC,8,512, IS_GEMMA, APPLY_CLAMP><<<g4k,  512, 0, stream>>>(self_data,out_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
       }
       else if(hidden_size<=8192){
-           fused_rms_kernel_opt<scalar_t,T_ACC,8,1024, IS_GEMMA, APPLY_CLAMP><<<grid,  1024, 0, stream>>>(self_data,out_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
+           const int g8k = (sizeof(scalar_t) == 4) ? num_tokens : grid;
+           fused_rms_kernel_opt_1pass<scalar_t,T_ACC,8,1024, IS_GEMMA, APPLY_CLAMP><<<g8k,  1024, 0, stream>>>(self_data,out_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
       }
       else{
          // Column-strided fast path up to 131K (below fused threshold / unaligned).

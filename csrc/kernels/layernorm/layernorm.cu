@@ -69,15 +69,11 @@ static __device__ inline float to_float(scalar_t in){
     return in;
   }
   else{
-#if defined(__gfx938__)
-    return __builtin_hcu_cvt_f32_bf16(static_cast<short>(in), false, 0, false);
-#else
     union{
         uint32_t int32;
         float    fp32;
     } u = {uint32_t(in) << 16};
     return u.fp32;
-#endif
   }
 }
 
@@ -509,6 +505,72 @@ __global__ void layernorm_forward_kernel_stage_fused_multirow(
   }
 }
 
+template <typename scalar_t, int VEC, int blocksize, bool is_affine, bool is_training>
+__global__ void layernorm_forward_kernel_fast_1pass(
+    scalar_t* __restrict__ input, scalar_t* __restrict__ ret,
+    float* __restrict__ mean, float* __restrict__ rstd,
+    const scalar_t* __restrict__ gamma, const scalar_t* __restrict__ beta,
+    int cols, float eps)
+{
+  const int blockidx = blockIdx.x;
+  const int threadidx = threadIdx.x;
+  const int64_t block_cols = static_cast<int64_t>(blockidx) * cols;
+  using T_ACC = acc_type<scalar_t, true>;
+  constexpr int share_size = blocksize / C10_WARP_SIZE * 2;
+  __shared__ float val_shared[share_size];
+  __shared__ T_ACC s_mean;
+  __shared__ T_ACC s_rstd;
+  using VecTpye = memory::aligned_vector<scalar_t, VEC>;
+  using new_type = __change_type<scalar_t>;
+  VecTpye* X = (VecTpye*)(input + block_cols);
+  VecTpye* Y = (VecTpye*)(ret + block_cols);
+  const int tcol = cols / VEC;
+  VecTpye tx;
+  VecTpye ty;
+  new_type* px = (new_type*)(&tx);
+  new_type* py = (new_type*)(&ty);
+  float sum = 0.0f;
+  float sum_sq = 0.0f;
+  if (threadidx < tcol) {
+    tx = X[threadidx];
+    #pragma unroll
+    for (int i = 0; i < VEC; i++) {
+      float temp = to_float(px[i]);
+      sum += temp;
+      sum_sq += temp * temp;
+    }
+  }
+  BlockReduceSum2<float, blocksize>(sum, sum_sq, val_shared);
+  if (threadidx == 0) {
+    float m = sum / cols;
+    float var = (sum_sq / cols) - (m * m);
+    var = (var < 0.0f) ? 0.0f : var;
+    s_rstd = c10::cuda::compat::rsqrt(var + eps);
+    s_mean = m;
+  }
+  __syncthreads();
+  const T_ACC tmean = s_mean;
+  const T_ACC trstd = s_rstd;
+  if (threadidx < tcol) {
+    #pragma unroll
+    for (int i = 0; i < VEC; i++) {
+      const int jj = threadidx * VEC + i;
+      if constexpr (is_affine) {
+        from_float(py[i], (to_float(px[i]) - tmean) * trstd * to_float(gamma[jj]) + to_float(beta[jj]));
+      } else {
+        from_float(py[i], (to_float(px[i]) - tmean) * trstd);
+      }
+    }
+    Y[threadidx] = ty;
+  }
+  if constexpr (is_training) {
+    if (threadidx == 0) {
+      mean[blockidx] = tmean;
+      rstd[blockidx] = trstd;
+    }
+  }
+}
+
 template <typename scalar_t, int VEC,int blocksize,bool is_affine,bool is_training>
 __global__ void layernorm_forward_kernel_fast(scalar_t* input,scalar_t* ret,float* mean,float* rstd,
                                             const scalar_t* gamma,const scalar_t* beta,int cols,float eps)
@@ -627,21 +689,36 @@ layernorm_forward(const Tensor& self,const Tensor& weight,const Tensor& bias,dou
             BOOL_SWITCH(training,is_training,[&] {
               if(rows==1024){//bytedance test / micro_perf
                 if(cols<=1024){
-                  layernorm_forward_kernel_fast<scalar_t,8,128,is_affine,is_training><<<rows, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
+                  layernorm_forward_kernel_fast_1pass<scalar_t,8,128,is_affine,is_training><<<rows, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
                                           self_data,ret_data,mean_data,rstd_data,weight_data,bias_data,cols,eps);
                 }
                 else if(cols<=2048){
-                  layernorm_forward_kernel_fast<scalar_t,8,256,is_affine,is_training><<<rows, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
-                                          self_data,ret_data,mean_data,rstd_data,weight_data,bias_data,cols,eps);
+                  if constexpr (sizeof(scalar_t) == 2) {
+                    layernorm_forward_kernel_fast_1pass<scalar_t,16,128,is_affine,is_training><<<rows, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
+                                            self_data,ret_data,mean_data,rstd_data,weight_data,bias_data,cols,eps);
+                  } else {
+                    layernorm_forward_kernel_fast_1pass<scalar_t,8,256,is_affine,is_training><<<rows, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+                                            self_data,ret_data,mean_data,rstd_data,weight_data,bias_data,cols,eps);
+                  }
                 }
                 else if(cols<=4096){
-                  layernorm_forward_kernel_fast<scalar_t,8,512,is_affine,is_training><<<rows, 512, 0, at::cuda::getCurrentCUDAStream()>>>(
-                                self_data,ret_data,mean_data,rstd_data,weight_data,bias_data,cols,eps);
+                  if constexpr (sizeof(scalar_t) == 2) {
+                    layernorm_forward_kernel_fast_1pass<scalar_t,16,256,is_affine,is_training><<<rows, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+                                            self_data,ret_data,mean_data,rstd_data,weight_data,bias_data,cols,eps);
+                  } else {
+                    layernorm_forward_kernel_fast_1pass<scalar_t,8,512,is_affine,is_training><<<rows, 512, 0, at::cuda::getCurrentCUDAStream()>>>(
+                                            self_data,ret_data,mean_data,rstd_data,weight_data,bias_data,cols,eps);
+                  }
                 }
                 else if(cols<=8192){
-                  // fp32@8K: VEC=8 avoids multi-pass/spill (experience notes)
-                  layernorm_forward_kernel_fast<scalar_t,8,1024,is_affine,is_training><<<rows, 1024, 0, at::cuda::getCurrentCUDAStream()>>>(
-                                          self_data,ret_data,mean_data,rstd_data,weight_data,bias_data,cols,eps);
+                  if constexpr (sizeof(scalar_t) == 2) {
+                    layernorm_forward_kernel_fast_1pass<scalar_t,16,512,is_affine,is_training><<<rows, 512, 0, at::cuda::getCurrentCUDAStream()>>>(
+                                            self_data,ret_data,mean_data,rstd_data,weight_data,bias_data,cols,eps);
+                  } else {
+                    // fp32@8K: VEC=8 avoids spill while keeping 1 vec/thread in registers
+                    layernorm_forward_kernel_fast_1pass<scalar_t,8,1024,is_affine,is_training><<<rows, 1024, 0, at::cuda::getCurrentCUDAStream()>>>(
+                                            self_data,ret_data,mean_data,rstd_data,weight_data,bias_data,cols,eps);
+                  }
                 }
                 else{
                   // 8K<cols<16K: avoid Vec=16 spill on fp32; half can use 16
