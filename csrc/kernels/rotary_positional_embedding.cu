@@ -280,6 +280,89 @@ void rotary_embedding_bf16_rounded_out(
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+namespace {
+template<class Index, bool Rotary>
+__device__ __forceinline__ void inverse_rope_copy_vector(
+    const uint4* input, const float2* frequencies, const Index* positions, uint4* output, int64_t i) {
+  uint4 data = input[i];
+  const int lane = i % 64;
+  if (Rotary || lane >= 56) {
+    const int64_t row = positions[i / 4096];
+    auto* values = reinterpret_cast<c10::BFloat16*>(&data);
+#pragma unroll
+    for (int pair = 0; pair < 4; ++pair) {
+      const float2 phase = frequencies[row * 32 + (lane - 56) * 4 + pair];
+      const float x = float(values[2 * pair]), y = float(values[2 * pair + 1]);
+      const uint32_t sine_bits = __float_as_uint(x * phase.y);
+      const float negative_sine = __uint_as_float(
+          (sine_bits & 0x7fffffffU) == 0 ? 0U : sine_bits ^ 0x80000000U);
+      values[2 * pair] = c10::BFloat16(fmaf(x, phase.x, y * phase.y));
+      values[2 * pair + 1] = c10::BFloat16(fmaf(y, phase.x, negative_sine));
+    }
+  }
+  output[i] = data;
+}
+
+template<class Index>
+__global__ void inverse_rope_copy_bf16_kernel(const uint4* input, const float2* frequencies,
+                                              const Index* positions, uint4* output, int64_t vectors) {
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= vectors) return;
+  inverse_rope_copy_vector<Index, false>(input, frequencies, positions, output, i);
+}
+
+template<class Index>
+__global__ void inverse_rope_copy_split_bf16_kernel(
+    const uint4* __restrict__ input, const float2* __restrict__ frequencies,
+    const Index* __restrict__ positions, uint4* __restrict__ output) {
+  constexpr int vectors_per_token = 4096;
+  constexpr int prefix_per_head = 56;
+  constexpr int prefix_per_token = 64 * prefix_per_head;
+  const int j = int(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int token_base = (j / vectors_per_token) * vectors_per_token;
+  const int local = j % vectors_per_token;
+  if (local < prefix_per_token) {
+    const int i = token_base + (local / prefix_per_head) * 64 + local % prefix_per_head;
+    output[i] = input[i];
+    return;
+  }
+  const int tail = local - prefix_per_token;
+  const int i = token_base + (tail / 8) * 64 + prefix_per_head + tail % 8;
+  inverse_rope_copy_vector<Index, true>(input, frequencies, positions, output, i);
+}
+}
+
+at::Tensor inverse_rope_copy_bf16_64(const at::Tensor& input, const at::Tensor& frequencies,
+                                    const at::Tensor& positions) {
+  TORCH_CHECK(input.is_cuda() && input.dim() == 3 && input.size(1) == 64 &&
+              input.size(2) == 512 && input.scalar_type() == at::kBFloat16 && input.is_contiguous() &&
+              reinterpret_cast<uintptr_t>(input.data_ptr()) % 16 == 0, "expected aligned contiguous BF16 [T,64,512]");
+  TORCH_CHECK(frequencies.device() == input.device() && frequencies.is_contiguous() &&
+              frequencies.scalar_type() == at::kComplexFloat && frequencies.dim() == 2 &&
+              frequencies.size(1) == 32, "expected contiguous complex64 [P,32]");
+  TORCH_CHECK(positions.device() == input.device() && positions.is_contiguous() &&
+              (positions.scalar_type() == at::kInt || positions.scalar_type() == at::kLong) &&
+              positions.sizes() == at::IntArrayRef({input.size(0)}), "invalid RoPE positions");
+  c10::cuda::CUDAGuard guard(input.device());
+  auto out = at::empty_like(input);
+  const int64_t vectors = input.numel() / 8;
+  if (!vectors) return out;
+  TORCH_CHECK((vectors + 255) / 256 <= INT_MAX, "RoPE tensor exceeds grid size");
+  AT_DISPATCH_INDEX_TYPES(positions.scalar_type(), "inverse_rope_copy_bf16_64", [&] {
+    if (input.size(0) == 4096) {
+      inverse_rope_copy_split_bf16_kernel<index_t><<<(vectors + 255) / 256, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<const uint4*>(input.data_ptr()), reinterpret_cast<const float2*>(frequencies.data_ptr()),
+        positions.data_ptr<index_t>(), reinterpret_cast<uint4*>(out.data_ptr()));
+    } else {
+      inverse_rope_copy_bf16_kernel<index_t><<<(vectors + 255) / 256, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<const uint4*>(input.data_ptr()), reinterpret_cast<const float2*>(frequencies.data_ptr()),
+        positions.data_ptr<index_t>(), reinterpret_cast<uint4*>(out.data_ptr()), vectors);
+    }
+  });
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
 }  // namespace native
 }  // namespace at
 

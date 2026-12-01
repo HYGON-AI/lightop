@@ -28,11 +28,15 @@ from .mqa import (
     get_paged_mqa_logits_metadata,
     get_paged_mqa_logits_fp4_metadata,
     get_paged_sparse_mqa_logits_metadata,
+    gather_paged_index_rows,
     mqa_logits,
+    x3_filter_paged_top256,
+    x3_paged_mqa_logits_int8,
     mqa_logits_topk_sampled_int8,
     paged_mqa_logits,
     paged_mqa_logits_persisten,
     paged_mqa_topk_sampled_int8,
+    ordered_mqa_logits_bf16,
     paged_mqa_logits_fp4,
     paged_mqa_logits_route_lens,
     page_mqa_logits_sparse_mask,
@@ -41,6 +45,8 @@ from .mqa import (
     dsv41_pair_partners,
     dsv41_build_swa_token_ids,
     dsv41_remap_indices_to_staging,
+    adaptive_top256_logical_ids,
+    ordered_top256_logical_ids,
     dsv41_ragged_topk_postprocess,
 )
 from .qkv import (
@@ -121,10 +127,14 @@ __all__ = [
     "gammarms_rotary_embedding_fuse_with_kv_store_fake",
     "mhc_repeat_cp_sglang",
     "mimo_v2_split_rope_vscale_kv_store",
+    "gather_paged_index_rows",
     "mqa_logits",
+    "x3_filter_paged_top256",
+    "x3_paged_mqa_logits_int8",
     "mqa_logits_topk_sampled_int8",
     "paged_mqa_logits",
     "paged_mqa_logits_persisten",
+    "ordered_mqa_logits_bf16",
     "paged_mqa_logits_fp4",
     "paged_mqa_logits_route_lens",
     "dsv41_candidate_block_table",
@@ -132,6 +142,8 @@ __all__ = [
     "dsv41_pair_partners",
     "dsv41_build_swa_token_ids",
     "dsv41_remap_indices_to_staging",
+    "adaptive_top256_logical_ids",
+    "ordered_top256_logical_ids",
     "dsv41_ragged_topk_postprocess",
     "dsv41_rope_fake_quant_store",
     "page_mqa_logits_sparse_mask",
@@ -151,7 +163,10 @@ __all__ = [
 
 # Older runtime op wheels may predate these optional, unrelated helpers.
 from .. import op as _attention_native
-for _helper in ("dsv41_build_swa_token_ids", "dsv41_remap_indices_to_staging", "dsv41_ragged_topk_postprocess"):
+if hasattr(_attention_native, "swa_ring_slots"):
+    swa_ring_slots = _attention_native.swa_ring_slots
+    __all__.append("swa_ring_slots")
+for _helper in ("adaptive_top256_logical_ids", "ordered_top256_logical_ids", "ordered_mqa_logits_bf16", "dsv41_build_swa_token_ids", "dsv41_remap_indices_to_staging", "dsv41_ragged_topk_postprocess"):
     if not hasattr(_attention_native, _helper):
         globals().pop(_helper, None)
         __all__ = [name for name in __all__ if name != _helper]
