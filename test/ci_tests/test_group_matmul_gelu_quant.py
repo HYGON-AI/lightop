@@ -97,15 +97,16 @@ def test_fp8_matches_reference(seq, expert_num, k, n):
 
 
 @requires_gpu
-def test_int8_matches_reference_with_empty_expert():
+@pytest.mark.parametrize("scale_stride", [1, 2])
+def test_int8_matches_reference_with_empty_expert(scale_stride):
     torch.manual_seed(0)
     dev = "cuda"
     counts = [17, 0, 80, 3]
     group_list = torch.tensor(counts, device=dev)
     x = torch.randint(-127, 128, (sum(counts), 64), dtype=torch.int8, device=dev)
     w = torch.randint(-127, 128, (len(counts), 64, 128), dtype=torch.int8, device=dev)
-    xs = (torch.rand(x.shape[0], device=dev) + 0.1) / 127
-    ws = (torch.rand(len(counts), 128, device=dev) + 0.1) / 127
+    xs = ((torch.rand(x.shape[0] * scale_stride, device=dev) + 0.1) / 127)[::scale_stride]
+    ws = ((torch.rand(len(counts), 128 * scale_stride, device=dev) + 0.1) / 127)[:, ::scale_stride]
 
     actual, actual_scale = group_matmul_gelu_quant_int8(x, xs, w, ws, group_list)
     rows = []
@@ -114,7 +115,9 @@ def test_int8_matches_reference_with_empty_expert():
         if count:
             end = start + count
             acc = x[start:end].cpu().to(torch.int32) @ w[expert].cpu().to(torch.int32)
-            rows.append((acc.to(dev) * xs[start:end, None] * ws[expert][None, :]).to(torch.bfloat16))
+            rows.append(
+                (acc.to(dev) * xs[start:end, None] * ws[expert][None, :]).to(torch.bfloat16)
+            )
             start = end
     expected, expected_scale = _reference_gelu_quant(torch.cat(rows))
     torch.testing.assert_close(actual_scale, expected_scale, atol=1e-6, rtol=1e-3)

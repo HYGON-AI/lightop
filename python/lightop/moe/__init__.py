@@ -40,6 +40,8 @@ from .group_matmul_gelu_quant import (
     group_matmul_gelu_quant_fp8,
     group_matmul_gelu_quant_int8,
 )
+from .group_matmul import group_matmul
+from .group_matmul_swiglu_quant import group_matmul_swiglu_quant
 from .moe_finalize_routing import build_src_to_dst, moe_finalize_routing
 from .moe_init_routing import moe_init_routing
 from .permutation import (
@@ -86,6 +88,8 @@ def __getattr__(name):
 
 
 __all__ = [
+    "group_matmul",
+    "group_matmul_swiglu_quant",
     "build_src_to_dst",
     "bf16_router_gemm",
     "bf16_mega_gate_hcu",

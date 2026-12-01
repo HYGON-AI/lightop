@@ -101,12 +101,13 @@ _BM, _BN, _BK = 64, 128, 64
 
 @triton.jit
 def _grouped_mm_quantized_kernel(
-    x_ptr, w_ptr, y_ptr, xs_ptr, ws_ptr,
+    x_ptr, w_ptr, y_ptr, xs_ptr, ws_ptr, bias_ptr,
     tile_expert_ptr, tile_row_start_ptr, tile_row_end_ptr,
-    K,
+    M, K,
     stride_xm, stride_xk, stride_we, stride_wk, stride_wn,
-    stride_ym, stride_yn, stride_wse,
+    stride_ym, stride_yn, stride_xs, stride_wse, stride_wsn,
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, INT8: tl.constexpr,
+    BIAS_KIND: tl.constexpr, BIAS_STRIDE: tl.constexpr,
 ):
     pid_t = tl.program_id(0)
     pid_n = tl.program_id(1)
@@ -121,7 +122,7 @@ def _grouped_mm_quantized_kernel(
     # Row/expert offsets are int64: at the largest benchmark shape
     # (M*K ~ 1e10, E*K*N ~ 2e10) both exceed the signed 32-bit range.
     rm = (row_start + tl.arange(0, BM)).to(tl.int64)
-    m_mask = rm < row_end
+    m_mask = (rm >= 0) & (rm < tl.minimum(row_end, M))
     rn = pid_n * BN + tl.arange(0, BN)
     rk = tl.arange(0, BK)
 
@@ -139,24 +140,30 @@ def _grouped_mm_quantized_kernel(
         x_ptrs += BK * stride_xk
         w_ptrs += BK * stride_wk
 
-    xs = tl.load(xs_ptr + rm, mask=m_mask, other=0.0)
-    ws = tl.load(ws_ptr + e64 * stride_wse + rn)
+    xs = tl.load(xs_ptr + rm * stride_xs, mask=m_mask, other=0.0)
+    ws = tl.load(ws_ptr + e64 * stride_wse + rn * stride_wsn)
+    if BIAS_KIND != 0:
+        bias = tl.load(bias_ptr + e64 * BIAS_STRIDE + rn)
+        if BIAS_KIND == 1:
+            acc += bias[None, :]
     scaled = acc.to(tl.float32) * xs[:, None] * ws[None, :]
+    if BIAS_KIND == 2:
+        scaled += bias[None, :].to(tl.float32)
 
     y_ptrs = y_ptr + rm[:, None] * stride_ym + rn[None, :] * stride_yn
     tl.store(y_ptrs, scaled.to(tl.bfloat16), mask=m_mask[:, None])
 
 
-def _build_tile_table(group_list: torch.Tensor, m: int):
+def _build_tile_table(group_list: torch.Tensor, m: int, block_m: int = _BM):
     """Tile -> (expert, row range) table, built on-device (no host sync).
 
     Sized to an upper bound of cdiv(m, BM) + num_experts; padding entries
     are marked expert=-1 and the kernel exits early for them.
     """
     e_num = group_list.shape[0]
-    t_max = triton.cdiv(m, _BM) + e_num
+    t_max = triton.cdiv(m, block_m) + e_num
     cnt = group_list.to(torch.int64)
-    tiles = (cnt + _BM - 1) // _BM
+    tiles = (cnt + block_m - 1) // block_m
     cum_tiles = torch.cumsum(tiles, 0)
     row_end_e = torch.cumsum(cnt, 0)
     row_start_e = row_end_e - cnt
@@ -168,32 +175,48 @@ def _build_tile_table(group_list: torch.Tensor, m: int):
     tile_in_e = t - (cum_tiles[e_c] - tiles[e_c])
 
     tile_expert = torch.where(valid, e_c, -1).to(torch.int32)
-    tile_row_start = (row_start_e[e_c] + tile_in_e * _BM).to(torch.int64)
+    tile_row_start = (row_start_e[e_c] + tile_in_e * block_m).to(torch.int64)
     tile_row_end = row_end_e[e_c].to(torch.int64)
     return tile_expert, tile_row_start, tile_row_end, t_max
 
 
-def _grouped_mm_quantized(x, w, group_list, x_scale, w_scale):
+def _grouped_mm_quantized(x, w, group_list, x_scale, w_scale, *, bias=None, tile=None):
     m, k = x.shape
     _, k2, n = w.shape
+    block_m, block_n, block_k = (_BM, _BN, _BK) if tile is None else tile[:3]
     if k != k2:
         raise ValueError(f"x and w must have the same K, got {k} and {k2}")
-    if k % _BK != 0:
-        raise ValueError(f"K must be a multiple of {_BK}, got {k}")
-    if n % _BN != 0:
-        raise ValueError(f"N must be a multiple of {_BN}, got {n}")
+    if k % block_k != 0:
+        raise ValueError(f"K must be a multiple of {block_k}, got {k}")
+    if n % block_n != 0:
+        raise ValueError(f"N must be a multiple of {block_n}, got {n}")
+
+    experts = w.shape[0]
+    if experts == 0 or group_list.shape != (experts,) or group_list.dtype not in (torch.int32, torch.int64):
+        raise ValueError("group_list must contain one integer row count per expert")
+    if x_scale.shape != (m,) or w_scale.shape != (experts, n):
+        raise ValueError("expected one scale per input row and one per expert output channel")
+    if x_scale.dtype != torch.float32 or w_scale.dtype != torch.float32:
+        raise TypeError("quantized GEMM requires FP32 scales")
+    if not x.is_cuda or any(t.device != x.device for t in (w, group_list, x_scale, w_scale)):
+        raise ValueError("all grouped GEMM inputs must be on the same accelerator")
 
     y = torch.empty(m, n, dtype=torch.bfloat16, device=x.device)
-    tile_expert, tile_row_start, tile_row_end, t_max = _build_tile_table(group_list, m)
+    tile_expert, tile_row_start, tile_row_end, t_max = _build_tile_table(group_list, m, block_m)
 
-    grid = (t_max, n // _BN)
+    grid = (t_max, n // block_n)
+    launch_options = {} if tile is None else dict(num_warps=tile[3], num_stages=tile[4])
+    bias_kind = 0 if bias is None else (1 if bias.dtype == torch.int32 else 2)
+    bias_arg = w_scale if bias is None else bias.contiguous()
     _grouped_mm_quantized_kernel[grid](
-        x, w, y, x_scale, w_scale,
+        x, w, y, x_scale, w_scale, bias_arg,
         tile_expert, tile_row_start, tile_row_end,
-        k,
+        m, k,
         x.stride(0), x.stride(1), w.stride(0), w.stride(1), w.stride(2),
-        y.stride(0), y.stride(1), w_scale.stride(0),
-        BM=_BM, BN=_BN, BK=_BK, INT8=x.dtype == torch.int8,
+        y.stride(0), y.stride(1), x_scale.stride(0), w_scale.stride(0), w_scale.stride(1),
+        BM=block_m, BN=block_n, BK=block_k, INT8=x.dtype == torch.int8,
+        BIAS_KIND=bias_kind, BIAS_STRIDE=bias_arg.stride(0),
+        **launch_options,
     )
     return y
 
@@ -216,9 +239,17 @@ def group_matmul_gelu_quant(
     Returns (q, scale): q is [M, N] int8, scale is [M] fp32.
     """
     _validate_gelu_columns(w.shape[2])
-    assert x.is_cuda and w.is_cuda and group_list.is_cuda
-
+    if not x.is_cuda or w.device != x.device or group_list.device != x.device:
+        raise ValueError("all grouped GEMM inputs must be on the same accelerator")
+    if x.dtype != torch.bfloat16 or w.dtype != torch.bfloat16:
+        raise TypeError("BF16 grouped GEMM requires BF16 activations and weights")
+    if x.ndim != 2 or w.ndim != 3 or x.shape[1] != w.shape[1]:
+        raise ValueError("expected grouped activations [M,K] and weights [E,K,N]")
+    if group_list.shape != (w.shape[0],) or group_list.dtype not in (torch.int32, torch.int64):
+        raise ValueError("group_list must contain one integer row count per expert")
     counts = group_list.tolist()
+    if any(count < 0 for count in counts) or sum(counts) != x.shape[0]:
+        raise ValueError("expert row counts must be nonnegative and sum to M")
     y = torch.empty((x.shape[0], w.shape[2]), dtype=torch.bfloat16, device=x.device)
     start = 0
     for expert, count in enumerate(counts):
@@ -275,4 +306,8 @@ def group_matmul_gelu_quant_int8(
     return _gelu_quant_epilogue(y, num_warps)
 
 
-__all__ = ["group_matmul_gelu_quant", "group_matmul_gelu_quant_fp8", "group_matmul_gelu_quant_int8"]
+__all__ = [
+    "group_matmul_gelu_quant",
+    "group_matmul_gelu_quant_fp8",
+    "group_matmul_gelu_quant_int8",
+]

@@ -8,9 +8,7 @@ For token t with top-k experts, this computes:
     out[t] = residual[t] + residual2[t] + sum_k topk_weights[t, k] * (
         dequant(data[src_to_dst[t*topk+k]]) + bias[expert_ids[t, k]])
 
-The residuals and expert bias are optional.
-
-in bf16 x hidden tiles. The Triton kernel below does the gather,
+The residuals and expert bias are optional. The Triton kernel does the gather,
 dequantization, and the weighted top-k reduction in one launch, with no
 intermediate tensor written to device memory; this op is memory-bound
 (roughly 0.5 FLOP/byte), so avoiding that extra traffic is the whole
@@ -80,7 +78,9 @@ def _finalize_kernel(
         if HAS_BIAS:
             expert = tl.load(expert_ids_ptr + token * TOPK + k).to(tl.int64)
             expert_mask = mask & (expert >= 0) & (expert < local_experts)
-            value += tl.load(bias_ptr + expert * H + cols, mask=expert_mask, other=0).to(tl.float32)
+            value += tl.load(
+                bias_ptr + expert * H + cols, mask=expert_mask, other=0
+            ).to(tl.float32)
         acc += weight * value
 
     if HAS_RESIDUAL:
@@ -90,7 +90,9 @@ def _finalize_kernel(
     tl.store(out_ptr + token * H + cols, acc.to(tl.bfloat16), mask=mask)
 
 
-def _finalize_fallback(fmt, data, scale, topk_weights, src_to_dst, bias, expert_ids, residual, residual2):
+def _finalize_fallback(
+    fmt, data, scale, topk_weights, src_to_dst, bias, expert_ids, residual, residual2,
+):
     """Plain-torch reference path, chunked over tokens to bound peak memory
     at large shapes (each token's output only depends on its own rows)."""
     seq, topk = topk_weights.shape
@@ -144,8 +146,20 @@ def moe_finalize_routing(
     if fmt not in ("bf16", "fp8"):
         raise ValueError(fmt)
 
+    if data.ndim != 2 or topk_weights.ndim != 2:
+        raise ValueError("expected grouped data [rows, hidden] and routing weights [seq, topk]")
     seq, topk = topk_weights.shape
     hidden = data.shape[1]
+    if src_to_dst.ndim != 1 or src_to_dst.numel() != seq * topk:
+        raise ValueError("src_to_dst must contain one index per routing weight")
+    if src_to_dst.dtype not in (torch.int32, torch.int64):
+        raise TypeError("src_to_dst must contain integer row indices")
+    if fmt == "fp8" and (scale is None or scale.shape != (data.shape[0],)):
+        raise ValueError("FP8 input requires one scale per grouped row")
+    if any(t.device != data.device for t in (topk_weights, src_to_dst)):
+        raise ValueError("routing weights and indices must be on the data device")
+    if scale is not None and scale.device != data.device:
+        raise ValueError("scale must be on the data device")
     if (bias is None) != (expert_ids is None):
         raise ValueError("bias and expert_ids must be supplied together")
     if bias is not None:
@@ -161,15 +175,14 @@ def moe_finalize_routing(
         raise ValueError("bias, expert_ids and residuals must be on the same device as data")
 
     layout_supported = (
-        data.is_cuda and topk_weights.is_cuda and src_to_dst.is_cuda
-        and data.ndim == 2 and topk > 0 and seq > 0
-        and src_to_dst.ndim == 1 and src_to_dst.numel() == seq * topk
+        data.is_cuda and topk > 0 and seq > 0
         and data.stride(1) == 1 and topk_weights.stride(1) == 1
-        and (fmt == "bf16" or scale is not None)
         and all(tensor is None or tensor.is_contiguous() for tensor in optional_inputs)
     )
     if not layout_supported:
-        return _finalize_fallback(fmt, data, scale, topk_weights, src_to_dst, bias, expert_ids, residual, residual2)
+        return _finalize_fallback(
+            fmt, data, scale, topk_weights, src_to_dst, bias, expert_ids, residual, residual2,
+        )
 
     weights = topk_weights.float().contiguous()
     s2d = src_to_dst.to(torch.int64).contiguous()

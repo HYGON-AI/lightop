@@ -587,6 +587,7 @@ def get_extensions():
         ('lmslimquant_native/torch_bridge', '*.cu'),
         ('minimax31/decode_lt', '*.cpp'),
         ('moe_gemm/w16a16', '*.cu'),
+        ('moe_gemm/w4a4', '*.cu'),
         ('moe_gemm/w4a8', '*.cu'),
         ('moe_gemm/w8a8', '*.cu'),
         ('moe_marlin_gemm/w4a16', '*.cu'),

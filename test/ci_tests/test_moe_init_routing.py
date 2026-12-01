@@ -71,7 +71,9 @@ def test_uneven_routing_feeds_grouped_matmul(quantize_fp8):
     expanded, row_ids, counts, sorted_experts = result[:4]
     torch.testing.assert_close(row_ids, torch.tensor([0, 2, 3, 1, 0, 1, 2, 3], device="cuda"))
     torch.testing.assert_close(counts, torch.tensor([3, 1, 4, 0], device="cuda"))
-    torch.testing.assert_close(sorted_experts, torch.tensor([0, 0, 0, 1, 2, 2, 2, 2], device="cuda"))
+    torch.testing.assert_close(
+        sorted_experts, torch.tensor([0, 0, 0, 1, 2, 2, 2, 2], device="cuda"),
+    )
     source = x.index_select(0, row_ids)
     weight = torch.ones((4, 128, 128), device="cuda", dtype=torch.bfloat16) / 128
     expected, expected_scale = group_matmul_gelu_quant(source, weight, counts)

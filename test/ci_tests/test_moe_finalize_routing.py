@@ -55,7 +55,8 @@ def test_bf16_matches_reference(seq, topk, expert_num, hidden):
     (5, 2, 4, 64),
     (129, 4, 8, 256),
 ])
-def test_fp8_matches_reference(seq, topk, expert_num, hidden):
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_fp8_matches_reference(seq, topk, expert_num, hidden, with_bias):
     torch.manual_seed(0)
     device = "cuda"
     topk_ids = torch.randint(0, expert_num, (seq, topk), dtype=torch.int64, device=device)
@@ -65,8 +66,13 @@ def test_fp8_matches_reference(seq, topk, expert_num, hidden):
     data = (data_f / scale[:, None]).to(torch.float8_e4m3fn)
     weights = torch.rand(seq, topk, device=device)
 
-    out = moe_finalize_routing("fp8", data, scale, weights, src_to_dst)
-    out_ref = _reference_finalize("fp8", data, scale, weights, src_to_dst)
+    options = {}
+    if with_bias:
+        bias = torch.randn(expert_num, hidden, dtype=torch.bfloat16, device=device)
+        options = dict(bias=bias, expert_ids=topk_ids)
+
+    out = moe_finalize_routing("fp8", data, scale, weights, src_to_dst, **options)
+    out_ref = _reference_finalize("fp8", data, scale, weights, src_to_dst, **options)
 
     assert torch.allclose(out.float(), out_ref.float(), rtol=5e-2, atol=5e-2)
 
@@ -111,7 +117,10 @@ def test_bf16_bias_and_residuals(with_bias, with_residual, with_residual2, strid
             bias = bias[:, ::2]
     residual = torch.randn(seq, hidden, dtype=torch.bfloat16, device=device) if with_residual else None
     residual2 = torch.randn(seq, hidden, dtype=torch.bfloat16, device=device) if with_residual2 else None
-    inputs = dict(bias=bias, expert_ids=expert_ids if with_bias else None, residual=residual, residual2=residual2)
+    inputs = dict(
+        bias=bias, expert_ids=expert_ids if with_bias else None,
+        residual=residual, residual2=residual2,
+    )
 
     actual = moe_finalize_routing("bf16", data, None, weights, src_to_dst, **inputs)
     expected = _reference_finalize("bf16", data, None, weights, src_to_dst, **inputs)

@@ -192,6 +192,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #include "../mqa_logits/sparse/sparse_page_mqa.h"
 #include "../mqa_logits/sparse/paged_sparse_mqa_logits_metadata.h"
 #include "../mqa_logits/sparse/paged_sparse_mqa_logits.h"
+#include "../moe_gemm/w4a4/packed_gemm.h"
 #include "../kernels/index_k_int8_dequant/index_k_int8_dequant.h"
 #include "../lmslimquant_native/bindings.h"
 #include "../lmslimquant_native/hipblaslt/blaslt_w8a8_gemm.hpp"
@@ -203,13 +204,44 @@ void interleave_rows_(at::Tensor, int64_t, const at::Tensor&);
 void make_interleave_plan_(at::Tensor, int64_t, int64_t);
 }
 
+namespace lightop {
+std::vector<at::Tensor> gather_and_update_paged_history(
+    const at::Tensor& projected, const at::Tensor& gates, const at::Tensor& positions,
+    const at::Tensor& slots, const at::Tensor& requests, const at::Tensor& prefix,
+    const at::Tensor& valid, const at::Tensor& last, const at::Tensor& writes,
+    const at::Tensor& table, const at::Tensor& state_v, const at::Tensor& state_g,
+    const at::Tensor& page_v, const at::Tensor& page_g, int64_t page_size, int64_t padding);
+std::vector<at::Tensor> append_paged_index_history(
+    const at::Tensor& projected, const at::Tensor& positions, const at::Tensor& requests,
+    const at::Tensor& valid, const at::Tensor& slots, const at::Tensor& keys,
+    const at::Tensor& state_pos, const at::Tensor& tails, int64_t padding, int64_t page_size);
+std::vector<at::Tensor> compact_page_writes(
+    const at::Tensor& positions, const at::Tensor& slots, const at::Tensor& requests,
+    const at::Tensor& prefix, const at::Tensor& valid, const at::Tensor& last,
+    const std::optional<at::Tensor>& writes, int64_t base, int64_t request_count,
+    int64_t padding_request, int64_t page_size);
+} // namespace lightop
+
 enum GRAD_TYPE {nograd, wgrad, xgrad};
+namespace lightop::deep_gemm {
+std::vector<torch::Tensor> x3_paged_mqa_logits_int8(
+    const torch::Tensor& q, const torch::Tensor& keys, const torch::Tensor& scales,
+    const torch::Tensor& weights, const torch::Tensor& positions, const torch::Tensor& requests,
+    const torch::Tensor& valid, const torch::Tensor& table, int64_t width);
+at::Tensor gather_paged_index_rows(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, int64_t, int64_t);
+at::Tensor x3_filter_paged_top256(const at::Tensor&, const at::Tensor&, const at::Tensor&);
+at::Tensor x3_index_rms(const at::Tensor&, double);
+}
 namespace lightop::dsv41 {
+torch::Tensor swa_ring_slots(const torch::Tensor& requests, const torch::Tensor& positions, int64_t window);
 void fill_swa_ring_mapping(torch::Tensor mapping, const torch::Tensor& requests,
     const torch::Tensor& prefixes, const torch::Tensor& table,
     const c10::optional<torch::Tensor>& positions,
     const c10::optional<torch::Tensor>& locations,
     int64_t window, int64_t ring, int64_t block);
+torch::Tensor ordered_top256_logical_ids(const torch::Tensor& selected, int64_t prefix);
 void ragged_topk_postprocess(const torch::Tensor& scores, const torch::Tensor& selected,
     const torch::Tensor& offsets, const torch::Tensor& slots, torch::Tensor& pages,
     const c10::optional<torch::Tensor>& raw, bool mask_scores);
@@ -251,6 +283,7 @@ torch::Tensor mla_q_absorb_rope_concat(
     torch::Tensor positions, torch::Tensor cos_sin, bool is_neox
 );
 
+std::vector<Tensor> hc_cast_mean_square(const Tensor& x);
 std::optional<Tensor> hc_mix_stats(const Tensor& x, const Tensor& w, double eps);
 std::tuple<Tensor, Tensor, Tensor> hc_mix_stats_sinkhorn_bf16x3(const Tensor&, const std::vector<Tensor>&, const Tensor&, const Tensor&, int64_t, double, double, int64_t);
 std::tuple<Tensor, Tensor, Tensor> hc_mix_stats_sinkhorn_deepgemm(const Tensor&, const std::vector<Tensor>&, const Tensor&, const Tensor&, int64_t, double, double, int64_t);
@@ -634,6 +667,7 @@ void ep_fused_smooth_quant_scatter(
     torch::Tensor inv_perm,
     int local_num_experts, int alignment); 
 void per_token_dynamic_quant_int8(torch::Tensor& out, torch::Tensor const& input, torch::Tensor& scales, torch::Tensor const& smoothscale, bool round_after_smooth, double limit);
+bool try_stage_moe_int8_out(const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&);
 void per_token_quant_int8_minimax_out(torch::Tensor&, const torch::Tensor&, torch::Tensor&, int64_t);
 void rope_per_token_quant_out(const torch::Tensor &, const torch::Tensor &,
                               const torch::Tensor &, torch::Tensor &,
@@ -831,14 +865,30 @@ void dequantize_k_cache_paged_hcu(
 void dsv41_rope_fake_quant_store(
     const Tensor& input, const Tensor& freqs, Tensor& cache,
     const Tensor& indices, int64_t page_size);
+Tensor index_max4_norm(const Tensor&, const Tensor&, double);
+Tensor dsv41_pool_adjacent_rows(
+    const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&);
 Tensor dsv41_pool_pairs_norm(
     const Tensor& previous, const Tensor& current,
     const Tensor& previous_score, const Tensor& score, const Tensor& weight, double eps);
+Tensor engram_gated_residual(const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&);
+Tensor engram_check_columns(const Tensor&, int64_t);
+Tensor engram_unpack_columns(const Tensor&, const Tensor&, int64_t);
+Tensor x3_kv_norm_rope(const Tensor& kv, const Tensor& weight, const Tensor& freqs,
+                       const Tensor& positions, double epsilon);
+Tensor inverse_rope_copy_bf16_64(const Tensor&, const Tensor&, const Tensor&);
+Tensor engram_gather_owned_fp8(const Tensor& ids, int64_t weight_address,
+                               int64_t scale_address, int64_t row_lo, int64_t row_hi);
 std::vector<Tensor> engram_hash_ids_hcu(
     const Tensor&, const Tensor&, const Tensor&,
     const std::optional<Tensor>&, const std::optional<Tensor>&,
     const Tensor&, const Tensor&, const Tensor&, const Tensor&,
     int64_t, int64_t, int64_t, int64_t, int64_t);
+at::Tensor build_interleaved_prefill_indices(
+    const at::Tensor& selection, const at::Tensor& positions, const at::Tensor& request,
+    const at::Tensor& prefix, const at::Tensor& valid, const at::Tensor& floor,
+    const at::Tensor& table, const std::optional<at::Tensor>& saved,
+    int64_t main_base, int64_t swa_base, int64_t scratch_base, int64_t cp_rank, int64_t cp_size);
 void combine_topk_swa_indices_hcu(
     const Tensor& topk_indices, const Tensor& query_start_loc,
     const Tensor& query_pos, const Tensor& seq_lens, const Tensor& gather_lens,
@@ -862,6 +912,18 @@ std::vector<torch::Tensor> dsv4_pack_sparse_topk_workspace(
     const torch::Tensor&, const torch::Tensor&, const torch::Tensor&,
     int64_t, int64_t, int64_t);
 
+void dsv4_store_masked_fp8_rows(const Tensor&, const Tensor&, const Tensor&, const Tensor&);
+void dsv4_pack_cp_kv_out(const Tensor&, const Tensor&);
+void dsv4_commit_cp_kv_out(const Tensor&, const Tensor&, int64_t, const Tensor&, const c10::optional<Tensor>&);
+void dsv4_scatter_cp_kv_out(const Tensor&, const Tensor&, const Tensor&, const Tensor&);
+std::tuple<Tensor, Tensor> x3_dequantize_attention_rows(
+    const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&,
+    const std::optional<Tensor>&, const std::optional<Tensor>&, const Tensor&,
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, bool, int64_t);
+Tensor dsv4_dequantize_k_cache_paged_indices_out(const Tensor&, const Tensor&, const Tensor&, int64_t);
+void dsv4_dequantize_k_cache_window_out(
+    const torch::Tensor&, const torch::Tensor&, const torch::Tensor&,
+    int64_t, int32_t, int32_t);
 void dsv4_dequantize_k_cache_paged_out(
     torch::Tensor const& cache_u8,
     torch::Tensor const& page_table,
@@ -942,6 +1004,7 @@ void fast_topk_transform_ragged_interface(
     at::Tensor& topk_indices_ragged,
     const at::Tensor& topk_indices_offset,
     std::optional<at::Tensor> row_starts_opt);
+at::Tensor adaptive_top256_logical_ids(const at::Tensor& scores, const at::Tensor& lengths, bool sort_indices);
 void topk_transform_ragged_v2_interface(
     const at::Tensor& score,
     const at::Tensor& lengths,
@@ -1165,7 +1228,7 @@ std::tuple<Tensor, Tensor> bf16_mega_gate_hcu(
     const torch::optional<Tensor>& force_random,
     const torch::optional<std::tuple<Tensor, Tensor>>& out);
 std::vector<Tensor> moe_fused_gate_sqrtsoftplus_v41_hcu(torch::Tensor& input, torch::Tensor& bias, int64_t topk, int64_t num_fused_shared_experts, bool renormalize, double routed_scaling_factor, bool apply_routed_scaling_factor_on_output);
-std::vector<Tensor> moe_fused_gate_sqrtsoftplus_v41_hcu_fused(torch::Tensor& input, torch::Tensor& bias, int64_t topk, int64_t num_fused_shared_experts, bool renormalize, double routed_scaling_factor, bool apply_routed_scaling_factor_on_output, torch::optional<torch::Tensor> num_token_non_padded);
+std::vector<Tensor> moe_fused_gate_sqrtsoftplus_v41_hcu_fused(torch::Tensor& input, torch::Tensor& bias, int64_t topk, int64_t num_fused_shared_experts, bool renormalize, double routed_scaling_factor, bool apply_routed_scaling_factor_on_output, torch::optional<torch::Tensor> num_token_non_padded, bool int32_ids);
 std::vector<Tensor> moe_fused_gate_sqrtsoftplus_v41_hcu_deepep(torch::Tensor& input, torch::Tensor& bias, int64_t topk, int64_t num_fused_shared_experts, bool renormalize, double routed_scaling_factor, bool apply_routed_scaling_factor_on_output, torch::optional<torch::Tensor> num_token_non_padded);
 void topk_transform_512(
     const at::Tensor& scores,
@@ -1427,6 +1490,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("moe_gemm_marlin_w8a8", &at::native::moe_gemm_marlin_w8a8, "moe_gemm_marlin_w8a8");
   m.def("moe_gemm_marlin_w8a8_fp8", &at::native::moe_gemm_marlin_w8a8_fp8, "moe_gemm_marlin_w8a8_fp8");
   m.def("moe_gemm_marlin_w8a8_blockwise_fp8", &at::native::moe_gemm_marlin_w8a8_blockwise_fp8, "moe_gemm_marlin_w8a8_blockwise_fp8");
+  m.def("_group_matmul_w4a4", &lightop::moe::group_matmul_w4a4);
   m.def("moe_gemm_w4a8", &at::native::moe_gemm_w4a8, "moe_gemm_w4a8");
   m.def("gemm_w8_a8_smooth_colmajor", &at::native::gemm_w8_a8_smooth_colmajor, "gemm_w8_a8_smooth_colmajor");
   m.def("gemm_w8a8_smooth_asm", &at::native::gemm_w8a8_smooth_asm, "gemm_w8a8_smooth_asm",
@@ -1472,6 +1536,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("residual"),
       py::arg("update_input"),
       py::arg("limit") = -1.0);
+  m.def("x3_kv_norm_rope", &at::native::x3_kv_norm_rope,
+        "X3 strided BF16 KV RMSNorm and final 64-column complex rotary embedding",
+        py::arg("kv"), py::arg("weight"), py::arg("freqs"), py::arg("positions"),
+        py::arg("epsilon"));
   m.def(
       "rms_norm_dynamic_per_token_quant_sglang",
       &at::native::rms_norm_dynamic_per_token_quant_sglang,
@@ -1613,6 +1681,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("cross_norm_rope_q_kv_inplace_cuda", &at::native::cross_norm_rope_q_kv_inplace_cuda,"cross_norm_rope_q_kv_inplace_cuda");
   m.def("box_cost", &at::native::box_cost, "box_cost");
   m.def("encode_reg_t", &at::native::encode_reg_t, "encode_reg_t");
+  m.def("x3_decode_paged_mqa_logits", &lightop::mqa_bf16::x3_decode_paged_mqa_logits);
+  m.attr("supports_ordered_mqa_int8_rows") = true;
+  m.def("ordered_mqa_logits_bf16", &lightop::mqa_bf16::ordered_mqa_logits,
+        py::arg("q"), py::arg("k"), py::arg("weights"), py::arg("lengths"), py::arg("width"),
+        py::arg("slots") = std::nullopt, py::arg("blocks") = std::nullopt);
   m.def("mqa_logits", &at::native::mqa_logits, "mqa_logits",
       py::arg("Q"),
       py::arg("K"),
@@ -1702,10 +1775,34 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "DSV4.1 candidate block selection and dense mask expansion",
         py::arg("logits"), py::arg("seq_lens"), py::arg("block_size"),
         py::arg("out_mask"), py::arg("out_block_ids"));
+  m.def("gather_and_update_paged_history", &lightop::gather_and_update_paged_history,
+        "Gather adjacent rows and update request and page history",
+        py::arg("projected"), py::arg("gates"), py::arg("positions"), py::arg("slots"),
+        py::arg("requests"), py::arg("prefix"), py::arg("valid"), py::arg("last"), py::arg("writes"),
+        py::arg("table"), py::arg("state_values"), py::arg("state_gates"), py::arg("page_values"),
+        py::arg("page_gates"), py::arg("page_size"), py::arg("padding_request"));
+  m.def("append_paged_index_history", &lightop::append_paged_index_history,
+        "Append a projected index row and return its grouped history",
+        py::arg("projected"), py::arg("positions"), py::arg("requests"), py::arg("valid"),
+        py::arg("slots"), py::arg("keys"), py::arg("state_positions"), py::arg("tails"),
+        py::arg("padding_request"), py::arg("page_size"));
+  m.def("compact_page_writes", &lightop::compact_page_writes, py::arg("positions"),
+        py::arg("slots"), py::arg("requests"), py::arg("prefix"), py::arg("valid"),
+        py::arg("last"), py::arg("writes"), py::arg("base"), py::arg("request_count"),
+        py::arg("padding_request"), py::arg("page_size"));
+  m.def("x3_paged_mqa_logits_int8", &lightop::deep_gemm::x3_paged_mqa_logits_int8);
+  m.def("gather_paged_index_rows", &lightop::deep_gemm::gather_paged_index_rows,
+        py::arg("keys"), py::arg("scales"), py::arg("table"), py::arg("requests"),
+        py::arg("lengths"), py::arg("first"), py::arg("count"));
+  m.def("x3_filter_paged_top256", &lightop::deep_gemm::x3_filter_paged_top256);
+  m.def("x3_index_rms", &lightop::deep_gemm::x3_index_rms);
+  m.def("swa_ring_slots", &lightop::dsv41::swa_ring_slots,
+        py::arg("requests"), py::arg("positions"), py::arg("window"));
   m.def("dsv41_build_swa_token_ids", &lightop::dsv41::build_swa_token_ids,
         "SWA metadata prefix and physical token gather");
   m.def("dsv41_remap_indices_to_staging", &lightop::dsv41::remap_indices_to_staging,
         "Inverse page map and fused staging token remap");
+  m.def("ordered_top256_logical_ids", &lightop::dsv41::ordered_top256_logical_ids, py::arg("selected"), py::arg("prefix") = 0);
   m.def("dsv41_ragged_topk_postprocess", &lightop::dsv41::ragged_topk_postprocess,
         "Score masking, ascending index sort and ragged physical/raw outputs");
   m.def("dsv41_pair_partners", &lightop::dsv41::pair_partners,
@@ -1798,6 +1895,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("rope_per_token_quant_out", &at::native::rope_per_token_quant_out);
   m.def("scale_per_token_quant_int8_out",
         &at::native::scale_per_token_quant_int8_out);
+  m.def("try_stage_moe_int8_out", &at::native::try_stage_moe_int8_out);
   m.def("per_token_quant_int8_minimax_out", &at::native::per_token_quant_int8_minimax_out);
   m.def(
       "per_token_quant_int8_out",
@@ -1808,6 +1906,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("scales"), py::arg("smooth") = py::none(),
       py::arg("weights") = py::none(), py::arg("gate_output") = py::none());
   m.attr("per_token_quant_int8_out_supports_gate") = true;
+#ifdef USE_ROCM
+  m.attr("per_token_quant_int8_out_supports_wide_bf16") = true;
+#endif
   m.def("markov_gemv_add_argmax", &lightop::sampling::markov_gemv_add_argmax,
         py::arg("latent"), py::arg("weight"), py::arg("base_logits"),
         "BF16 rank-256 Markov GEMV + BF16/FP32 logits add + greedy argmax (BS1-4)");
@@ -1936,6 +2037,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
      &at::native::fast_topk_transform_sparse_mask_interface,
      "fast_topk_transform_sparse_mask_interface");
  m.def("fast_topk_transform_ragged_interface", &at::native::fast_topk_transform_ragged_interface, "fast_topk_transform_ragged_interface");   
+ m.attr("supports_ragged_top256") = true;
+ m.def("adaptive_top256_logical_ids", &at::native::adaptive_top256_logical_ids,
+       py::arg("scores"), py::arg("lengths"), py::arg("sort_indices") = false);
  m.def("topk_transform_ragged_v2_interface", &at::native::topk_transform_ragged_v2_interface, "Fused HIP ragged TopK and additive index transform");
  m.def(
      "fast_kpool_topk_transform_interface",
@@ -1968,10 +2072,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
      py::arg("reuse_compact_indices") = false);
  m.def("dequantize_k_cache_paged_hcu", &at::native::dequantize_k_cache_paged_hcu,
        "V4 packed paged KV dequantization into preallocated BF16 output");
+ m.def("engram_gated_residual", &at::native::engram_gated_residual);
+ m.def("engram_check_columns", &at::native::engram_check_columns);
+ m.def("engram_unpack_columns", &at::native::engram_unpack_columns);
+ m.def("inverse_rope_copy_bf16_64", &at::native::inverse_rope_copy_bf16_64);
+ m.def("engram_gather_owned_fp8", &at::native::engram_gather_owned_fp8);
  m.def("engram_hash_ids_hcu", &at::native::engram_hash_ids_hcu,
        "HCU Engram EXTEND predecessor lookup and exact INT64 hashing");
  m.def("dsv41_rope_fake_quant_store", &at::native::dsv41_rope_fake_quant_store,
        "DSV41 BF16 RoPE, compressed-KV fake quantization and V4 paged store");
+ m.def("index_max4_norm", &at::native::index_max4_norm);
+ m.def("dsv41_pool_adjacent_rows", &at::native::dsv41_pool_adjacent_rows,
+       py::arg("values"), py::arg("gates"), py::arg("previous_value"),
+       py::arg("previous_gate"), py::arg("positions"), py::arg("valid"));
  m.def("dsv41_pool_pairs_norm", &at::native::dsv41_pool_pairs_norm,
        "DSV41 CP pair softmax pooling, BF16 round-trip and RMS normalization");
  m.def("dequantize_k_cache_paged_hcu_selected", &at::native::dequantize_k_cache_paged_hcu_selected,
@@ -1986,6 +2099,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
        py::arg("cache"), py::arg("token_ids"), py::arg("out"),
        py::arg("page_size"), py::arg("fp8_fnuz"), py::arg("valid_count"));
  m.attr("COMBINE_TOPK_SWA_INDICES_ABI") = py::int_(2);
+ m.def("build_interleaved_prefill_indices", &at::native::build_interleaved_prefill_indices);
  m.def("combine_topk_swa_indices_hcu", &at::native::combine_topk_swa_indices_hcu,
        "Combine compressed TopK and positional or explicit SWA into a flat workspace",
        py::arg("topk_indices"), py::arg("query_start_loc"), py::arg("query_pos"),
@@ -2004,6 +2118,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("full_ids"), py::arg("combined_indices"),
       py::arg("combined_lens"), py::arg("topk"), py::arg("capacity"),
       py::arg("swa_rows") = -1);
+ m.def("dsv4_store_masked_fp8_rows", &at::native::dsv4_store_masked_fp8_rows);
+ m.def("dsv4_pack_cp_kv_out", &at::native::dsv4_pack_cp_kv_out);
+ m.def("dsv4_commit_cp_kv_out", &at::native::dsv4_commit_cp_kv_out);
+ m.def("dsv4_scatter_cp_kv_out", &at::native::dsv4_scatter_cp_kv_out);
+ m.def("x3_dequantize_attention_rows", &at::native::x3_dequantize_attention_rows,
+       py::arg("buffer"), py::arg("positions"), py::arg("requests"), py::arg("prefixes"),
+       py::arg("valid"), py::arg("floors"), py::arg("selection"), py::arg("table"),
+       py::arg("ratio"), py::arg("window"), py::arg("ring"), py::arg("swa_offset"),
+       py::arg("main_offset"), py::arg("scratch_offset"), py::arg("direct_ring"),
+       py::arg("alignment") = 64);
+ m.def("dsv4_dequantize_k_cache_paged_indices_out", &at::native::dsv4_dequantize_k_cache_paged_indices_out);
+ m.def(
+     "dsv4_dequantize_k_cache_window_out", &at::native::dsv4_dequantize_k_cache_window_out,
+     py::arg("cache_u8"), py::arg("ring"), py::arg("out"), py::arg("page_size"),
+     py::arg("ring_offset"), py::arg("scratch_start"));
 m.def(
      "dsv4_dequantize_k_cache_paged_out",
      &at::native::dsv4_dequantize_k_cache_paged_out,
@@ -2100,6 +2229,7 @@ m.def("main_kv_loc_to_compact", &at::native::main_kv_loc_to_compact, py::arg("lo
  m.def("hc_mix_stats_sinkhorn_deepgemm", &at::native::hc_mix_stats_sinkhorn_deepgemm,
        py::arg("x_flat"), py::arg("weight_parts"), py::arg("hc_scale"), py::arg("hc_base"),
        py::arg("sinkhorn_iters"), py::arg("rms_eps"), py::arg("hc_eps"), py::arg("hc_mult")=4);
+ m.def("hc_cast_mean_square", &at::native::hc_cast_mean_square);
  m.def("hc_mix_stats", &at::native::hc_mix_stats,
        "RMS-normalized projection, or None when unsupported", py::arg("x"),
        py::arg("weight"), py::arg("eps") = 1e-6);
@@ -2147,7 +2277,10 @@ m.def("moe_fused_gate_sqrtsoftplus_v41_hcu_fused",
       py::arg("num_fused_shared_experts"), py::arg("renormalize"),
       py::arg("routed_scaling_factor"),
       py::arg("apply_routed_scaling_factor_on_output"),
-      py::arg("num_token_non_padded") = py::none());
+      py::arg("num_token_non_padded") = py::none(), py::arg("int32_ids") = false);
+#ifdef USE_ROCM
+m.attr("supports_sqrtsoftplus_gate_512") = true;
+#endif
 m.def("moe_fused_gate_sqrtsoftplus_v41_hcu_deepep",
       &at::native::moe_fused_gate_sqrtsoftplus_v41_hcu_deepep,
       py::arg("input"), py::arg("bias"), py::arg("topk"),

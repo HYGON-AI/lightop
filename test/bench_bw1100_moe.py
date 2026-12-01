@@ -149,8 +149,64 @@ def _bench_grouped_matmul(config, moe):
         _report(label, base, lightop, config)
 
 
+def _bench_attention(config):
+    from lightop.attention import fused_infer_attention
+
+    shape = (1, config.attention_heads, config.tokens, 128)
+    q, k, v = (torch.randn(shape, device="cuda", dtype=torch.bfloat16) for _ in range(3))
+
+    def attention_base():
+        out, lse, *_ = torch.ops.aten._scaled_dot_product_flash_attention(
+            q, k, v, dropout_p=0.0, is_causal=True, return_debug_mask=False,
+        )
+        return out.transpose(1, 2), lse.unsqueeze(-1)
+
+    attention = partial(fused_infer_attention, q.transpose(1, 2), k.transpose(1, 2),
+                        v.transpose(1, 2), causal=True)
+    actual, expected = attention(), attention_base()
+    if config.tokens >= 324000:
+        rows = torch.tensor([0, config.tokens // 2, config.tokens - 1], device=q.device)
+        actual, expected = [
+            (out.index_select(1, rows), lse.index_select(2, rows)) for out, lse in (actual, expected)
+        ]
+    torch.testing.assert_close(actual[0], expected[0], rtol=0.016, atol=0.016)
+    torch.testing.assert_close(actual[1], expected[1], rtol=0.001, atol=0.001)
+    _report("Attention BF16", attention_base, attention, config)
+
+
+def _bench_projection(config, moe):
+    rows = (config.tokens * config.topk + config.experts - 1) // config.experts
+    x = torch.randn(config.experts, rows, config.hidden, dtype=torch.bfloat16, device="cuda")
+    w = torch.randn(config.experts, config.hidden, config.interm, dtype=x.dtype, device=x.device)
+    counts = torch.full((config.experts,), rows, dtype=torch.int64, device=x.device)
+
+    def projection_base():
+        return torch.bmm(x, w).flatten(0, 1)
+
+    projection = partial(moe.group_matmul, x.flatten(0, 1), w, counts)
+    torch.testing.assert_close(projection(), projection_base(), rtol=0.016, atol=0.125)
+    _report("Projection BF16", projection_base, projection, config)
+
+    def swiglu_base():
+        gate, up = projection_base().float().chunk(2, dim=-1)
+        activated = torch.nn.functional.silu(gate) * up
+        scale = activated.abs().amax(dim=-1).clamp_min(1e-12) / 127
+        return (activated / scale[:, None]).round().clamp(-127, 127).to(torch.int8), scale
+
+    swiglu = partial(moe.group_matmul_swiglu_quant, x.flatten(0, 1), w, counts)
+    actual, expected = swiglu(), swiglu_base()
+    torch.testing.assert_close(actual[0], expected[0], rtol=0, atol=2)
+    torch.testing.assert_close(actual[1], expected[1], rtol=0.02, atol=1e-5)
+    _report("SwiGLU BF16", swiglu_base, swiglu, config)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--include-projection-attention", action="store_true",
+                        help="Also compare 021-023 against PyTorch on representative BF16 inputs")
+    parser.add_argument("--attention-only", action="store_true",
+                        help="Measure BF16 causal attention without allocating MoE inputs")
+    parser.add_argument("--attention-heads", type=int, default=4, help="Query and KV head count")
     parser.add_argument("--tokens", type=int, default=256)
     parser.add_argument("--experts", type=int, default=8)
     parser.add_argument("--topk", type=int, default=4)
@@ -159,6 +215,8 @@ def main():
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--repeat", type=int, default=20)
     config = parser.parse_args()
+    if config.attention_heads < 1:
+        parser.error("attention head count must be positive")
     if config.tokens < 1 or not 1 <= config.topk <= config.experts:
         parser.error("positive tokens and 1 <= topk <= experts are required")
     if config.hidden < 64 or config.hidden % 64:
@@ -181,12 +239,20 @@ def main():
     print(f"{properties.name} ({arch}), torch={torch.__version__}, triton={triton.__version__}")
     print(f"tokens={config.tokens}, experts={config.experts}, topk={config.topk}, "
           f"hidden={config.hidden}, interm={config.interm}")
+    if config.attention_only or config.include_projection_attention:
+        print(f"Attention B=1 Hq=Hkv={config.attention_heads} D=128, causal BF16, BNSD storage")
     print(f"GPU event median over {config.repeat} runs after {config.warmup} warmups")
     print(f"{'Case':<18} {'Torch ms':>9} {'LightOp ms':>9} {'Speedup':>9}")
     torch.manual_seed(0)
     with torch.inference_mode():
+        if config.attention_only:
+            _bench_attention(config)
+            return
         _bench_routing(config, moe)
         _bench_grouped_matmul(config, moe)
+        if config.include_projection_attention:
+            _bench_attention(config)
+            _bench_projection(config, moe)
 
 
 if __name__ == "__main__":
