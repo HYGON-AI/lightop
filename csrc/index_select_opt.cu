@@ -148,7 +148,14 @@ void launch_index_select(
     const bool aligned = (dim % vec_elems == 0) &&
                          (reinterpret_cast<uintptr_t>(src) % kVecBytes == 0) &&
                          (reinterpret_cast<uintptr_t>(out) % kVecBytes == 0);
-    if (dim >= kLargeDimThreshold) {
+    // NMZ index-select: a 1024-wide row is 4KB (fp32) / 2KB (16-bit). One CTA
+    // per output row wins while the output batch is 128-512 rows; larger
+    // batches keep the multirow path, whose 16B/lane loads sustain bandwidth.
+    // The FP32 2048-wide row path is an independent measured win; 16-bit
+    // 2048-wide rows stay on the multirow path.
+    const bool row_vector_1024 = (dim == 1024 && dst_batch <= 512 && aligned);
+    const bool row_vector_f32_2048 = (sizeof(ScalarT) == 4 && dim == 2048 && aligned);
+    if (dim >= kLargeDimThreshold || row_vector_1024 || row_vector_f32_2048) {
         int threads = 256;
         if (dim >= 16384) {
             threads = 512;

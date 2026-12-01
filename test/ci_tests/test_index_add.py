@@ -54,6 +54,19 @@ def test_index_add() -> None:
         )
 
 
+def test_index_add_nmz_shape() -> None:
+    # xpu-perf NMZ e2892de: 1024 source/destination rows, width 128.
+    torch.manual_seed(2026)
+    for dtype in (torch.float32, torch.float16, torch.bfloat16):
+        src = torch.randn(1024, 128, device="cuda", dtype=dtype)
+        dst = torch.randn_like(src)
+        index = torch.randperm(1024, device="cuda")
+        expected = dst.index_add(0, index, src)
+        actual = index_add(dst, 0, index, src, assume_unique=True)
+        atol, rtol = _tol(dtype, device="cuda")
+        torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
+
+
 if __name__ == "__main__":
     test_index_add()
     print("All index_add checks passed.")

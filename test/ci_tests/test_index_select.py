@@ -30,6 +30,15 @@ def test_index_select() -> None:
         assert ok, f"index_select dtype={dtype} max_abs={max_abs}"
 
 
+def test_index_select_nmz_shape() -> None:
+    # xpu-perf NMZ e2892de: 1024 source/destination rows, width 128.
+    torch.manual_seed(2026)
+    for dtype in (torch.float32, torch.float16, torch.bfloat16):
+        src = torch.randn(1024, 128, device="cuda", dtype=dtype)
+        index = torch.randint(0, 1024, (1024,), device="cuda")
+        torch.testing.assert_close(index_select(src, 0, index), src.index_select(0, index), atol=0, rtol=0)
+
+
 if __name__ == "__main__":
     test_index_select()
     print("All index_select checks passed.")

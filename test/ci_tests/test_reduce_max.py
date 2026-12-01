@@ -16,7 +16,8 @@ def test_reduce_max() -> None:
     assert torch.cuda.is_available()
     torch.manual_seed(3)
     for dtype in (torch.float32, torch.float16, torch.bfloat16):
-        for rows, cols in ((64, 8192), (128, 4096), (1, 1024)):
+        # The 1024-row cases come from xpu-perf NMZ e2892de.
+        for rows, cols in ((64, 8192), (128, 4096), (1, 1024), (1024, 128), (1024, 4096)):
             x = torch.randn(rows, cols, device="cuda", dtype=dtype)
             values, indices = reduce_max(x)
             ref_v, ref_i = torch.max(x, dim=-1)
