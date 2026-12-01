@@ -780,7 +780,9 @@ def mqa_logits(
     ke: torch.Tensor,
     kv_scale: Optional[torch.Tensor] = None,
     clean_logit: bool = True,
-    D_out: Optional[torch.Tensor] = None
+    D_out: Optional[torch.Tensor] = None,
+    *,
+    round_scores_bf16: bool = False,
 ) -> torch.Tensor:
     """Compute MQA logits using the selected native backend.
 
@@ -795,7 +797,17 @@ def mqa_logits(
     four-byte alignment. With clean_logit=False, only in-window values are
     defined and completely skipped tiles preserve D_out.
     Weights must already include any required Q quantization scale.
+    With round_scores_bf16=True, gfx938 FP8 E4M3FN H32/D128 rounds each
+    dot to BF16 before FP32 key scaling, ReLU and head reduction. This
+    mode requires FP32 kv_scale and returns a fresh, -inf-masked result.
     """
+    if round_scores_bf16:
+        if kv_scale is None or not clean_logit or D_out is not None:
+            raise ValueError("BF16 score rounding requires kv_scale, clean_logit=True and no D_out")
+        if not hasattr(op, "fp8_mqa_logits_bf16_scores"):
+            raise RuntimeError("BF16 score rounding requires a LightOp extension built for gfx938")
+        return op.fp8_mqa_logits_bf16_scores(Q, K, Weights, ks, ke, kv_scale)
+
     q_seq_len, num_heads, head_dim = Q.shape
     kv_seq_len = K.shape[0]
     

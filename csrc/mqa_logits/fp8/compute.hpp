@@ -22,6 +22,7 @@ using mqa_beta::relu;
 
 // Keep both FP32 pairs live across ReLU so LLVM can allocate adjacent VGPRs.
 // gfx938 packed FMA has no op_sel broadcast: both weight lanes are explicit.
+template <bool PreserveNaN = false>
 __device__ __forceinline__ F4 accumulate_relu_ready(F4 sum, F4 dot, F2 weight) {
     // The paired-dot caller issues four independent MMACs before consuming
     // its first dot, then four independent maxes before consuming the second.
@@ -31,8 +32,14 @@ __device__ __forceinline__ F4 accumulate_relu_ready(F4 sum, F4 dot, F2 weight) {
     __builtin_hcu_sched_barrier(0);
     F4 activated;
 #pragma unroll
-    for (int j = 0; j < 4; ++j)
-        activated[j] = relu(dot[j]);
+    for (int j = 0; j < 4; ++j) {
+        if constexpr (PreserveNaN) {
+            // PyTorch ReLU preserves unordered inputs in BF16 score mode.
+            activated[j] = dot[j] < 0.0f ? 0.0f : dot[j];
+        } else {
+            activated[j] = relu(dot[j]);
+        }
+    }
     sum.xy = activated.xy * weight + sum.xy;
     sum.zw = activated.zw * weight + sum.zw;
     return sum;

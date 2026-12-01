@@ -5,6 +5,7 @@
 #include "small_kv.hpp"
 #include "selectors.hpp"
 #include "static_switch.hpp"
+#include <c10/util/BFloat16.h>
 namespace lightop {
 namespace mqa_fp8 {
 
@@ -42,7 +43,7 @@ __device__ __forceinline__ void load_kv_128(const MqaFp8Params &p, uint32_t lds,
 }
 
 template <int BN, bool Clean, bool UnitScale = false, bool FullTile = false,
-          bool PreloadH8 = false, bool UseK64 = false>
+          bool PreloadH8 = false, bool UseK64 = false, bool RoundScoresBF16 = false>
 __global__ __launch_bounds__(256) void mqa_m16(MqaFp8Params p) {
     static_assert(BN == 64 || BN == 128 || BN == 256);
     static_assert(!PreloadH8 || (BN == 64 && FullTile));
@@ -109,6 +110,26 @@ __global__ __launch_bounds__(256) void mqa_m16(MqaFp8Params p) {
     if constexpr (!PreloadH8)
         barrier();
     F4 sums[NF] = {};
+    F4 score_scales[NF];
+    if constexpr (RoundScoresBF16) {
+#pragma unroll
+        for (int nf = 0; nf < NF; ++nf) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int col = wave * WN + nf * 16 + 4 * (lane / 16) + j;
+                score_scales[nf][j] = col < vn ? p.kv_scale[n0 + col] : 0.0f;
+            }
+        }
+    }
+    const auto apply_score_rounding = [&](F4 dots, int nf) {
+        if constexpr (RoundScoresBF16) {
+            // Match the vLLM reference: cast each head dot before scale/ReLU.
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                dots[j] = static_cast<float>(c10::BFloat16(dots[j])) * score_scales[nf][j];
+        }
+        return dots;
+    };
     F4 zero = {};
     // Inline MMAC has independent C/D. Make zero opaque and cover its one-time VALU hazard.
     asm volatile("s_nop 2" : "+v"(zero));
@@ -129,12 +150,15 @@ __global__ __launch_bounds__(256) void mqa_m16(MqaFp8Params p) {
             F4 d0 = dot128(q0, q1, kv[nf][0], kv[nf][1], zero);
             if constexpr (NF > 1) {
                 F4 d1 = dot128(q0, q1, kv[nf + 1][0], kv[nf + 1][1], zero);
-                sums[nf] = accumulate_relu_ready(sums[nf], d0, F2{w, w});
-                sums[nf + 1] = accumulate_relu_ready(sums[nf + 1], d1, F2{w, w});
+                sums[nf] = accumulate_relu_ready<RoundScoresBF16>(
+                    sums[nf], apply_score_rounding(d0, nf), F2{w, w});
+                sums[nf + 1] = accumulate_relu_ready<RoundScoresBF16>(
+                    sums[nf + 1], apply_score_rounding(d1, nf + 1), F2{w, w});
             } else {
                 // BN64 has only one independent dot; retain a conservative dependency gap.
                 asm volatile("s_nop 8" ::"v"(d0) : "memory");
-                sums[nf] = accumulate_relu_ready(sums[nf], d0, F2{w, w});
+                sums[nf] = accumulate_relu_ready<RoundScoresBF16>(
+                    sums[nf], apply_score_rounding(d0, nf), F2{w, w});
             }
         }
         if (local + 1 < count)
@@ -156,14 +180,14 @@ __global__ __launch_bounds__(256) void mqa_m16(MqaFp8Params p) {
     for (int nf = 0; nf < NF; ++nf) {
         const int c = nf * 16 + 4 * (lane / 16);
         F4 result = sums[nf];
-        if constexpr (FullTile && !UnitScale) {
+        if constexpr (FullTile && !UnitScale && !RoundScoresBF16) {
             result *= load_scale_buffer<4, true>(ScalarBufferLoad::make_descriptor(p.kv_scale + n0),
                                                  wave * WN + c, BN);
         }
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int nc = wave * WN + c + j;
-            if constexpr (!UnitScale && !FullTile) {
+            if constexpr (!UnitScale && !FullTile && !RoundScoresBF16) {
                 const float scale = ScalarBufferLoad::load(
                     ScalarBufferLoad::make_descriptor(p.kv_scale + n0),
                     nc < vn ? uint32_t(nc) * 4 : ScalarBufferLoad::kOOBOffset);
@@ -198,6 +222,10 @@ __global__ __launch_bounds__(256) void mqa_m16(MqaFp8Params p) {
             }
         }
     }
+}
+
+Kernel mqa_select_m16_bf16_scores() {
+    return mqa_m16<128, true, false, false, false, false, true>;
 }
 
 Kernel mqa_select_m16(const MqaFp8Params &p, int bn) {

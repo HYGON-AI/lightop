@@ -51,3 +51,13 @@ torch::optional<torch::Tensor> mqa_logits_bf16(
     const torch::optional<torch::Tensor> &kv_scale, bool clean_logits,
     const torch::optional<torch::Tensor> &out);
 } // namespace lightop::mqa_bf16
+
+namespace lightop::mqa_fp8_h32 {
+torch::Tensor fp8_mqa_logits_bf16_scores(
+    const at::Tensor& q, const at::Tensor& k, const at::Tensor& weights,
+    const at::Tensor& starts, const at::Tensor& ends, const at::Tensor& scales);
+
+torch::Tensor fp8_paged_mqa_logits_ps16(
+    const at::Tensor& q, const at::Tensor& cache, const at::Tensor& weights,
+    const at::Tensor& lengths, const at::Tensor& table, int64_t columns);
+} // namespace lightop::mqa_fp8_h32
