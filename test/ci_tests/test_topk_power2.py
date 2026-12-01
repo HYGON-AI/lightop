@@ -250,7 +250,7 @@ def test_topk_power2_binding_supports_both_index_dtypes(
 
 
 @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
-@pytest.mark.parametrize("dim", [31, 64, 65536])
+@pytest.mark.parametrize("dim", [31, 64, 65, 128, 65536])
 def test_topk_power2_binding_k8_non_finite(
     index_dtype: torch.dtype, dim: int
 ) -> None:

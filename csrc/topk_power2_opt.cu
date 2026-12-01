@@ -998,6 +998,67 @@ __global__ void topk_short_row_kernel(
         indices[offset] = static_cast<index_t>(index);
     }
 }
+
+template <typename T>
+__device__ __forceinline__ bool topk_short_above(T a, int ai, T b, int bi) {
+    return topk_above(a, ai, b, bi)
+        || (!topk_above(b, bi, a, ai) && ai < bi);
+}
+
+template <typename T>
+__device__ __forceinline__ void topk_short_exchange(T& value, int& index,
+                                                    int stride, bool keep_larger) {
+    const T peer = __shfl_xor(value, stride, WARP_SIZE);
+    const int peer_index = __shfl_xor(index, stride, WARP_SIZE);
+    if (topk_short_above(peer, peer_index, value, index) == keep_larger) {
+        value = peer;
+        index = peer_index;
+    }
+}
+
+// Sort two 64-element halves in opposite directions. The larger element
+// of each cross-half pair leaves a bitonic sequence containing the top 64.
+template <typename scalar_t, typename index_t>
+__global__ void topk_two_half_kernel(
+    const scalar_t* src, scalar_t* values, index_t* indices,
+    int batch, int dim, int k)
+{
+    using cmp_t = typename CmpType<scalar_t>::type;
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int row = blockIdx.x * WARPS_PER_BLOCK + threadIdx.x / WARP_SIZE;
+    if (row >= batch) return;
+
+    const scalar_t* row_src = src + static_cast<int64_t>(row) * dim;
+    int first_index = lane;
+    int second_index = lane + WARP_SIZE < dim ? lane + WARP_SIZE : -1;
+    cmp_t first = static_cast<cmp_t>(row_src[first_index]);
+    cmp_t second = second_index >= 0
+        ? static_cast<cmp_t>(row_src[second_index]) : neg_inf<cmp_t>();
+
+    #pragma unroll
+    for (int size = 2; size <= WARP_SIZE; size *= 2) {
+        #pragma unroll
+        for (int stride = size / 2; stride > 0; stride /= 2) {
+            const bool keep_larger = ((lane & size) == 0) == ((lane & stride) == 0);
+            topk_short_exchange(first, first_index, stride, keep_larger);
+            topk_short_exchange(second, second_index, stride, !keep_larger);
+        }
+    }
+    if (topk_short_above(second, second_index, first, first_index)) {
+        first = second;
+        first_index = second_index;
+    }
+    #pragma unroll
+    for (int stride = WARP_SIZE / 2; stride > 0; stride /= 2) {
+        topk_short_exchange(first, first_index, stride, (lane & stride) == 0);
+    }
+    if (lane < k) {
+        const int64_t offset = static_cast<int64_t>(row) * k + lane;
+        values[offset] = static_cast<scalar_t>(first);
+        indices[offset] = static_cast<index_t>(first_index);
+    }
+}
+
 #endif
 
 template <typename scalar_t, typename index_t>
@@ -1014,6 +1075,11 @@ void launch_topk_kernel(
     int num_blocks_4warp = (batch_size + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK;
 
 #ifdef USE_ROCM
+    if (k == 8 && dim_size > 64 && dim_size <= 128) {
+        topk_two_half_kernel<scalar_t, index_t><<<num_blocks_4warp, BLOCK_SIZE, 0, stream>>>(
+            src, value, indice, batch_size, dim_size, k);
+        return;
+    }
     if ((k == 4 || k == 8) && dim_size <= 64) {
         const int rows_per_block = dim_size <= 32 ? BLOCK_SIZE / 32 : BLOCK_SIZE / 64;
         const int blocks = (batch_size - 1) / rows_per_block + 1;
