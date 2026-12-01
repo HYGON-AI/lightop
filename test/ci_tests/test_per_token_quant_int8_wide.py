@@ -126,3 +126,58 @@ def test_segments_selected_and_original_fallback(monkeypatch):
     x=torch.randn((56,6144),device="cuda",dtype=torch.bfloat16)
     assert_same(api.per_token_quant_int8(x),baseline(x))
     assert len(calls)==3
+
+
+@pytest.mark.parametrize("num_rows", [0, 7, 512, 4096])
+@pytest.mark.parametrize("id_dtype", [torch.int32, torch.int64])
+def test_moe_quant_staging(num_rows, id_dtype):
+    x = torch.randn((num_rows, 4096), device="cuda", dtype=torch.bfloat16)
+    ids = torch.randint(-1, 512, (num_rows, 6), device="cuda", dtype=id_dtype)
+    weights = torch.rand((num_rows, 6), device="cuda")
+    capacity = num_rows + 2
+    out = torch.full((capacity, 4096), 71, dtype=torch.int8, device="cuda")
+    scales = torch.full((capacity,), 71.0, device="cuda")
+    out_ids = torch.full((capacity, 6), 71, dtype=torch.int64, device="cuda")
+    out_weights = torch.full((capacity, 6), 71.0, device="cuda")
+    if num_rows:
+        x[0].zero_()
+    assert api.try_stage_moe_int8_out(x, ids, weights, out, scales, out_ids, out_weights)
+    if num_rows:
+        q, s = baseline(x)
+        assert torch.equal(q, out[:num_rows])
+        assert torch.equal(s.view(torch.int32).flatten(), scales[:num_rows].view(torch.int32))
+        assert torch.equal(ids.long(), out_ids[:num_rows])
+        assert torch.equal(weights.view(torch.int32), out_weights[:num_rows].view(torch.int32))
+    for tensor in (out, scales, out_ids, out_weights):
+        assert (tensor[num_rows:] == 71).all()
+    assert not api.try_stage_moe_int8_out(
+        x, ids, weights, out, scales, out_ids, out_ids.view(torch.float32)
+    )
+
+
+@pytest.mark.parametrize("width", [1792, 2048, 4096, 14336])
+def test_native_per_token_int8_wide_matches_reference(width):
+    import torch
+    from lightop import op
+    from lightop._lmslim_native.layers.gemm.int8_utils import per_token_quant_int8
+
+    if (not torch.cuda.is_available() or torch.version.hip is None
+            or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx936"):
+        pytest.skip("requires gfx936")
+    assert op.per_token_quant_int8_out_supports_wide_bf16
+    x = torch.randn(17, width, device="cuda", dtype=torch.bfloat16)
+    x[0].zero_()
+    x[1, 0] = float("nan")
+    x[2, 0] = float("inf")
+    x[3].fill_(1.5)
+    x[3, :4] = torch.tensor([127, 2.5, -2.5, -1.5], device=x.device)
+    x[4].mul_(1.0e-13)
+    expected = per_token_quant_int8(x)
+    default = api.per_token_quant_int8(x)
+    assert torch.equal(default[0], expected[0])
+    assert torch.equal(default[1].view(torch.int32), expected[1].view(torch.int32))
+    actual = api.per_token_quant_int8(x, use_native=True)
+    assert torch.equal(expected[0], actual[0])
+    assert torch.equal(expected[1].view(torch.int32), actual[1].view(torch.int32))
+    values, scales = api.per_token_quant_int8(x[:0], use_native=True)
+    assert values.shape == (0, width) and scales.shape == (0, 1)

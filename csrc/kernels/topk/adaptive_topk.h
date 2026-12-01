@@ -172,8 +172,8 @@ __device__ void sample_select(const uint32_t (&samples)[Items],
 
 // Full-width fallback or exact refinement of a certified, bounded candidate set.
 // When selecting_id, select the smallest logical IDs among equal-score ties.
-template <bool Cached, bool SelectingID, int K>
-__device__ uint32_t refine(const float* input, int n, Shared<K>& s,
+template <bool Cached, bool SelectingID, int K, typename Row>
+__device__ uint32_t refine(Row input, int n, Shared<K>& s,
                           int rank, uint32_t score_boundary = 0) {
   const int tid = threadIdx.x;
   if (tid == 0) { s.prefix = 0; s.mask = 0; s.rank = rank; }
@@ -223,8 +223,8 @@ __device__ uint32_t refine(const float* input, int n, Shared<K>& s,
   return result;
 }
 
-template <bool Cached, int K, bool ReturnPositions = false>
-__device__ void exact_select(const float* input, int n, Shared<K>& s,
+template <bool Cached, int K, bool ReturnPositions = false, typename Row>
+__device__ void exact_select(Row input, int n, Shared<K>& s,
                              int requested = K, int output_offset = 0) {
   const int tid = threadIdx.x;
   const uint32_t boundary = refine<Cached, false>(input, n, s, requested);
@@ -264,8 +264,8 @@ __device__ __forceinline__ int coarse_bin(float value) {
 // Continue an oversized coarse bucket without restarting selection over all
 // FP32 bits. Elements above the original bucket are already in selected[].
 // Uncompacted rounds still read the row, but only the unresolved range votes.
-template <int K>
-__device__ void range_select(const float* input, int n, Shared<K>& s,
+template <int K, typename Row>
+__device__ void range_select(Row input, int n, Shared<K>& s,
                              uint32_t low, uint32_t high, int remaining) {
   const int tid = threadIdx.x;
   const uint32_t original_high = high;
@@ -360,8 +360,8 @@ __device__ void range_select(const float* input, int n, Shared<K>& s,
 // Conventional exact path for shorter rows and rejected sampled proposals.
 // The coarse FP16 conversion is only a monotone partition of non-NaN inputs;
 // winners within the boundary bucket are always refined with full FP32 keys.
-template <int K>
-__device__ void coarse_select(const float* input, int n, Shared<K>& s) {
+template <int K, typename Row>
+__device__ void coarse_select(Row input, int n, Shared<K>& s) {
   constexpr int Capacity = 2*K;
   const int tid = threadIdx.x;
   if (tid < 256) s.hist[tid] = 0;
@@ -463,9 +463,20 @@ __device__ void coarse_select(const float* input, int n, Shared<K>& s) {
   return;
 }
 
+struct LogicalTop256Row {
+  const float* scores;
+
+  __device__ float operator[](int index) const {
+    if (index < 256) return -__builtin_inff();
+    const float score = scores[index - 256];
+    return (__float_as_uint(score) & 0x7fffffffU) == 0 ? 0.0f : score;
+  }
+};
+
 } // namespace adaptive_topk_detail
 
-template <int K, bool PhysicalPages = false, bool SortSelected = false, bool SuppliedCandidates = false>
+template <int K, bool PhysicalPages = false, bool SortSelected = false, bool SuppliedCandidates = false,
+          bool LogicalTop256 = false>
 __global__ __launch_bounds__(adaptive_topk_detail::Threads)
 void adaptive_topk_kernel(const float* scores, int64_t score_stride, int width,
             const int* lengths, const int* starts, const int* pages,
@@ -474,9 +485,10 @@ void adaptive_topk_kernel(const float* scores, int64_t score_stride, int width,
             uint32_t page_bits = 0, const int* offsets = nullptr,
             float* sorted_values = nullptr, float* next_thresholds = nullptr,
             const uint32_t* supplied_keys = nullptr, const int* supplied_ids = nullptr,
-            const int* supplied_counts = nullptr) {
+            const int* supplied_counts = nullptr, int64_t* logical_ids = nullptr,
+            bool order_logical_ids = false) {
   using namespace adaptive_topk_detail;
-  static_assert(K == 512 || K == 1024 || K == 2048);
+  static_assert(K == 256 || K == 512 || K == 1024 || K == 2048);
   constexpr int Capacity = 2*K;
   __shared__ SelectionStorage<K, SortSelected> storage;
   Shared<K>& s = storage.selection;
@@ -489,16 +501,26 @@ void adaptive_topk_kernel(const float* scores, int64_t score_stride, int width,
                                  static_cast<int64_t>(page_width) << page_bits);
     n = static_cast<int>(::max(int64_t{0}, ::min(static_cast<int64_t>(n), capacity)));
   }
-  const float* input = scores + row * score_stride + start;
+  const auto input = [&] {
+    if constexpr (LogicalTop256)
+      return LogicalTop256Row{scores + row * score_stride};
+    else
+      return scores + row * score_stride + start;
+  }();
   if (start < 0 || n < 0 || start > width || n > width - start) {
     for (int i = tid; i < K; i += Threads) {
       if (raw) raw[row*K+i] = -1;
-      mapped[row*K+i] = -1;
+      if constexpr (LogicalTop256) logical_ids[row*K+i] = -1;
+      else mapped[row*K+i] = -1;
       if constexpr (SortSelected) if (sorted_values) sorted_values[row*K+i] = -__builtin_inff();
     }
     if (tid == 0 && stats) stats[row*4] = -1;
     if constexpr (SortSelected) if (tid == 0 && next_thresholds) next_thresholds[row] = -__builtin_inff();
     return;
+  }
+  if constexpr (LogicalTop256) {
+    static_assert(K == 256 && !SortSelected && !PhysicalPages && !SuppliedCandidates);
+    n += K;
   }
   if (tid == 0) { s.route = 0; s.count = 0; s.equal = 0; }
   __syncthreads();
@@ -609,6 +631,27 @@ void adaptive_topk_kernel(const float* scores, int64_t score_stride, int width,
     }
     // The selected set and tie policy are exact; output order is unspecified.
     __syncthreads();
+  }
+  if constexpr (LogicalTop256) {
+    if (order_logical_ids) {
+      if (tid < 64) {
+        using Sort = hipcub::WarpMergeSort<int, 4, 64>;
+        __shared__ typename Sort::TempStorage order_storage;
+        int ids[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const int selected = s.selected[4 * tid + i];
+          ids[i] = selected >= K && selected < n ? selected - K : -1;
+        }
+        Sort(order_storage).Sort(ids, rocprim::less<int>{});
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) logical_ids[row * K + 4 * tid + i] = ids[i];
+      }
+    } else if (tid < K) {
+      const int index = s.selected[tid];
+      logical_ids[row*K+tid] = index >= K && index < n ? index - K : -1;
+    }
+    return;
   }
   if constexpr (SortSelected) {
     static_assert(!PhysicalPages && K == 2048);
