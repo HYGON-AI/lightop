@@ -14,6 +14,7 @@ from .config_smooth_gemm import (
 )
 from .config_deepgemm import gemm_w8a8_deepgemm_masked_config
 from .config import get_awq_w4a16_gemm_marlin_config
+from .config_paged_mqa import select_grouped_int8_paged_mqa_schedule
 
 
 _int8_blaslt_scaled_mm = getattr(
@@ -1053,6 +1054,49 @@ def paged_mqa_logits(
         clean_logits,
         is_prefill)
     return logits
+
+
+@functools.lru_cache(maxsize=1)
+def _get_grouped_int8_paged_mqa_kernel():
+    # Version 3 owns layout eligibility and native fallback in one C++ call.
+    if getattr(op, "PAGED_MQA_GROUPED_INT8_VERSION", 0) < 3:
+        return None
+    return getattr(op, "paged_mqa_logits_grouped_int8", None)
+
+
+def paged_mqa_logits_grouped_int8(
+        q: torch.Tensor,
+        fused_kv_cache: torch.Tensor,
+        weights: torch.Tensor,
+        context_lens: torch.Tensor,
+        block_table: torch.Tensor,
+        max_context_len: int,
+        *,
+        rows_per_request: int) -> torch.Tensor:
+    """Reuse request-local KV with measured overrides and a generic schedule.
+
+    Python selects request geometry; C++ checks device/layout eligibility once
+    and falls back to native paged MQA when the specialization does not fit.
+    The grouped reduction is opt-in and is not bit-exact to native.
+    """
+    kernel = _get_grouped_int8_paged_mqa_kernel()
+    rows = q.shape[0] if q.ndim == 4 else 0
+    if (kernel is not None and q.is_cuda and q.dtype == torch.int8
+            and isinstance(rows_per_request, int)
+            and not isinstance(rows_per_request, bool)
+            and rows_per_request > 1 and rows > 0
+            and rows % rows_per_request == 0
+            and 65536 <= max_context_len <= 1048576):
+        schedule = select_grouped_int8_paged_mqa_schedule(
+            rows_per_request, rows // rows_per_request)
+        if schedule is not None:
+            return kernel(
+                q, fused_kv_cache, weights, context_lens, block_table,
+                max_context_len, schedule.persistent_ctas, schedule.waves,
+                schedule.tiles, rows_per_request)
+    return paged_mqa_logits(
+        q, fused_kv_cache, weights, context_lens, block_table,
+        None, max_context_len, clean_logits=True)
 
 
 def page_mqa_logits_sparse_mask(

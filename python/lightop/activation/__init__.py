@@ -56,7 +56,6 @@ def __getattr__(name):
 __all__ = [
     "fused_clamp_smooth",
     "swiglu_oai_fp8_quant_contiguous",
-
     "AddDropout",
     "DropPath",
     "fuse_silu_and_mul",
@@ -95,12 +94,14 @@ __all__ = [
 
 from .swiglu_oai_int8_quant import (
     swiglu_oai_int8_quant_contiguous,
+    swiglu_oai_int8_quant_transposed,
     swiglu_oai_int8_quant_masked,
     swiglu_oai_int8_quant_masked_flat,
 )
 
 __all__ += [
     "swiglu_oai_int8_quant_contiguous",
+    "swiglu_oai_int8_quant_transposed",
     "swiglu_oai_int8_quant_masked",
     "swiglu_oai_int8_quant_masked_flat",
 ]
