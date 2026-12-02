@@ -321,7 +321,9 @@ torch::Tensor gather_opt(
     const int dst_batch_size = static_cast<int>(dst.size(0));
     const int dim_size = static_cast<int>(dst.size(1));
 
-    if (src.scalar_type() == at::ScalarType::Double) {
+    if (src.scalar_type() == at::ScalarType::Double ||
+        src.size(1) != dst.size(1) ||
+        index.size(1) != dst.size(1)) {
         const auto gather_index = special
             ? index.narrow(1, 0, 1).expand(dst.sizes())
             : index;

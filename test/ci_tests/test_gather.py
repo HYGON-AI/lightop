@@ -92,6 +92,22 @@ def test_gather_float64(width: int, special: bool) -> None:
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("special", [False, True])
+def test_gather_narrower_dst_width(dtype: torch.dtype, special: bool) -> None:
+    """When dst/index width < src width, row stride must come from src.size(1)."""
+    src = torch.arange(16, device="cuda", dtype=dtype).view(2, 8)
+    if special:
+        index = torch.tensor([[1]], device="cuda", dtype=torch.int64).expand(1, 4).contiguous()
+    else:
+        index = torch.ones((1, 4), device="cuda", dtype=torch.int64)
+    dst = torch.empty((1, 4), device="cuda", dtype=dtype)
+    expected = torch.gather(src, 0, index)
+    actual = gather(dst, index, src, special=special)
+    assert actual is dst
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 if __name__ == "__main__":
     test_gather()
     print("All gather checks passed.")
