@@ -1,6 +1,6 @@
 ---
 name: lightop-kernel-agent-loop
-description: 在 HCU/ROCm 上新增或优化 LightOp 算子：恢复语义与工作负载契约，依据 HIP 性能证据选择优化方法，完成实现、构建、正确性、基准测量、ISA 核验和消融归因。
+description: 在 HCU/ROCm 上新增或优化 LightOp 算子，或按模型配置、显式 MoE GEMM size 做分块选优：恢复工作负载契约，完成实现、构建、正确性、性能验证及故障回退。
 ---
 
 # LightOp 算子智能体闭环
@@ -26,6 +26,12 @@ description: 在 HCU/ROCm 上新增或优化 LightOp 算子：恢复语义与工
 7. 更新 `.lightop-kernel-agent/` 状态；达到目标并完成回归才报告达标。预算耗尽、证据不足或平台期按详细规则停止并报告当前最佳及未达标项。
 
 ## 配套知识与性能分析
+
+### MoE size 训练 / tuning
+
+用户要求 MoE size 训练、W8A8/Marlin 分块选优，或提供模型路径、MoE GEMM size 时，先读 [MoE size 选优流程](references/moe-size-tuning.md)。这里的“训练”指离线 kernel 配置搜索。模型路径模式直接读取本地 `config.json`，恢复 MoE 字段和实际 TP/EP 分片；显式 size 模式按用户给定的两阶段形状执行，不要求模型权重。先核对脚本实际输入、量化/layout 和候选约束，再测量；VM fault 后退出故障进程，检查设备状态，在独立健康进程中验证已有通用实现，不把故障配置写入最终表。
+
+### 知识检索与 profiler
 
 研究使用内置 [lightop-kernel-knowledge](assets/lightop-kernel-knowledge/instructions.md)，性能分析使用 [hcu-profiler-report](assets/hcu-profiler-report/instructions.md)。两者包含查询、分析必需的脚本和离线来源索引；命令相对于各自目录运行。知识查询需要 Python 3.10+、PyYAML 6+；设备采样工具使用目标环境的 DTK。索引直接读取随仓库提供的 `index.jsonl`，不解压、不写入用户缓存；证据缓存默认位于 `~/.cache/lightop-kernel-agent/`，也遵循 `XDG_CACHE_HOME`。查询默认离线，只有显式获取尚未缓存的证据才访问网络，详见[语料与缓存说明](assets/lightop-kernel-knowledge/references/corpus-packaging.md)。抓取、重建索引和批量仓库维护工具保留在 hcu-infer-pilot。
 
