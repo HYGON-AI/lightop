@@ -24,26 +24,28 @@ __global__ void gather_kernel_general(
     constexpr int kElementsPerVec = sizeof(scalar_t) == 4 ? 4 : 8;
     int col_start = vec_col * kElementsPerVec;
     if (row < dst_batch_size && col_start < dim_size - kElementsPerVec + 1) {
+        const int64_t dim64 = static_cast<int64_t>(dim_size);
+        const int64_t row_off = static_cast<int64_t>(row) * dim64 + col_start;
         const longlong2* idx_vec_ptr = reinterpret_cast<const longlong2*>(
-            __builtin_assume_aligned(&index[row * dim_size + col_start], 16));
+            __builtin_assume_aligned(&index[row_off], 16));
         longlong2 idx_vec[4];
         #pragma unroll
         for (int i = 0; i < kElementsPerVec / 2; ++i) idx_vec[i] = idx_vec_ptr[i];
         float4 out_vec; scalar_t* out_ptr = reinterpret_cast<scalar_t*>(&out_vec);
         if constexpr (sizeof(scalar_t) == 4) {
-            int idx0 = idx_vec[0].x, idx1 = idx_vec[0].y, idx2 = idx_vec[1].x, idx3 = idx_vec[1].y;
-            out_ptr[0] = src[idx0*dim_size+col_start]; out_ptr[1] = src[idx1*dim_size+col_start+1];
-            out_ptr[2] = src[idx2*dim_size+col_start+2]; out_ptr[3] = src[idx3*dim_size+col_start+3];
+            int64_t idx0 = idx_vec[0].x, idx1 = idx_vec[0].y, idx2 = idx_vec[1].x, idx3 = idx_vec[1].y;
+            out_ptr[0] = src[idx0 * dim64 + col_start]; out_ptr[1] = src[idx1 * dim64 + col_start + 1];
+            out_ptr[2] = src[idx2 * dim64 + col_start + 2]; out_ptr[3] = src[idx3 * dim64 + col_start + 3];
         } else {
-            int idx0=idx_vec[0].x, idx1=idx_vec[0].y, idx2=idx_vec[1].x, idx3=idx_vec[1].y;
-            int idx4=idx_vec[2].x, idx5=idx_vec[2].y, idx6=idx_vec[3].x, idx7=idx_vec[3].y;
-            out_ptr[0]=src[idx0*dim_size+col_start]; out_ptr[1]=src[idx1*dim_size+col_start+1];
-            out_ptr[2]=src[idx2*dim_size+col_start+2]; out_ptr[3]=src[idx3*dim_size+col_start+3];
-            out_ptr[4]=src[idx4*dim_size+col_start+4]; out_ptr[5]=src[idx5*dim_size+col_start+5];
-            out_ptr[6]=src[idx6*dim_size+col_start+6]; out_ptr[7]=src[idx7*dim_size+col_start+7];
+            int64_t idx0 = idx_vec[0].x, idx1 = idx_vec[0].y, idx2 = idx_vec[1].x, idx3 = idx_vec[1].y;
+            int64_t idx4 = idx_vec[2].x, idx5 = idx_vec[2].y, idx6 = idx_vec[3].x, idx7 = idx_vec[3].y;
+            out_ptr[0] = src[idx0 * dim64 + col_start]; out_ptr[1] = src[idx1 * dim64 + col_start + 1];
+            out_ptr[2] = src[idx2 * dim64 + col_start + 2]; out_ptr[3] = src[idx3 * dim64 + col_start + 3];
+            out_ptr[4] = src[idx4 * dim64 + col_start + 4]; out_ptr[5] = src[idx5 * dim64 + col_start + 5];
+            out_ptr[6] = src[idx6 * dim64 + col_start + 6]; out_ptr[7] = src[idx7 * dim64 + col_start + 7];
         }
         float4* dst_vec_ptr = reinterpret_cast<float4*>(
-            __builtin_assume_aligned(&dst[row * dim_size + col_start], 16));
+            __builtin_assume_aligned(&dst[row_off], 16));
         *dst_vec_ptr = out_vec;
     }
 }
@@ -308,6 +310,14 @@ torch::Tensor gather_opt(
     torch::Tensor& src,
     bool special
 ) {
+    const at::cuda::OptionalCUDAGuard device_guard(src.device());
+    TORCH_CHECK(src.is_cuda() && dst.is_cuda() && index.is_cuda(),
+                "gather_opt: src, dst, and index must be CUDA/HIP tensors");
+    TORCH_CHECK(dst.device() == src.device() && index.device() == src.device(),
+                "gather_opt: src, dst, and index must live on the same device");
+    TORCH_CHECK(src.is_contiguous() && dst.is_contiguous(),
+                "gather_opt: src and dst must be contiguous");
+
     const int dst_batch_size = static_cast<int>(dst.size(0));
     const int dim_size = static_cast<int>(dst.size(1));
 
@@ -322,6 +332,16 @@ torch::Tensor gather_opt(
     TORCH_CHECK(dim_size % kElementsPerVec == 0,
                 "dim_size must be multiple of ", kElementsPerVec);
     const bool use_special = special || (index.dim() == 2 && index.stride(1) == 0);
+    if (!use_special) {
+        TORCH_CHECK(index.is_contiguous(),
+                    "gather_opt: non-row-uniform index must be contiguous");
+        const bool vec_aligned =
+            (reinterpret_cast<uintptr_t>(index.data_ptr()) % 32 == 0) &&
+            (reinterpret_cast<uintptr_t>(dst.data_ptr()) % 16 == 0);
+        if (!vec_aligned) {
+            return at::gather_out(dst, src, 0, index);
+        }
+    }
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 

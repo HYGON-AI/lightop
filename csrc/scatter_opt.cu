@@ -201,6 +201,8 @@ void scatter_launch(
                 src.data_ptr<scalar_t>(), src_rows, dst_rows, cols);
         }
     } else {
+        TORCH_CHECK(index.is_contiguous(),
+                    "scatter_opt: non-row-uniform index must be contiguous");
         const unsigned int grid_size = static_cast<unsigned int>(
             (total + BLOCK - 1) / BLOCK);
         scatter_kernel_random<scalar_t><<<grid_size, BLOCK, 0, stream>>>(

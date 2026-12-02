@@ -232,6 +232,12 @@ torch::Tensor embedding_opt(
     torch::Tensor& src,
     torch::Tensor& weight) {
 
+    TORCH_CHECK(weight.is_cuda() && src.is_cuda() && dst.is_cuda(),
+                "embedding_opt: weight, index, and dst must be CUDA/HIP tensors");
+    TORCH_CHECK(src.device() == weight.device() && dst.device() == weight.device(),
+                "embedding_opt: weight, index, and dst must live on the same device");
+    TORCH_CHECK(weight.is_contiguous() && src.is_contiguous() && dst.is_contiguous(),
+                "embedding_opt: weight, index, and dst must be contiguous");
     TORCH_CHECK(weight.dim() == 2, "weight must be a 2D tensor");
     TORCH_CHECK(src.dim() == 1 && src.scalar_type() == at::ScalarType::Long,
                 "index (src) must be a 1D int64 tensor");
@@ -247,6 +253,7 @@ torch::Tensor embedding_opt(
 
     if (num_indices == 0) return dst;
 
+    const at::cuda::OptionalCUDAGuard device_guard(weight.device());
     auto scalar_type = weight.scalar_type();
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
