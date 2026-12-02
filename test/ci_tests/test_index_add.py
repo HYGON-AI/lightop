@@ -7,6 +7,7 @@ atol=rtol=1e-1 for half/bfloat16 on CUDA.
 """
 from __future__ import annotations
 
+import pytest
 import torch
 from lightop import index_add
 
@@ -65,6 +66,28 @@ def test_index_add_nmz_shape() -> None:
         actual = index_add(dst, 0, index, src, assume_unique=True)
         atol, rtol = _tol(dtype, device="cuda")
         torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires >= 2 HCUs")
+def test_index_add_rejects_cross_device() -> None:
+    dst = torch.zeros(16, 64, device="cuda:0", dtype=torch.float32)
+    src = torch.ones(8, 64, device="cuda:1", dtype=torch.float32)
+    idx = torch.arange(8, device="cuda:0", dtype=torch.int64)
+    with pytest.raises(RuntimeError, match="same device"):
+        index_add(dst, 0, idx, src, assume_unique=False)
+
+
+def test_index_add_probe_rejects_oob_index() -> None:
+    """Uniqueness probe must bounds-check indices before writing to the bitset."""
+    dst = torch.zeros(2048, 2048, device="cuda", dtype=torch.float32)
+    src = torch.ones(1024, 2048, device="cuda", dtype=torch.float32)
+    idx = torch.arange(1024, device="cuda", dtype=torch.int64)
+    idx[7] = 2048  # OOB (>= dst_batch)
+    with pytest.raises(RuntimeError, match="out of range"):
+        index_add(dst, 0, idx, src, assume_unique=False)
+    idx[7] = -1  # OOB (< 0)
+    with pytest.raises(RuntimeError, match="out of range"):
+        index_add(dst, 0, idx, src, assume_unique=False)
 
 
 if __name__ == "__main__":

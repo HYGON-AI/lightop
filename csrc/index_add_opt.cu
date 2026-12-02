@@ -157,19 +157,25 @@ __global__ __launch_bounds__(256, 4) void index_add_unique_fp32_multirow_kernel(
     }
 }
 
-// Bitset mark: detect duplicate dst indices (atomicOr). Sets *conflict=1 on collision.
+// Bitset mark: detect duplicate dst indices (atomicOr). Sets *conflict=1 on collision,
+// *conflict=2 on out-of-range index without touching bits.
 __global__ void index_add_mark_unique_kernel(const int64_t* __restrict__ index, int64_t src_batch,
-                                             unsigned int* __restrict__ bits, int* __restrict__ conflict) {
+                                             int64_t dst_batch, unsigned int* __restrict__ bits,
+                                             int* __restrict__ conflict) {
     const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= src_batch) {
         return;
     }
     const int64_t dst = index[i];
+    if (dst < 0 || dst >= dst_batch) {
+        atomicExch(conflict, 2);
+        return;
+    }
     const unsigned int mask = 1u << (static_cast<unsigned int>(dst) & 31u);
     unsigned int* word = bits + (dst >> 5);
     const unsigned int old = atomicOr(word, mask);
     if (old & mask) {
-        atomicExch(conflict, 1);
+        atomicCAS(conflict, 0, 1);
     }
 }
 
@@ -962,11 +968,14 @@ static bool probe_indices_unique(torch::Tensor index, int64_t src_batch, int64_t
     const int threads = 256;
     const int blocks = static_cast<int>((src_batch + threads - 1) / threads);
     index_add_mark_unique_kernel<<<blocks, threads, 0, stream>>>(
-        index.data_ptr<int64_t>(), src_batch, reinterpret_cast<unsigned int*>(bits.data_ptr<int32_t>()),
+        index.data_ptr<int64_t>(), src_batch, dst_batch,
+        reinterpret_cast<unsigned int*>(bits.data_ptr<int32_t>()),
         conflict.data_ptr<int32_t>());
     CUDA_CHECK(cudaMemcpyAsync(pinned_conflict, conflict.data_ptr<int32_t>(), sizeof(int32_t),
                              cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
+    TORCH_CHECK(*pinned_conflict != 2,
+                "custom_ops index_add: index out of range [0, dst_batch)");
     return *pinned_conflict == 0;
 }
 
@@ -1060,6 +1069,8 @@ void index_add_opt_impl(torch::Tensor& dst, torch::Tensor index, torch::Tensor s
     TORCH_CHECK(dst.is_cuda(), "custom_ops index_add: dst must be CUDA/HIP");
     TORCH_CHECK(src.is_cuda(), "custom_ops index_add: src must be CUDA/HIP");
     TORCH_CHECK(index.is_cuda(), "custom_ops index_add: index must be CUDA/HIP");
+    TORCH_CHECK(src.device() == dst.device() && index.device() == dst.device(),
+                "custom_ops index_add: dst, src, and index must live on the same device");
     TORCH_CHECK(dst.dim() == 2 && src.dim() == 2, "custom_ops index_add: expected 2D tensors");
     TORCH_CHECK(dst.size(1) == src.size(1), "custom_ops index_add: dim size mismatch");
     TORCH_CHECK(index.dim() == 1 && index.size(0) == src.size(0),

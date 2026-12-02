@@ -34,6 +34,27 @@ def test_reduce_max() -> None:
             assert ok, f"reduce_max dtype={dtype} max_abs={max_abs} idx_match={i_ok}"
 
 
+def test_reduce_max_nan_propagation() -> None:
+    """NaN must win over finite values across both vector and scalar reduction paths."""
+    assert torch.cuda.is_available()
+    for dtype in (torch.float32, torch.float16, torch.bfloat16):
+        # 131 exercises vector + scalar tail; 128 exercises pure vector.
+        for cols in (128, 131):
+            x = torch.randn(4, cols, device="cuda", dtype=dtype)
+            x[0, 0] = float("nan")
+            x[1, cols // 2] = float("nan")
+            x[2, cols - 1] = float("nan")
+            x[3, :] = float("nan")
+            values, indices = reduce_max(x)
+            ref_v, ref_i = torch.max(x, dim=-1)
+            assert torch.isnan(values).all(), f"expected all NaN for dtype={dtype}, cols={cols}"
+            assert torch.isnan(ref_v).all()
+            assert torch.equal(indices, ref_i), (
+                f"reduce_max NaN index mismatch dtype={dtype} cols={cols}: "
+                f"got={indices.tolist()} ref={ref_i.tolist()}"
+            )
+
+
 if __name__ == "__main__":
     test_reduce_max()
     print("All reduce_max checks passed.")

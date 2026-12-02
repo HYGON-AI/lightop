@@ -101,9 +101,19 @@ struct ValIdx
 template <bool IsMax>
 __device__ __forceinline__ ValIdx better(ValIdx a, ValIdx b)
 {
-    const bool a_wins_val = IsMax ? (a.val > b.val) : (a.val < b.val);
-    const bool tie = (a.val == b.val);
-    const bool take_a = a_wins_val || (tie && (a.idx <= b.idx));
+    const bool a_nan = isnan(a.val);
+    const bool b_nan = isnan(b.val);
+    bool take_a;
+    if (a_nan || b_nan)
+    {
+        take_a = a_nan && (!b_nan || a.idx <= b.idx);
+    }
+    else
+    {
+        const bool a_wins_val = IsMax ? (a.val > b.val) : (a.val < b.val);
+        const bool tie = (a.val == b.val);
+        take_a = a_wins_val || (tie && (a.idx <= b.idx));
+    }
     ValIdx out;
     out.val = take_a ? a.val : b.val;
     out.idx = take_a ? a.idx : b.idx;
@@ -113,11 +123,9 @@ __device__ __forceinline__ ValIdx better(ValIdx a, ValIdx b)
 template <bool IsMax>
 __device__ __forceinline__ void update_best(float f, int idx, float& best_val, int& best_idx)
 {
-    const bool better_val = IsMax ? (f > best_val) : (f < best_val);
-    const bool tie = (f == best_val) && (idx < best_idx);
-    const bool take = better_val || tie;
-    best_val = take ? f : best_val;
-    best_idx = take ? idx : best_idx;
+    const ValIdx merged = better<IsMax>(ValIdx{f, idx}, ValIdx{best_val, best_idx});
+    best_val = merged.val;
+    best_idx = merged.idx;
 }
 
 template <bool IsMax>

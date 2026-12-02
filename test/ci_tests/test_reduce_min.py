@@ -34,6 +34,26 @@ def test_reduce_min() -> None:
             assert ok, f"reduce_min dtype={dtype} max_abs={max_abs} idx_match={i_ok}"
 
 
+def test_reduce_min_nan_propagation() -> None:
+    """NaN must win over finite values across both vector and scalar reduction paths."""
+    assert torch.cuda.is_available()
+    for dtype in (torch.float32, torch.float16, torch.bfloat16):
+        for cols in (128, 131):
+            x = torch.randn(4, cols, device="cuda", dtype=dtype)
+            x[0, 0] = float("nan")
+            x[1, cols // 2] = float("nan")
+            x[2, cols - 1] = float("nan")
+            x[3, :] = float("nan")
+            values, indices = reduce_min(x)
+            ref_v, ref_i = torch.min(x, dim=-1)
+            assert torch.isnan(values).all(), f"expected all NaN for dtype={dtype}, cols={cols}"
+            assert torch.isnan(ref_v).all()
+            assert torch.equal(indices, ref_i), (
+                f"reduce_min NaN index mismatch dtype={dtype} cols={cols}: "
+                f"got={indices.tolist()} ref={ref_i.tolist()}"
+            )
+
+
 if __name__ == "__main__":
     test_reduce_min()
     print("All reduce_min checks passed.")
