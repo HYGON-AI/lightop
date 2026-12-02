@@ -442,6 +442,18 @@ Tensor fused_bmm(torch::Tensor x, torch::Tensor w, torch::Tensor output, torch::
 Tensor sum_opt(const Tensor& x,int dim);
 Tensor mean_opt(const Tensor& x,int dim);
 std::tuple<Tensor,Tensor> topk_opt(const Tensor& x,int k,int dim,bool sorted);
+Tensor tensor_embedding(Tensor& dst, const Tensor& index, const Tensor& weight);
+Tensor tensor_gather_rows_out(Tensor& dst, const Tensor& index, const Tensor& src);
+Tensor tensor_index_select(const Tensor& input, int64_t dim, const Tensor& index,
+                           const std::optional<Tensor>& out, bool assume_valid);
+Tensor activation_silu(const Tensor& input, const std::optional<Tensor>& out);
+Tensor activation_gelu(const Tensor& input, c10::string_view approximate, const std::optional<Tensor>& out);
+bool try_index_add_unique_gfx936(Tensor& dst, const Tensor& index, const Tensor& src);
+std::tuple<Tensor, Tensor> try_reduce_minmax_gfx936(const Tensor& input, bool max,
+    const std::optional<Tensor>& values_out, const std::optional<Tensor>& indices_out);
+Tensor tensor_scatter_rows(Tensor& dst, const Tensor& index, const Tensor& src);
+Tensor tensor_log(const Tensor& input, const std::optional<Tensor>& out);
+bool try_topk_k16_out(const Tensor& input, Tensor& values, Tensor& indices);
 Tensor gemm_opt(const Tensor& x,const Tensor& y, c10::optional<at::ScalarType> out_dtype);
 Tensor gemm_w4_a16(const Tensor& x,const Tensor& y,const Tensor& scale_m,const Tensor& zero_m);
 void gemm_awq_w4a16(Tensor& ret,const Tensor& x,const Tensor& y,const Tensor& scales_zeros,int num_n_warps, int num_k_warps, int n_per_warp,int k_per_warp,int splitk,bool use_marlin);
@@ -1471,6 +1483,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("sum_opt", &at::native::sum_opt, "sum_opt");
   m.def("mean_opt", &at::native::mean_opt, "mean_opt");
   m.def("topk_opt", &at::native::topk_opt, "topk_opt");
+  m.def("tensor_embedding", &at::native::tensor_embedding, "Look up preallocated embedding rows");
+  m.def("tensor_gather_rows_out", &at::native::tensor_gather_rows_out, "Gather into preallocated rows");
+  m.def("tensor_index_select", &at::native::tensor_index_select, "Index select with a gfx936 row path");
+  m.def("activation_silu", &at::native::activation_silu, "Elementwise SiLU");
+  m.def("activation_gelu", &at::native::activation_gelu, "Elementwise GELU");
+  m.def("try_index_add_unique_gfx936", &at::native::try_index_add_unique_gfx936, "Try in-place unique row addition");
+  m.def("try_reduce_minmax_gfx936", &at::native::try_reduce_minmax_gfx936, "Try native row extrema on gfx936");
+  m.def("tensor_scatter_rows", &at::native::tensor_scatter_rows, "Scatter complete tensor rows in place");
+  m.def("tensor_log", &at::native::tensor_log, "Natural logarithm with a BF16 path on gfx936");
+  m.def("try_topk_k16_out", &at::native::try_topk_k16_out, "Try native Top-K into preallocated outputs");
   m.def("gemm_opt", &at::native::gemm_opt, "gemm_opt",
         pybind11::arg("x"), pybind11::arg("weight"), pybind11::arg("out_dtype") = pybind11::none());
   m.def("gemm_w4_a16", &at::native::gemm_w4_a16, "gemm_w4_a16");
