@@ -1,6 +1,6 @@
 ---
 name: lightop-kernel-agent-loop
-description: 在 HCU/ROCm 上新增或优化 LightOp 算子，或按模型配置、显式 MoE GEMM size 做分块选优：恢复工作负载契约，完成实现、构建、正确性、性能验证及故障回退。也适用于 hipBLASLt GEMM 调优和按 GPU 架构及 CU 数维护 LightOp 配置。
+description: 在 HCU/ROCm 上新增或优化 LightOp 算子，或按模型配置、显式 MoE GEMM size 做分块选优：恢复工作负载契约，完成实现、构建、正确性、性能验证及故障回退。也适用于从 prof 定位 LMSlimQuant 的 hipBLASLt 热点、推导每个 rank 的 GEMM 形状和维护架构调优表。
 ---
 
 # LightOp 算子智能体闭环
@@ -17,7 +17,7 @@ description: 在 HCU/ROCm 上新增或优化 LightOp 算子，或按模型配置
 
 ## 库 GEMM 调优
 
-遇到 LightOp 调用的 BLAS GEMM，按[按架构选优与维护 CSV](references/blas-gemm-tuning.md)实测。先在实际运行设备上确认 gfx 和 CU 数，再按调用契约比较库解及可用的 LightOp 基线。将通过精度和计时验证的 LightOp hipBLASLt 或 ASM 配置写到 `configs/GEMM_Tunning/<架构名>_gemm.csv`。rocBLAS 原生 override CSV 放在使用它的服务启动脚本目录，由该脚本直接设置 `ROCBLAS_TENSILE_GEMM_OVERRIDE_PATH`。
+从模型 prof 调优 LightOp 的 BLAS GEMM 时，按[热点归因与 rank 形状核验](references/blas-gemm-tuning.md#2-从模型-prof-定位并还原-gemm)关联 GPU kernel 和实际库调用，用模型配置、该层的分片及当前步的行数推导 M/N/K。核对实参后，再按设备 gfx 和 CU 数比较库解及 LightOp 基线。将通过精度和计时验证的 LightOp hipBLASLt 或 ASM 配置写到 `configs/GEMM_Tunning/<架构名>_gemm.csv`。rocBLAS 原生 override CSV 放在使用它的服务启动脚本目录，由该脚本直接设置 `ROCBLAS_TENSILE_GEMM_OVERRIDE_PATH`。
 
 ## 必须执行的优化规则
 

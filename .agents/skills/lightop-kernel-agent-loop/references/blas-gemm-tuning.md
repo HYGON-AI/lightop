@@ -18,11 +18,42 @@ PY
 
 保留完整 arch 字符串、CU 数、DTK/驱动版本、LightOp 扩展路径，以及进程实际加载的 BLAS 库与构建版本或哈希。可用进程的 `/proc/<pid>/maps` 核对路径。匹配版 bench 的 `--help`、头文件和库决定可用的算法枚举与日志选项。同一 gfx 的不同 CU 数或不同库构建需要分别核验。
 
-## 2. 从调用现场恢复问题
+## 2. 从模型 prof 定位并还原 GEMM
 
-- 用目标模型和目标阶段已有的 trace、BLAS 日志或张量调用点提取热形状，记录每步次数与耗时。结合 Python wrapper、原生调用、实际 kernel 确认计算归属。只凭 kernel 名不能区分预编译 ASM、hipBLASLt 与 rocBLAS。
-- 表中 M/N/K 采用调用方约定，另记它们在 BLAS 描述符中对应的维度。行主序输出用列主序表示时可能交换 M/N 或 A/B。核对 A/B/C/D dtype、计算类型、transpose、leading dimensions、batch/stride、alpha/beta、缩放粒度、bias/epilogue、workspace 和 graph/eager。推测解码要取每个 rank 的实际 verify 行数，prefill 要取 chunk 与并行切分后的实际行数。
-- 优先覆盖真实高频形状。M 很多时可按同一算子族测幂次点、真实高频点及边界，再用邻近点提出候选。只有在目标 M 上验证支持、精度和时延的候选，才可作为该 M 的胜者入表。
+### 在目标 rank 和阶段找热点
+
+先选代表性 worker、阶段和稳定的几个 step，按 GPU kernel 的累计耗时排序，同时看调用次数和单次耗时。对 Kineto/Chrome 的每个 worker trace 可运行：
+
+```bash
+python3 "$SKILL/scripts/profile_gemm_hotspots.py" "$TRACE"
+python3 "$SKILL/scripts/profile_gemm_hotspots.py" --step "$GPU_STEP_REGEX" --kernel "$KERNEL_REGEX" "$TRACE"
+```
+
+输出逐文件、逐设备分组，包含调用次数、累计和平均微秒，以及可回查的 GPU 时间戳、track 和 correlation。第一次可看全部 kernel，再用实际出现的名称筛选。指定 `--step` 时只统计同 GPU track 上完整落在匹配标记内的 kernel。跨流工作按 launch/flow 另行关联。只有 CPU 标记的 trace 应沿 CPU→GPU 的关联定位，无标记的 graph replay 可用下述回放。多流、多 rank 的 kernel 时间可能重叠，计算关键路径时查看时间线。
+
+### 确认调用来自哪个库
+
+1. 从一个实际 GPU 事件沿同进程的 correlation/flow 回查 HIP launch，再沿 CPU operator、模块范围或调用栈定位框架 wrapper。结合部署版本的 pybind 注册、原生调用点和实际加载的扩展确认后端。以现有 W8A8 为例，LightOp 的 `gemm_w8a8_smooth` 与框架量化 wrapper 都可能直接进入 `_lmslimquant_blaslt_w8a8_bf16_gemm_cached`，再经 `lightop_int8_blaslt::scaled_mm` 提交 `hipblasLtMatmul`。其他 dtype、scale 或版本应检索实际绑定，例如 `rg -n 'm\.def\("_lmslimquant_.*blaslt|hipblasLtMatmul\(' csrc`。
+2. 一个 `hipGraphLaunch` 的 correlation 可关联许多 kernel，多个 GEMM 也可能使用同一个 kernel 名。此时在同配置的一次 eager warmup 或独立回放中记录**层名、rank、wrapper、输入及权重的 shape/stride/dtype**。需要区分同名后端时，用该构建支持的库日志或临时拦截 `hipblasLtMatmul`，记录调用方共享库、矩阵描述符和实际提交的算法。若该版本无法回读布局属性，可在建 plan 时记录布局创建/更新参数，再按描述符句柄关联提交。拿回放中的完整 kernel 名、调用次序/次数和邻近算子与原 prof 交叉核对。仅有共享符号或 graph 关联时保留候选归属；逐调用证据不足的耗时按 kernel 族报告。走 LightOp ASM、原生 rocBLAS 或其他分支的形状分别记账。
+
+### 从模型和部署推导 rank 上的候选形状
+
+读取该工作负载的 `config.json`（按模型定位 `text_config` 和量化目标）、线性层构造及权重加载/融合逻辑。先写出逻辑权重 `W[N_global,K_global]`，再查看**这层**实际使用的进程组、分片轴、每个 rank 的本地权重及 padding。对线性层 `Y = X Wᵀ` 可按下表推导。
+
+| 层的实际部署 | 当前 rank 的 N、K |
+|---|---|
+| 权重复本 | N、K 均为完整宽度。DP 通常改变该 rank 的请求和 token 数。 |
+| 沿输出通道切分（column parallel） | N 取该 rank 的输出分片，K 取完整输入宽度。融合 gate/up 或 Q/K/V 时，逐分量核实切分、复制及补齐后再相加；GQA/MQA 的 KV 头可能跨 rank 复制。 |
+| 沿输入通道切分（row parallel） | K 取该 rank 参与乘法的输入分片，N 取输出宽度。GEMM 后的归约按另一事件记录。 |
+| MoE | 按实际路由与共享专家的各自进程组还原。EP 决定专家归属，专家内 TP 决定权重分片；grouped/masked 的行数、有效 token 和容量单列。详见[MoE size 流程](moe-size-tuning.md)。 |
+
+M 取本次传给该层的二维激活行数。P 端看本步各请求的实际 chunk、序列/上下文切分以及进入线性层之前的 gather；D 端区分普通 decode、draft 和 target verify。verify 要看实际校验的 token 槽位、变长请求与 graph bucket 的 padding。记录“有效行数”和“实际提交行数”，benchmark 复现后者。模型的全局并行度、上下文总长、接受率都不足以单独确定 M/N/K。
+
+### 用实参闭合核验
+
+对一个热点和一个邻近形状，将推导的 `(M,N,K)` 与调用现场的 `X[M,K]`、逻辑权重 `W[N,K]`、输出 `Y[M,N]` 逐项比对，核对 dtype、stride、scale/bias 和 batch。再核对库端 A/B/C/D 的维度、转置和 leading dimensions。例如此处的 packed TN W8A8 以列主序提交权重 A[K,N]、激活 B[K,M]、输出 D[N,M]，库端问题是 (N,M,K)。其他绑定按其真实布局换算。若出现差异，回查融合、局部分片、图补齐和后端回退，保留差异来源。
+
+每条结果注明 rank/阶段/层、prof 次数与耗时、config 和分片推导、实测张量及库端尺寸、后端与命中依据。只有在对应真实 M 上核验支持、输出和时延的记录才进入第 4 节的胜者表。
 
 ## 3. 搜索并验证
 
