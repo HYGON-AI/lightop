@@ -14,6 +14,8 @@ natural-log entry: ``mqa_logits`` is an attention kernel and
 
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 
 from . import op
@@ -27,10 +29,33 @@ __all__ = [
     "log_out",
 ]
 
+_FAST_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
-def gelu(x: torch.Tensor, approximate: str = "none") -> torch.Tensor:
+
+def _can_use_fast_out(x: torch.Tensor, out: torch.Tensor) -> bool:
+    return (
+        x.is_cuda
+        and out.is_cuda
+        and out.is_contiguous()
+        and x.device == out.device
+        and x.dtype == out.dtype
+        and x.shape == out.shape
+        and x.dtype in _FAST_DTYPES
+    )
+
+
+def gelu(
+    x: torch.Tensor,
+    approximate: str = "none",
+    *,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    if out is not None:
+        if _can_use_fast_out(x, out) and approximate in ("none", "tanh"):
+            return op.gelu_opt_out(x.contiguous(), out, approximate)
+        return torch.ops.aten.gelu.out(x, approximate=approximate, out=out)
     x = x.contiguous()
-    if x.is_cuda and x.dtype in (torch.float16, torch.bfloat16, torch.float32):
+    if x.is_cuda and x.dtype in _FAST_DTYPES:
         return op.gelu_opt(x, approximate)
     return torch.nn.functional.gelu(x, approximate=approximate)
 
@@ -42,9 +67,17 @@ def gelu_out(
     return op.gelu_opt_out(x, out, approximate)
 
 
-def silu(x: torch.Tensor) -> torch.Tensor:
+def silu(
+    x: torch.Tensor,
+    *,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    if out is not None:
+        if _can_use_fast_out(x, out):
+            return op.silu_opt_out(x.contiguous(), out)
+        return torch.ops.aten.silu.out(x, out=out)
     x = x.contiguous()
-    if x.is_cuda and x.dtype in (torch.float16, torch.bfloat16, torch.float32):
+    if x.is_cuda and x.dtype in _FAST_DTYPES:
         return op.silu_opt(x)
     return torch.nn.functional.silu(x)
 
@@ -54,9 +87,17 @@ def silu_out(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
     return op.silu_opt_out(x, out)
 
 
-def log(x: torch.Tensor) -> torch.Tensor:
+def log(
+    x: torch.Tensor,
+    *,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    if out is not None:
+        if _can_use_fast_out(x, out):
+            return op.log_opt_out(x.contiguous(), out)
+        return torch.log(x, out=out)
     x = x.contiguous()
-    if x.is_cuda and x.dtype in (torch.float16, torch.bfloat16, torch.float32):
+    if x.is_cuda and x.dtype in _FAST_DTYPES:
         return op.log_opt(x)
     return torch.log(x)
 
