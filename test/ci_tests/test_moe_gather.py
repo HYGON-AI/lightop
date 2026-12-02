@@ -343,6 +343,37 @@ def test_empty_dispatch_zero_hidden():
     assert tuple(got.shape) == (4, 0)
 
 
+def test_non_uniform_routing_preserves_all_contributions():
+    """Omitted inv_perm must infer capacity from actual max multiplicity, not average."""
+    num_tokens, hidden = 4, 64
+    torch.manual_seed(11)
+    scatter = torch.randn(4, hidden, device="cuda", dtype=torch.bfloat16)
+    ids = torch.tensor([0, 0, 1, 2], device="cuda", dtype=torch.int32)
+    weights = torch.tensor([0.6, 0.4, 1.0, 0.5], device="cuda", dtype=torch.float32)
+
+    got = moe_gather(scatter, ids, weights, num_tokens, res_scale=0.0)
+    ref = _torch_moe_gather(scatter, ids, weights, num_tokens)
+    _check("non_uniform_routing_ep_gather", got, ref, topk=2)
+    assert torch.count_nonzero(got[3]).item() == 0
+
+
+def test_non_uniform_routing_above_max_topk_uses_full_accumulation():
+    """When one token exceeds _MOE_GATHER_MAX_TOPK, fallback must keep all contributions."""
+    num_tokens, hidden = 4, 64
+    torch.manual_seed(12)
+    # 18 rows routed to token 0, 1 to token 1, 1 to token 2 (average = 5 <= 16, max = 18 > 16).
+    ids_list = [0] * 18 + [1, 2]
+    dispatch = len(ids_list)
+    scatter = torch.randn(dispatch, hidden, device="cuda", dtype=torch.bfloat16)
+    ids = torch.tensor(ids_list, device="cuda", dtype=torch.int32)
+    weights = torch.full((dispatch,), 0.25, device="cuda", dtype=torch.float32)
+
+    got = moe_gather(scatter, ids, weights, num_tokens, res_scale=0.0)
+    ref = _torch_moe_gather(scatter, ids, weights, num_tokens)
+    _check("non_uniform_routing_above_max_topk", got, ref, topk=18)
+    assert torch.count_nonzero(got[3]).item() == 0
+
+
 if __name__ == "__main__":
     assert torch.cuda.is_available()
     test_ep_direct()

@@ -285,10 +285,9 @@ def moe_gather(
     if dispatch_tokens == 0 or hidden_size == 0:
         return output_tensor
 
-    # ep_gather requires hidden_size to be a multiple of its bf16 vector width.
-    # Keep the historical aten fallback for other shapes, but skip dropped /
-    # out-of-range rows just like the ep_gather index path does.
-    if use_aten_fallback:
+    def _aten_accumulate() -> torch.Tensor:
+        if not (output_provided or apply_residual):
+            output_tensor.zero_()
         weighted = (
             scatter_tokens.float() * scatter_token_weight.float().unsqueeze(1)
         ).to(torch.bfloat16)
@@ -296,6 +295,12 @@ def moe_gather(
         valid = (ids >= 0) & (ids < num_tokens)
         output_tensor.index_add_(0, ids[valid], weighted[valid])
         return output_tensor
+
+    # ep_gather requires hidden_size to be a multiple of its bf16 vector width.
+    # Keep the historical aten fallback for other shapes, but skip dropped /
+    # out-of-range rows just like the ep_gather index path does.
+    if use_aten_fallback:
+        return _aten_accumulate()
 
     if _is_provided(inv_perm):
         if inv_perm.dtype != torch.int32:
@@ -309,9 +314,18 @@ def moe_gather(
         if topk <= 0 or topk > _MOE_GATHER_MAX_TOPK:
             raise ValueError(f"topk must be in (0, {_MOE_GATHER_MAX_TOPK}]")
     else:
-        topk = max(1, dispatch_tokens // num_tokens) if dispatch_tokens > num_tokens else 1
-        if topk <= 0 or topk > _MOE_GATHER_MAX_TOPK:
-            raise ValueError(f"topk must be in (0, {_MOE_GATHER_MAX_TOPK}]")
+        ids = scatter_token_id.to(torch.int64).reshape(-1)
+        valid_ids = ids[(ids >= 0) & (ids < num_tokens)]
+        if valid_ids.numel() == 0:
+            if not (output_provided or apply_residual):
+                output_tensor.zero_()
+            return output_tensor
+        max_multiplicity = int(
+            torch.bincount(valid_ids, minlength=num_tokens).max().item()
+        )
+        if max_multiplicity > _MOE_GATHER_MAX_TOPK:
+            return _aten_accumulate()
+        topk = max_multiplicity
         inv_perm_tensor = _build_inv_perm_from_scatter_token_id(
             scatter_token_id, num_tokens, topk
         )
