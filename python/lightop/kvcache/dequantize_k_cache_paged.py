@@ -33,6 +33,7 @@ def dsv4_dequantize_k_cache_paged_out(
     page_size: int,
     *,
     valid_count: Optional[torch.Tensor] = None,
+    window_offsets: Optional[tuple[int, int]] = None,
 ) -> None:
     """Dequantize selected DSV4 cache rows into caller-owned storage.
 
@@ -53,6 +54,10 @@ def dsv4_dequantize_k_cache_paged_out(
             [U, N) of out are untouched. U is the union cardinality, not
             the per-query TopK value. None preserves the original full path.
 
+        window_offsets: Pair of (ring_offset, scratch_start). The int32 page
+            table describes the ring prefix relative to ring_offset. Remaining
+            output rows read consecutive locations beginning at scratch_start.
+
     Note:
         All tensors must be on the same GPU and ``out`` must not overlap an
         input, including valid_count. Invalid active locations produce zero
@@ -60,7 +65,13 @@ def dsv4_dequantize_k_cache_paged_out(
         accepts E4M3FN/OCP bytes only; it does not infer the encoding from the
         uint8 cache dtype or fall back to another implementation.
     """
-    if valid_count is None:
+    if window_offsets is not None:
+        if valid_count is not None:
+            raise ValueError("window_offsets and valid_count are mutually exclusive")
+        lightop_native.dsv4_dequantize_k_cache_window_out(
+            cache_u8, page_table, out, page_size, *window_offsets
+        )
+    elif valid_count is None:
         lightop_native.dsv4_dequantize_k_cache_paged_out(
             cache_u8, page_table, out, page_size
         )
@@ -68,6 +79,18 @@ def dsv4_dequantize_k_cache_paged_out(
         _get_counted_native().dsv4_dequantize_k_cache_paged_out(
             cache_u8, page_table, out, page_size, valid_count
         )
+
+
+def dsv4_dequantize_k_cache_paged_indices_out(
+    cache_u8: torch.Tensor,
+    page_table: torch.Tensor,
+    out: torch.Tensor,
+    page_size: int,
+) -> torch.Tensor:
+    """Dequantize selected rows and return their compact sparse attention indices."""
+    return lightop_native.dsv4_dequantize_k_cache_paged_indices_out(
+        cache_u8, page_table, out, page_size
+    )
 
 
 def dequantize_k_cache_paged_hcu_counted(
@@ -96,3 +119,30 @@ def dequantize_k_cache_paged_hcu_counted(
 
 
 __all__ = ["dsv4_dequantize_k_cache_paged_out", "dequantize_k_cache_paged_hcu_counted"]
+
+
+def dsv4_store_masked_fp8_rows(src, cache, slots, valid):
+    lightop_native.dsv4_store_masked_fp8_rows(src, cache, slots, valid)
+
+def dsv4_pack_cp_kv_out(src, packet):
+    lightop_native.dsv4_pack_cp_kv_out(src, packet)
+
+
+def dsv4_commit_cp_kv_out(wire, cache, start, out, valid=None):
+    lightop_native.dsv4_commit_cp_kv_out(wire, cache, start, out, valid)
+
+
+def dsv4_scatter_cp_kv_out(wire, cache, slots, valid):
+    lightop_native.dsv4_scatter_cp_kv_out(wire, cache, slots, valid)
+
+
+def x3_dequantize_attention_rows(
+    buffer, positions, requests, prefixes, valid, floors, selection, table,
+    ratio, window, ring, swa_offset, main_offset, scratch_offset, direct_ring,
+    alignment=64,
+):
+    """Gather X3 SWA and selected main rows from page256 FP8 KV into BF16 and compact IDs."""
+    return lightop_native.x3_dequantize_attention_rows(
+        buffer, positions, requests, prefixes, valid, floors, selection, table,
+        ratio, window, ring, swa_offset, main_offset, scratch_offset, direct_ring, alignment,
+    )

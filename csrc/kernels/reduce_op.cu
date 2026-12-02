@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "../include/reduce.h"
+#include <ATen/cuda/CUDAContext.h>
+#include <cstring>
 
 namespace at {
 namespace native {
@@ -261,6 +263,26 @@ Tensor sum_opt_impl(const Tensor& x,int dim,bool mean){
   // std::cout<<size<<std::endl;
   auto stream = at::cuda::getCurrentCUDAStream();
   Tensor ret=at::empty(size,x.options());
+#ifdef USE_ROCM
+  const auto rows = ret.numel();
+  // Enable 512-thread blocks from the row counts that improved in benchmarks.
+  if (!mean && stride == 1 && x.scalar_type() == at::kFloat &&
+      ((cols == 4096 && rows >= 4096) ||
+       ((cols == 8192 || cols == 16384) && rows >= 1024)) &&
+      std::strncmp(at::cuda::getDeviceProperties(x.get_device())->gcnArchName, "gfx936", 6) == 0) {
+    constexpr int blocksize = 512;
+    float* input = x.data_ptr<float>();
+    float* output = ret.data_ptr<float>();
+    if (cols == 4096) {
+      ReduceSumFast<float, 8, blocksize, false, 4096><<<rows, blocksize, 0, stream>>>(input, output);
+    } else if (cols == 8192) {
+      ReduceSumFast<float, 8, blocksize, false, 8192><<<rows, blocksize, 0, stream>>>(input, output);
+    } else {
+      ReduceSumFast<float, 8, blocksize, false, 16384><<<rows, blocksize, 0, stream>>>(input, output);
+    }
+    return ret;
+  }
+#endif
   AT_DISPATCH_FLOATING_TYPES_AND2(
   at::ScalarType::Half,
   at::ScalarType::BFloat16, 
