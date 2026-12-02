@@ -139,6 +139,8 @@ def supports(
         return False
     if not x.is_cuda or x.dtype != torch.bfloat16 or x.ndim != 2 or x.is_neg():
         return False
+    if not x.is_contiguous():
+        return False
     if x.shape[1] % _BK or x.shape[1] == 0:
         return False
     if scale.dtype != torch.float32 or base.dtype != torch.float32:
@@ -211,6 +213,8 @@ def hc_parts_project(
         raise ValueError("x must be a 2-D BF16 CUDA tensor")
     if x.is_neg():
         raise ValueError("x must have resolved view bits")
+    if not x.is_contiguous():
+        raise ValueError("x must be contiguous: the kernel indexes rows by K")
     if x.shape[1] == 0 or x.shape[1] % _BK:
         raise ValueError(f"K must be a positive multiple of {_BK}, got {x.shape[1]}")
     if gfx not in _SUPPORTED_ARCHS:

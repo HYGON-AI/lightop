@@ -1,4 +1,4 @@
-﻿# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 """Correctness tests for the Triton prefill mHC projection.
 
@@ -86,10 +86,24 @@ def test_supports_predicate():
     assert not supports(x, parts, scale[:2], base)
 
 
+def test_non_contiguous_x_rejected():
+    # A K-wide slice of a wider buffer has row stride > K; the kernel addresses
+    # rows as row * K, so this must be rejected rather than read out of bounds.
+    x, parts, scale, base = _inputs(4096)
+    wide = torch.randn(4096, K + 128, device="cuda", dtype=torch.bfloat16)
+    view = wide[:, :K]
+    assert not view.is_contiguous()
+    assert not supports(view, parts, scale, base)
+    with pytest.raises(ValueError, match="contiguous"):
+        hc_parts_project(view, parts, scale, base, ITERS, RMS_EPS, HC_EPS)
+
+
 def test_invalid_metadata_raises():
     x, parts, scale, base = _inputs(4096)
+    bad_k = torch.randn(4096, K - 64, device="cuda", dtype=torch.bfloat16)
+    assert bad_k.is_contiguous()
     with pytest.raises(ValueError, match="multiple of 128"):
-        hc_parts_project(x[:, :-64], parts, scale, base, ITERS, RMS_EPS, HC_EPS)
+        hc_parts_project(bad_k, parts, scale, base, ITERS, RMS_EPS, HC_EPS)
     with pytest.raises(ValueError, match="hc_mult"):
         hc_parts_project(x, parts, scale, base, ITERS, RMS_EPS, HC_EPS, hc_mult=2)
     with pytest.raises(ValueError, match="sinkhorn_iters"):
