@@ -58,11 +58,14 @@ def run_case(
     seed: int = 0,
     atol: float = 2e-2,
     rtol: float = 2e-2,
+    expert_counts: list[int] | None = None,
 ) -> dict:
     torch.manual_seed(seed)
     device = "cuda"
     dtype = torch.bfloat16
-    m = experts * tokens_per_expert
+    counts = [tokens_per_expert] * experts if expert_counts is None else expert_counts
+    assert len(counts) == experts and all(count >= 0 for count in counts)
+    m = sum(counts)
 
     hidden = torch.randn(m, k, device=device, dtype=dtype)
     w_packed = torch.randint(-128, 127, (experts, n, k // 2), device=device, dtype=torch.int8)
@@ -78,8 +81,10 @@ def run_case(
     w_unpacked = unpack_int8_to_int4(w_packed)
     refs = []
     start = 0
-    for e in range(experts):
-        end = start + tokens_per_expert
+    for e, count in enumerate(counts):
+        if count == 0:
+            continue
+        end = start + count
         refs.append(
             native_w8a8_per_token_matmul(
                 q_a[start:end], w_unpacked[e], a_scale[start:end], w_scale[e], dtype
@@ -89,13 +94,13 @@ def run_case(
     ref = torch.cat(refs, dim=0)
 
     w_marlin = torch.stack([w4a8_2_marlin_weight(w_packed[i]) for i in range(experts)], dim=0)
-    counts = [tokens_per_expert] * experts
     offsets = list(itertools.accumulate(counts, initial=0))[:-1]
     t_counts = torch.tensor(counts, dtype=torch.int32, device=device)
     t_offsets = torch.tensor(offsets, dtype=torch.int32, device=device)
 
-    out_base = torch.zeros(m, n, device=device, dtype=dtype)
-    out_opt = torch.zeros_like(out_base)
+    initial = 0.0 if expert_counts is None else float("nan")
+    out_base = torch.full((m, n), initial, device=device, dtype=dtype)
+    out_opt = torch.full_like(out_base, initial)
     moe_groupgemm_marlin_w4a8(
         q_a, w_marlin, out_base, a_scale, w_scale, t_counts, t_offsets, {"MODE": 1000}
     )
@@ -120,6 +125,16 @@ def run_case(
         "vs_ref_opt": stats(out_opt, ref),
         "vs_1000": stats(out_opt, out_base),
     }
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires HCU")
+def test_moe_quant_group_gemm_default_with_skew_and_empty_experts() -> None:
+    result = run_case(
+        experts=8, tokens_per_expert=0, k=2048, n=512, mode=1000,
+        unit_scale=False, expert_counts=[256, 16, 16, 16, 16, 0, 0, 0],
+    )
+    assert result["vs_ref_1000"]["allclose"], result
+    assert result["vs_1000"]["allclose"], result
 
 
 CASES = [

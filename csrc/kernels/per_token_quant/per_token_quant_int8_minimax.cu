@@ -13,15 +13,24 @@
 namespace at::native {
 namespace {
 __device__ __forceinline__ uint32_t umax(uint32_t a,uint32_t b){return a>b?a:b;}
-template<int D, int Threads>
+template<int D, int Threads, typename RouteId = void>
 __global__ __launch_bounds__(Threads)
 void per_token_quant_int8_bf16_wide_kernel(
     const c10::BFloat16* __restrict__ x,
-    int8_t* __restrict__ q, float* __restrict__ scales) {
+    int8_t* __restrict__ q, float* __restrict__ scales,
+    const RouteId* ids = nullptr, const float* weights = nullptr,
+    int64_t* out_ids = nullptr, float* out_weights = nullptr) {
   constexpr int V=Threads>=256?2:8, Wave=64, Segments=(D+Threads*V-1)/(Threads*V);
   using In=at::native::memory::aligned_vector<uint32_t,V/2>;
   using Out=at::native::memory::aligned_vector<int8_t,V>;
   const int row=blockIdx.x, tid=threadIdx.x;
+  if constexpr (!std::is_void_v<RouteId>) {
+    if (tid < 6) {
+      const int64_t index = int64_t(row) * 6 + tid;
+      out_ids[index] = ids[index];
+      out_weights[index] = weights[index];
+    }
+  }
   In values[Segments];
   uint32_t max_bits=0;
 #pragma unroll
@@ -31,8 +40,13 @@ void per_token_quant_int8_bf16_wide_kernel(
       values[s]=*reinterpret_cast<const In*>(x+int64_t(row)*D+col);
 #pragma unroll
       for(int i=0;i<V/2;i++) {
-        max_bits=umax(max_bits,values[s].val[i]&0x7fffu);
-        max_bits=umax(max_bits,(values[s].val[i]>>16)&0x7fffu);
+        uint32_t lo = values[s].val[i] & 0x7fff;
+        uint32_t hi = (values[s].val[i] >> 16) & 0x7fff;
+        if constexpr (!std::is_void_v<RouteId>) {
+          lo = lo > 0x7f80 ? 0 : lo;
+          hi = hi > 0x7f80 ? 0 : hi;
+        }
+        max_bits = umax(max_bits, umax(lo, hi));
       }
     }
   }
@@ -97,5 +111,45 @@ void per_token_quant_int8_minimax_out(torch::Tensor& out,
 #undef WIDTH
 #undef RUN
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+bool try_stage_moe_int8_out(const torch::Tensor& input, const torch::Tensor& ids,
+                            const torch::Tensor& weights, const torch::Tensor& out,
+                            const torch::Tensor& scales, const torch::Tensor& out_ids,
+                            const torch::Tensor& out_weights) {
+  if (input.dim() != 2 || input.size(1) != 4096 || !input.is_cuda() ||
+      input.scalar_type() != at::kBFloat16 || !input.is_contiguous())
+    return false;
+  const auto rows = input.size(0);
+  if (rows > INT32_MAX || ids.dim() != 2 || ids.size(0) != rows || ids.size(1) != 6 ||
+      weights.sizes() != ids.sizes() || weights.scalar_type() != at::kFloat ||
+      (ids.scalar_type() != at::kInt && ids.scalar_type() != at::kLong) ||
+      out.dim() != 2 || out.size(0) < rows || out.size(1) != 4096 ||
+      out.scalar_type() != at::kChar || scales.scalar_type() != at::kFloat ||
+      scales.dim() != 1 || scales.size(0) < rows || out_ids.dim() != 2 ||
+      out_ids.size(0) < rows || out_ids.size(1) != 6 ||
+      out_ids.scalar_type() != at::kLong || out_weights.sizes() != out_ids.sizes() ||
+      out_weights.scalar_type() != at::kFloat)
+    return false;
+  const torch::Tensor* tensors[] = {&input, &ids, &weights, &out, &scales, &out_ids, &out_weights};
+  for (int i = 1; i < 7; ++i) {
+    if (tensors[i]->device() != input.device() || !tensors[i]->is_contiguous())
+      return false;
+    if (i >= 3)
+      for (int j = 0; j < i; ++j)
+        if (overlaps(*tensors[i], *tensors[j])) return false;
+  }
+  if (rows == 0) return true;
+  if (reinterpret_cast<uintptr_t>(input.data_ptr()) % 16 ||
+      reinterpret_cast<uintptr_t>(out.data_ptr()) % 8) return false;
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  AT_DISPATCH_INDEX_TYPES(ids.scalar_type(), "stage_moe_int8", [&] {
+    per_token_quant_int8_bf16_wide_kernel<4096, 128, index_t><<<rows, 128, 0, stream>>>(
+        input.data_ptr<c10::BFloat16>(), out.data_ptr<int8_t>(), scales.data_ptr<float>(),
+        ids.data_ptr<index_t>(), weights.data_ptr<float>(), out_ids.data_ptr<int64_t>(),
+        out_weights.data_ptr<float>());
+  });
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return true;
 }
 } // namespace at::native

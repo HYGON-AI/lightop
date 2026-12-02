@@ -196,3 +196,43 @@ void fill_swa_ring_mapping(
     TORCH_CHECK(hipGetLastError() == hipSuccess, "fill_swa_ring_mapping: kernel launch failed");
 }
 }
+
+namespace lightop::dsv41 {
+namespace {
+template <typename Index>
+__global__ void swa_ring_slots_kernel(const Index* requests, const Index* positions,
+                                      Index* output, int64_t count, int64_t request_stride,
+                                      int64_t position_stride, uint64_t window) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < count) {
+        // A power-of-two window gives the same nonnegative remainder for idle (-1) positions.
+        const uint64_t request = static_cast<uint64_t>(requests[i * request_stride]);
+        const uint64_t pos = static_cast<uint64_t>(positions[i * position_stride]);
+        output[i] = static_cast<Index>(request * window + (pos & (window - 1)));
+    }
+}
+} // namespace
+
+torch::Tensor swa_ring_slots(const torch::Tensor& requests, const torch::Tensor& positions,
+                             int64_t window) {
+    TORCH_CHECK(requests.is_cuda() && requests.device() == positions.device() &&
+                requests.dim() == 1 && requests.sizes() == positions.sizes() &&
+                requests.scalar_type() == positions.scalar_type() &&
+                (requests.scalar_type() == torch::kInt32 || requests.scalar_type() == torch::kInt64),
+                "swa_ring_slots expects matching 1-D int32 or int64 request and position vectors");
+    TORCH_CHECK(window > 0 && (window & (window - 1)) == 0,
+                "swa_ring_slots expects a positive power-of-two window");
+    const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(requests.device());
+    auto output = torch::empty(requests.sizes(), requests.options());
+    const int64_t count = requests.numel();
+    if (count == 0) return output;
+    constexpr int threads = 128;
+    AT_DISPATCH_INDEX_TYPES(requests.scalar_type(), "swa_ring_slots", [&] {
+        swa_ring_slots_kernel<<<(count + threads - 1) / threads, threads, 0, at::hip::getCurrentHIPStream()>>>(
+            requests.data_ptr<index_t>(), positions.data_ptr<index_t>(), output.data_ptr<index_t>(),
+            count, requests.stride(0), positions.stride(0), window);
+    });
+    TORCH_CHECK(hipGetLastError() == hipSuccess, "swa_ring_slots launch failed");
+    return output;
+}
+} // namespace lightop::dsv41
