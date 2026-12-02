@@ -10,7 +10,8 @@ LightOp 是面向海光 HCU 的高性能算子库，为 PyTorch 模型的推理�
 | MoE | 专家路由、融合专家计算、数据重排与专家并行辅助算子 | [moe](python/lightop/moe/) |
 | Attention / KV Cache | MQA Logits、分页与稀疏索引、RoPE、KV Cache 读写 | [attention](python/lightop/attention/)、[kvcache](python/lightop/kvcache/) |
 | 归一化 | RMSNorm、LayerNorm、GroupNorm 及残差融合 | [norm](python/lightop/norm/) |
-| 激活与量化 | SiLU / SwiGLU 融合、INT8 / FP8 量化与反量化 | [activation](python/lightop/activation/)、[quant](python/lightop/quant/) |
+| 激活与量化 | GELU、SiLU、SwiGLU 融合、INT8 / FP8 量化与反量化 | [activation](python/lightop/activation/)、[quant](python/lightop/quant/) |
+| 张量操作 | 对数、最值归约、索引、按行读写 | [tensor](python/lightop/tensor/) |
 | 采样 | Top-K / Top-P 等采样辅助算子 | [sampling](python/lightop/sampling/) |
 | 视觉与损失函数 | Grid Sample、上采样、CTC / RNNT Loss | [vision](python/lightop/vision/)、[loss](python/lightop/loss/) |
 

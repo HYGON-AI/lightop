@@ -11,6 +11,8 @@ from ..swiglu_oai_fp8_quant_contiguous import swiglu_oai_fp8_quant_contiguous
 
 from importlib import import_module
 
+from .elementwise import gelu, silu
+
 from .existing import (
     AddDropout,
     DropPath,
@@ -56,6 +58,8 @@ __all__ = [
     "swiglu_oai_fp8_quant_contiguous",
 
     "AddDropout",
+    "gelu",
+    "silu",
     "DropPath",
     "fuse_silu_and_mul",
     "fuse_silu_and_mul_ep",
