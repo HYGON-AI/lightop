@@ -56,6 +56,16 @@ def dequantize_k_cache_paged_hcu(
     op.dequantize_k_cache_paged_hcu(cache, token_ids, output, page_size, fp8_fnuz)
 
 
+def build_interleaved_prefill_indices(
+    selection, positions, request, prefix, valid, floor, table,
+    main_base, swa_base, scratch_base, cp_rank, cp_size, saved=None,
+):
+    return op.build_interleaved_prefill_indices(
+        selection, positions, request, prefix, valid, floor, table, saved,
+        main_base, swa_base, scratch_base, cp_rank, cp_size,
+    )
+
+
 def combine_topk_swa_indices_hcu(
     topk_indices: torch.Tensor,
     query_start_loc: torch.Tensor,
