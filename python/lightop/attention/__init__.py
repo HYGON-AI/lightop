@@ -19,6 +19,7 @@ from ..dsv4_prefill import (
     combine_topk_swa_indices_hcu,
     dsv41_rope_fake_quant_store,
 )
+from .fused_infer_attention import fused_infer_attention
 from .mhc import mhc_repeat_cp_sglang, supports_mhc_repeat_cp_sglang
 from .mqa import (
     fp8_fp4_paged_sparse_mqa_logits,
@@ -91,6 +92,7 @@ from .rope import (
 )
 
 __all__ = [
+    "fused_infer_attention",
     "COMBINE_TOPK_SWA_INDICES_ABI",
     "combine_topk_swa_indices_hcu",
     "minimax31_project_qkv",
