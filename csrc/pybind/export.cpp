@@ -1181,6 +1181,13 @@ void topk_transform_1024(
     at::Tensor& out_page_indices,
     int64_t page_size,
     std::optional<at::Tensor> out_raw_indices_opt);
+void lightop_hcu_alloc_decode_kernel(
+    const Tensor seq_lens_ptr,
+    const Tensor last_loc_ptr,
+    const Tensor free_page_ptr,
+    Tensor out_indices,
+    int64_t bs,
+    int64_t page_size);
 void lightop_hcu_alloc_extend_kernel(
     const Tensor pre_lens_ptr,
     const Tensor seq_lens_ptr,
@@ -2154,6 +2161,11 @@ m.def(
      py::arg("out_page_indices"),
      py::arg("page_size"),
      py::arg("out_raw_indices") = py::none());
+m.def("hcu_alloc_decode_kernel", &at::native::lightop_hcu_alloc_decode_kernel,
+       "Paged KV allocation for one new token per request",
+       py::arg("seq_lens_ptr"), py::arg("last_loc_ptr"),
+       py::arg("free_page_ptr"), py::arg("out_indices"),
+       py::arg("bs"), py::arg("page_size"));
 m.def("hcu_alloc_extend_kernel", &at::native::lightop_hcu_alloc_extend_kernel,
        "Parallel paged KV alloc-extend kernel",
        py::arg("pre_lens_ptr"),
