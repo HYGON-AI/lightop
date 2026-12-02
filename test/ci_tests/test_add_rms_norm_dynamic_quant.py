@@ -141,6 +141,39 @@ def test_add_rms_norm_dynamic_quant_rejects_mismatched_shapes() -> None:
         add_rms_norm_dynamic_quant(src, weight, smooth, residual, q, scale)
 
 
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires >= 2 HCUs")
+def test_add_rms_norm_dynamic_quant_respects_tensor_device() -> None:
+    """Tensors on cuda:1 must execute on cuda:1 even when current device is cuda:0."""
+    target_device = torch.device("cuda:1")
+    prev_device = torch.cuda.current_device()
+    try:
+        torch.cuda.set_device(0)
+        torch.manual_seed(7)
+        num_tokens, hidden = 16, 2048
+        src = torch.randn(num_tokens, hidden, device=target_device, dtype=torch.bfloat16)
+        residual = torch.randn_like(src)
+        weight = torch.randn(hidden, device=target_device, dtype=torch.float32).abs() + 0.1
+        smooth = torch.randn(hidden, device=target_device, dtype=torch.float32).abs() + 0.1
+        q = torch.empty(num_tokens, hidden, device=target_device, dtype=torch.int8)
+        scale = torch.empty(num_tokens, device=target_device, dtype=torch.float32)
+        after_res = torch.empty_like(src)
+        after_norm = src.new_empty(0)
+
+        add_rms_norm_dynamic_quant(
+            src, weight, smooth, residual, q, scale, after_res, after_norm, 1, 1e-5
+        )
+        torch.cuda.synchronize(target_device)
+
+        q_ref, scale_ref, ar_ref, _ = _torch_add_rms_norm_dynamic_quant(
+            src, weight, smooth, residual, 1e-5
+        )
+        assert int((q.int() - q_ref.int()).abs().max().item()) <= 1
+        assert float((scale - scale_ref).abs().max().item()) < 2e-3
+        assert float((after_res.float() - ar_ref.float()).abs().max().item()) <= 2e-2
+    finally:
+        torch.cuda.set_device(prev_device)
+
+
 def main() -> int:
     cases = []
     for h in (2048, 4096, 5120, 3072, 7168):

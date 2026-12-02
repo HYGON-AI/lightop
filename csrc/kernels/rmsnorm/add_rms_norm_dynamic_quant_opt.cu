@@ -1376,6 +1376,7 @@ std::vector<torch::Tensor> addrmsnormdynamicquant_forward_hip(
     int64_t output_mode,
     double eps
 ) {
+    const at::cuda::OptionalCUDAGuard device_guard(hidden_states.device());
     const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     int64_t num_tokens = hidden_states.size(0);
     int64_t hidden_size = hidden_states.size(1);
