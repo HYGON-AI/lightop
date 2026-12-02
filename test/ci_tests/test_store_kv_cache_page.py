@@ -317,6 +317,55 @@ def test_store_kv_cache_paged(case_name: str, kv_cache_dtype: str) -> None:
     )
 
 
+@pytest.mark.parametrize("kv_cache_dtype", ("auto", "int8", "fp8"))
+def test_store_kv_cache_paged_single_request_honors_q_lens_padding(
+    kv_cache_dtype: str,
+) -> None:
+    """With 2 input rows and q_lens=[1], paged cache slot 1 must keep its sentinel value."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires HCU")
+    torch.manual_seed(43)
+    device = "cuda"
+    kv_head_num, head_dim, block_size = 4, 128, 16
+    key = torch.randn(2, kv_head_num, head_dim, device=device, dtype=torch.bfloat16)
+    value = torch.randn(2, kv_head_num, head_dim, device=device, dtype=torch.bfloat16)
+
+    cache_dtype = _cache_dtype_for(kv_cache_dtype, torch.bfloat16)
+    sentinel = 77 if cache_dtype in (torch.int8, torch.uint8) else 13.5
+    k_cache = torch.full((2, kv_head_num, block_size, head_dim), sentinel, device=device, dtype=cache_dtype)
+    v_cache = torch.full((2, kv_head_num, block_size, head_dim), sentinel, device=device, dtype=cache_dtype)
+    k_ref = k_cache.clone()
+    v_ref = v_cache.clone()
+
+    q_lens = torch.tensor([1], device=device, dtype=torch.int32)
+    accum_q_lens = torch.tensor([0], device=device, dtype=torch.int32)
+    cache_lens = torch.tensor([0], device=device, dtype=torch.int32)
+    block_table = torch.tensor([[0]], device=device, dtype=torch.int32)
+    k_scale = torch.ones((kv_head_num, head_dim), device=device, dtype=torch.float32)
+    v_scale = torch.ones((kv_head_num, head_dim), device=device, dtype=torch.float32)
+
+    store_kvcache_paged_reference(
+        key, value, k_ref, v_ref, q_lens, accum_q_lens, cache_lens, block_table,
+        k_scale, v_scale, kv_cache_dtype, block_size
+    )
+    ok = store_kvcache_paged_custom(
+        key, value, k_cache, v_cache, q_lens, accum_q_lens, cache_lens, block_table,
+        k_scale, v_scale, kv_cache_dtype
+    )
+    assert ok is True
+    assert torch.equal(k_cache[0, :, 1:, :], torch.full_like(k_cache[0, :, 1:, :], sentinel))
+    assert torch.equal(v_cache[0, :, 1:, :], torch.full_like(v_cache[0, :, 1:, :], sentinel))
+    if kv_cache_dtype == "auto":
+        assert torch.equal(k_cache[0, :, :1, :], k_ref[0, :, :1, :])
+        assert torch.equal(v_cache[0, :, :1, :], v_ref[0, :, :1, :])
+    elif kv_cache_dtype == "int8":
+        assert (k_cache[0, :, :1, :].int() - k_ref[0, :, :1, :].int()).abs().max().item() <= 1
+        assert (v_cache[0, :, :1, :].int() - v_ref[0, :, :1, :].int()).abs().max().item() <= 1
+    else:
+        assert torch.equal(k_cache[0, :, :1, :], k_ref[0, :, :1, :])
+        assert torch.equal(v_cache[0, :, :1, :], v_ref[0, :, :1, :])
+
+
 def run_full_sweep() -> int:
     """Manual sweep: every scenario x every dtype (not used by CI)."""
     torch.manual_seed(0)

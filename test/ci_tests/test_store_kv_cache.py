@@ -320,6 +320,57 @@ def test_store_kv_cache(case_name: str, kv_cache_dtype: str) -> None:
     )
 
 
+@pytest.mark.parametrize("kv_cache_dtype", ("auto", "int8", "fp8"))
+@pytest.mark.parametrize("kv_head_num", (1, 8))
+def test_store_kv_cache_single_request_honors_q_lens_padding(
+    kv_cache_dtype: str, kv_head_num: int
+) -> None:
+    """With 2 input rows and q_lens=[1], padding slot 1 must keep its sentinel value."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires HCU")
+    torch.manual_seed(42)
+    device = "cuda"
+    q_head_num, head_dim, max_kv_len = 8, 128, 8
+    total_heads = q_head_num + 2 * kv_head_num
+    packed_qkv = torch.randn(2, total_heads, head_dim, device=device, dtype=torch.bfloat16)
+
+    cache_dtype = _cache_dtype_for(kv_cache_dtype, torch.bfloat16)
+    sentinel = 77 if cache_dtype in (torch.int8, torch.uint8) else 13.5
+    k_cache = torch.full((1, kv_head_num, max_kv_len, head_dim), sentinel, device=device, dtype=cache_dtype)
+    v_cache = torch.full((1, kv_head_num, max_kv_len, head_dim), sentinel, device=device, dtype=cache_dtype)
+    k_ref = k_cache.clone()
+    v_ref = v_cache.clone()
+
+    q_lens = torch.tensor([1], device=device, dtype=torch.int32)
+    accum_q_lens = torch.tensor([0], device=device, dtype=torch.int32)
+    cache_lens = torch.tensor([0], device=device, dtype=torch.int32)
+    cache_slot_ids = torch.tensor([0], device=device, dtype=torch.int32)
+    k_scale = torch.ones((kv_head_num, head_dim), device=device, dtype=torch.float32)
+    v_scale = torch.ones((kv_head_num, head_dim), device=device, dtype=torch.float32)
+
+    store_kvcache_contiguous_reference(
+        packed_qkv, k_ref, v_ref, q_lens, accum_q_lens, cache_lens, cache_slot_ids,
+        k_scale, v_scale, kv_cache_dtype, q_head_num, kv_head_num
+    )
+    ok = store_kvcache_contiguous_custom(
+        packed_qkv, k_cache, v_cache, q_lens, accum_q_lens, cache_lens, cache_slot_ids,
+        k_scale, v_scale, kv_cache_dtype, q_head_num, kv_head_num
+    )
+    assert ok is True
+    # Padding slot 1..max_kv_len-1 must remain untouched sentinel.
+    assert torch.equal(k_cache[0, :, 1:, :], torch.full_like(k_cache[0, :, 1:, :], sentinel))
+    assert torch.equal(v_cache[0, :, 1:, :], torch.full_like(v_cache[0, :, 1:, :], sentinel))
+    if kv_cache_dtype == "auto":
+        assert torch.equal(k_cache[0, :, :1, :], k_ref[0, :, :1, :])
+        assert torch.equal(v_cache[0, :, :1, :], v_ref[0, :, :1, :])
+    elif kv_cache_dtype == "int8":
+        assert (k_cache[0, :, :1, :].int() - k_ref[0, :, :1, :].int()).abs().max().item() <= 1
+        assert (v_cache[0, :, :1, :].int() - v_ref[0, :, :1, :].int()).abs().max().item() <= 1
+    else:
+        assert torch.equal(k_cache[0, :, :1, :], k_ref[0, :, :1, :])
+        assert torch.equal(v_cache[0, :, :1, :], v_ref[0, :, :1, :])
+
+
 def run_full_sweep() -> int:
     """Manual sweep: every scenario x every dtype (not used by CI)."""
     torch.manual_seed(0)

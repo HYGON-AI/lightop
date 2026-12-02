@@ -256,7 +256,8 @@ __global__ void store_kv_cache_head_centric_kernel(
     using scalar_vector_t = Vector<scalar_t, Vec_Size>;
     using cache_vector_t =  Vector<cache_t, Vec_Size>;
 
-    const int q_len = 1; // 此 Kernel 假定 q_len == 1
+    const int q_len = q_lens[0];
+    if (q_len <= 0) return;
     const int q_token_offset = accum_q_lens[0];
     const int cache_start_pos = cache_lens[0];
     const int cache_slot_id = cache_slot_ids[0];
@@ -317,6 +318,7 @@ __global__ void store_kv_cache_token_centric_kernel(
     int q_head_num, int kv_head_num, int head_dim, int max_kv_len
 ) {
     const int token_idx_in_q = blockIdx.x;
+    if (token_idx_in_q >= q_lens[0]) return;
     using scalar_vector_t = Vector<scalar_t, Vec_Size>;
     using cache_vector_t =  Vector<cache_t, Vec_Size>;
 
@@ -383,7 +385,7 @@ __global__ void store_kv_cache_token_centric_kernel(
 template <typename scalar_t, typename cache_t, KVCacheDataType kv_dt, int Vec_Size>
 __global__ void store_kv_cache_flat_prefill_kernel(
     const scalar_t* __restrict__ packed_qkv, cache_t* __restrict__ k_cache, cache_t* __restrict__ v_cache,
-    const int32_t* __restrict__ accum_q_lens,
+    const int32_t* __restrict__ q_lens, const int32_t* __restrict__ accum_q_lens,
     const int32_t* __restrict__ cache_lens, const int32_t* __restrict__ cache_slot_ids,
     const float* __restrict__ k_scale, const float* __restrict__ v_scale,
     int q_head_num, int kv_head_num, int head_dim, int max_kv_len, int q_len
@@ -391,8 +393,11 @@ __global__ void store_kv_cache_flat_prefill_kernel(
     using scalar_vector_t = Vector<scalar_t, Vec_Size>;
     using cache_vector_t = Vector<cache_t, Vec_Size>;
 
+    const int q_len_from_tensor = q_lens[0];
+    const int actual_q_len = (q_len_from_tensor < q_len) ? q_len_from_tensor : q_len;
+    if (actual_q_len <= 0) return;
     const int work_per_head = head_dim / Vec_Size;
-    const int64_t total_work = (int64_t)q_len * kv_head_num * work_per_head;
+    const int64_t total_work = (int64_t)actual_q_len * kv_head_num * work_per_head;
     const int64_t linear_id = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (linear_id >= total_work) return;
 
@@ -532,7 +537,7 @@ void store_kv_cache(
                 #define LAUNCH_FLAT(scalar_t, cache_t, kv_dt, VEC_SIZE) \
                     store_kv_cache_flat_prefill_kernel<scalar_t, cache_t, kv_dt, VEC_SIZE><<<grid, block>>>( \
                         packed_qkv.data_ptr<scalar_t>(), reinterpret_cast<cache_t*>(K_cache.data_ptr()), reinterpret_cast<cache_t*>(V_cache.data_ptr()), \
-                        accum_q_lens.data_ptr<int32_t>(), cache_lens.data_ptr<int32_t>(), cache_slot_ids.data_ptr<int32_t>(), \
+                        q_lens.data_ptr<int32_t>(), accum_q_lens.data_ptr<int32_t>(), cache_lens.data_ptr<int32_t>(), cache_slot_ids.data_ptr<int32_t>(), \
                         k_scale.data_ptr<float>(), v_scale.data_ptr<float>(), \
                         q_head_num, kv_head_num, head_dim, max_kv_len, q_len_val)
                 #define LAUNCH_FLAT_VEC(scalar_t, cache_t, kv_dt) \
@@ -680,11 +685,13 @@ template <typename scalar_t, typename cache_t, KVCacheDataType kv_dt, int Vec_Si
 __global__ void store_kv_cache_paged_head_centric_kernel(
     const scalar_t* __restrict__ key, const scalar_t* __restrict__ value,
     cache_t* __restrict__ k_cache, cache_t* __restrict__ v_cache,
-    const int32_t* __restrict__ accum_q_lens, const int32_t* __restrict__ cache_lens,
+    const int32_t* __restrict__ q_lens, const int32_t* __restrict__ accum_q_lens,
+    const int32_t* __restrict__ cache_lens,
     const int32_t* __restrict__ block_table,
     const float* __restrict__ k_scale, const float* __restrict__ v_scale,
     int kv_head_num, int head_dim, int block_size, int max_blocks_per_seq
 ) {
+    if (q_lens[0] <= 0) return;
     const int head_idx_in_kv = blockIdx.x;
     using scalar_vector_t = Vector<scalar_t, Vec_Size>;
     using cache_vector_t =  Vector<cache_t, Vec_Size>;
@@ -754,12 +761,14 @@ template <typename scalar_t, typename cache_t, KVCacheDataType kv_dt, int Vec_Si
 __global__ void store_kv_cache_paged_token_centric_kernel(
     const scalar_t* __restrict__ key, const scalar_t* __restrict__ value,
     cache_t* __restrict__ k_cache, cache_t* __restrict__ v_cache,
-    const int32_t* __restrict__ accum_q_lens, const int32_t* __restrict__ cache_lens,
+    const int32_t* __restrict__ q_lens, const int32_t* __restrict__ accum_q_lens,
+    const int32_t* __restrict__ cache_lens,
     const int32_t* __restrict__ block_table,
     const float* __restrict__ k_scale, const float* __restrict__ v_scale,
     int kv_head_num, int head_dim, int block_size, int max_blocks_per_seq
 ) {
     const int token_idx_in_q = blockIdx.x;
+    if (token_idx_in_q >= q_lens[0]) return;
     using scalar_vector_t = Vector<scalar_t, Vec_Size>;
     using cache_vector_t =  Vector<cache_t, Vec_Size>;
 
@@ -883,13 +892,13 @@ void store_kv_cache_paged(
             const dim3 block(std::min(1024, threads_needed));
             if (kv_cache_dtype_str == "auto") {
                 TORCH_CHECK(key.scalar_type() == at::ScalarType::BFloat16, "Unsupported dtype for auto mode");
-                LAUNCH_KERNEL(store_kv_cache_paged_head_centric_kernel, grid, block, at::BFloat16, at::BFloat16, KVCacheDataType::kAuto, accum_q_lens.data_ptr<int32_t>(), cache_lens.data_ptr<int32_t>());
+                LAUNCH_KERNEL(store_kv_cache_paged_head_centric_kernel, grid, block, at::BFloat16, at::BFloat16, KVCacheDataType::kAuto, q_lens.data_ptr<int32_t>(), accum_q_lens.data_ptr<int32_t>(), cache_lens.data_ptr<int32_t>());
             } else if (kv_cache_dtype_str == "int8") {
                 TORCH_CHECK(key.scalar_type() == at::ScalarType::BFloat16, "Unsupported input dtype for int8 mode");
-                LAUNCH_KERNEL(store_kv_cache_paged_head_centric_kernel, grid, block, at::BFloat16, int8_t, KVCacheDataType::kInt8, accum_q_lens.data_ptr<int32_t>(), cache_lens.data_ptr<int32_t>());
+                LAUNCH_KERNEL(store_kv_cache_paged_head_centric_kernel, grid, block, at::BFloat16, int8_t, KVCacheDataType::kInt8, q_lens.data_ptr<int32_t>(), accum_q_lens.data_ptr<int32_t>(), cache_lens.data_ptr<int32_t>());
             } else if (kv_cache_dtype_str == "fp8" || kv_cache_dtype_str == "fp8_e4m3" || kv_cache_dtype_str == "float8" || kv_cache_dtype_str == "float8_e4m3fn") {
                 TORCH_CHECK(key.scalar_type() == at::ScalarType::BFloat16, "Unsupported input dtype for fp8 mode");
-                LAUNCH_KERNEL(store_kv_cache_paged_head_centric_kernel, grid, block, at::BFloat16, uint8_t, KVCacheDataType::kFp8E4M3, accum_q_lens.data_ptr<int32_t>(), cache_lens.data_ptr<int32_t>());
+                LAUNCH_KERNEL(store_kv_cache_paged_head_centric_kernel, grid, block, at::BFloat16, uint8_t, KVCacheDataType::kFp8E4M3, q_lens.data_ptr<int32_t>(), accum_q_lens.data_ptr<int32_t>(), cache_lens.data_ptr<int32_t>());
             } else { TORCH_CHECK(false, "Unsupported kv_cache_dtype"); }
         } else { 
             const dim3 grid(q_len_val);
@@ -898,13 +907,13 @@ void store_kv_cache_paged(
             const dim3 block(std::min(1024, threads_needed));
             if (kv_cache_dtype_str == "auto") {
                 TORCH_CHECK(key.scalar_type() == at::ScalarType::BFloat16, "Unsupported dtype for auto mode");
-                LAUNCH_KERNEL(store_kv_cache_paged_token_centric_kernel, grid, block, at::BFloat16, at::BFloat16, KVCacheDataType::kAuto, accum_q_lens.data_ptr<int32_t>(), cache_lens.data_ptr<int32_t>());
+                LAUNCH_KERNEL(store_kv_cache_paged_token_centric_kernel, grid, block, at::BFloat16, at::BFloat16, KVCacheDataType::kAuto, q_lens.data_ptr<int32_t>(), accum_q_lens.data_ptr<int32_t>(), cache_lens.data_ptr<int32_t>());
             } else if (kv_cache_dtype_str == "int8") {
                 TORCH_CHECK(key.scalar_type() == at::ScalarType::BFloat16, "Unsupported input dtype for int8 mode");
-                LAUNCH_KERNEL(store_kv_cache_paged_token_centric_kernel, grid, block, at::BFloat16, int8_t, KVCacheDataType::kInt8, accum_q_lens.data_ptr<int32_t>(), cache_lens.data_ptr<int32_t>());
+                LAUNCH_KERNEL(store_kv_cache_paged_token_centric_kernel, grid, block, at::BFloat16, int8_t, KVCacheDataType::kInt8, q_lens.data_ptr<int32_t>(), accum_q_lens.data_ptr<int32_t>(), cache_lens.data_ptr<int32_t>());
             } else if (kv_cache_dtype_str == "fp8" || kv_cache_dtype_str == "fp8_e4m3" || kv_cache_dtype_str == "float8" || kv_cache_dtype_str == "float8_e4m3fn") {
                 TORCH_CHECK(key.scalar_type() == at::ScalarType::BFloat16, "Unsupported input dtype for fp8 mode");
-                LAUNCH_KERNEL(store_kv_cache_paged_token_centric_kernel, grid, block, at::BFloat16, uint8_t, KVCacheDataType::kFp8E4M3, accum_q_lens.data_ptr<int32_t>(), cache_lens.data_ptr<int32_t>());
+                LAUNCH_KERNEL(store_kv_cache_paged_token_centric_kernel, grid, block, at::BFloat16, uint8_t, KVCacheDataType::kFp8E4M3, q_lens.data_ptr<int32_t>(), accum_q_lens.data_ptr<int32_t>(), cache_lens.data_ptr<int32_t>());
             } else { TORCH_CHECK(false, "Unsupported kv_cache_dtype"); }
         }
     } else { 
