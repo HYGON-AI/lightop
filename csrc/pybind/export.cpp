@@ -192,6 +192,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #include "../mqa_logits/sparse/sparse_page_mqa.h"
 #include "../mqa_logits/sparse/paged_sparse_mqa_logits_metadata.h"
 #include "../mqa_logits/sparse/paged_sparse_mqa_logits.h"
+#include "../moe_gemm/w4a4/packed_gemm.h"
 #include "../kernels/index_k_int8_dequant/index_k_int8_dequant.h"
 #include "../lmslimquant_native/bindings.h"
 #include "../lmslimquant_native/hipblaslt/blaslt_w8a8_gemm.hpp"
@@ -1489,6 +1490,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("moe_gemm_marlin_w8a8", &at::native::moe_gemm_marlin_w8a8, "moe_gemm_marlin_w8a8");
   m.def("moe_gemm_marlin_w8a8_fp8", &at::native::moe_gemm_marlin_w8a8_fp8, "moe_gemm_marlin_w8a8_fp8");
   m.def("moe_gemm_marlin_w8a8_blockwise_fp8", &at::native::moe_gemm_marlin_w8a8_blockwise_fp8, "moe_gemm_marlin_w8a8_blockwise_fp8");
+  m.def("_group_matmul_w4a4", &lightop::moe::group_matmul_w4a4);
   m.def("moe_gemm_w4a8", &at::native::moe_gemm_w4a8, "moe_gemm_w4a8");
   m.def("gemm_w8_a8_smooth_colmajor", &at::native::gemm_w8_a8_smooth_colmajor, "gemm_w8_a8_smooth_colmajor");
   m.def("gemm_w8a8_smooth_asm", &at::native::gemm_w8a8_smooth_asm, "gemm_w8a8_smooth_asm",
