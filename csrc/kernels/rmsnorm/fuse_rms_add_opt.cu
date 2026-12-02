@@ -3,6 +3,7 @@
 
 #include "type_convert.cuh"
 #include <torch/cuda.h>
+#include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/native/cuda/MemoryAccess.cuh>
 #include <c10/cuda/CUDAMathCompat.h>
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cmath>
+#include <cstring>
 #include <type_traits>
 
 #ifndef USE_ROCM
@@ -767,6 +769,17 @@ void rms_norm_opt_impl(torch::Tensor& out,    // [..., hidden_size]
       scalar_t* out_data   =  out.expect_contiguous()->data_ptr<scalar_t>();
       scalar_t* weight_data= weight.expect_contiguous()->data_ptr<scalar_t>();
 #ifdef USE_ROCM
+      if constexpr (!IS_GEMMA && !APPLY_CLAMP && std::is_same_v<scalar_t, at::BFloat16>) {
+        if (hidden_size == 4096 && num_tokens == 512 &&
+            inp_ptr % 32 == 0 && out_ptr % 32 == 0 && wt_ptr % 32 == 0 &&
+            std::strncmp(at::cuda::getDeviceProperties(input.get_device())->gcnArchName,
+                         "gfx936", 6) == 0) {
+          fused_rms_kernel_opt<scalar_t, T_ACC, 16, 256, IS_GEMMA, APPLY_CLAMP>
+              <<<grid, 256, 0, stream>>>(self_data, out_data, weight_data, hidden_size,
+                                        eps, num_tokens, static_cast<T_ACC>(limit));
+          return;
+        }
+      }
       if constexpr (!IS_GEMMA && sizeof(scalar_t) == 2) {
         if (small_ptrs_are_aligned &&
             launch_rms_small_hidden_multi_token<scalar_t, T_ACC, IS_GEMMA, APPLY_CLAMP>(

@@ -23,5 +23,14 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
                                const bool& clean_logits,
                                const bool& is_prefill = false);
 
+// Request-grouped gfx936 launch with native fallback for other valid layouts.
+// Device/layout eligibility is checked once at this native API boundary.
+torch::Tensor paged_mqa_logits_grouped_int8(
+    const torch::Tensor& q, const torch::Tensor& kv,
+    const torch::Tensor& weights, const torch::Tensor& context_lens,
+    const torch::Tensor& block_table, int64_t max_context_len,
+    int64_t persistent_ctas, int64_t waves, int64_t tiles,
+    int64_t rows_per_request);
+
 }
 }

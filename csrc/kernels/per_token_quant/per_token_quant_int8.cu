@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
+#include <string_view>
 #include <type_traits>
 
 #if defined(TORCH_VERSION_OVER_2120)
@@ -132,6 +133,83 @@ __global__ void per_token_quant_int8_bf16_k128_kernel(
     *reinterpret_cast<OutputVec*>(output + offset) = output_vec;
 }
 
+#ifdef USE_ROCM
+template<int Width, int Threads>
+__global__ __launch_bounds__(Threads) void per_token_quant_int8_bf16_wide_kernel(
+        const c10::BFloat16* __restrict__ input, int8_t* __restrict__ output,
+        float* __restrict__ scales) {
+    constexpr int vector_width = 8;
+    constexpr int chunks = (Width + Threads * vector_width - 1) / (Threads * vector_width);
+    using InputVector = at::native::memory::aligned_vector<uint32_t, vector_width / 2>;
+    using OutputVector = at::native::memory::aligned_vector<int8_t, vector_width>;
+
+    const int thread = threadIdx.x;
+    const int64_t row_offset = static_cast<int64_t>(blockIdx.x) * Width;
+    float values[chunks][vector_width];
+    float maximum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < chunks; ++i) {
+        const int column = (i * Threads + thread) * vector_width;
+        if (column < Width) {
+            const auto packed = *reinterpret_cast<const InputVector*>(input + row_offset + column);
+#pragma unroll
+            for (int j = 0; j < vector_width / 2; ++j) {
+                const uint32_t bits = packed.val[j];
+                const float low = __uint_as_float(bits << 16);
+                const float high = __uint_as_float(bits & 0xffff0000u);
+                values[i][2 * j] = low;
+                values[i][2 * j + 1] = high;
+                maximum = fmaxf(maximum, fmaxf(fabsf(low), fabsf(high)));
+            }
+        }
+    }
+
+    // Reduce each 16-lane row, then gather the four row maxima at wave64 lane 63.
+    // DPP row_shr:8/4/2/1, row_bcast:15 and row_bcast:31.
+#define QUANT_WIDE_DPP_MAX(control, rows) \
+    maximum = fmaxf(maximum, __uint_as_float(__builtin_amdgcn_mov_dpp( \
+        __float_as_uint(maximum), control, rows, 0xf, 0)))
+    QUANT_WIDE_DPP_MAX(0x118, 0xf);
+    QUANT_WIDE_DPP_MAX(0x114, 0xf);
+    QUANT_WIDE_DPP_MAX(0x112, 0xf);
+    QUANT_WIDE_DPP_MAX(0x111, 0xf);
+    QUANT_WIDE_DPP_MAX(0x142, 0xa);
+    QUANT_WIDE_DPP_MAX(0x143, 0xf);
+#undef QUANT_WIDE_DPP_MAX
+    __shared__ float wave_maxima[Threads / 64];
+    if ((thread & 63) == 63) wave_maxima[thread >> 6] = maximum;
+    __syncthreads();
+    maximum = 0.0f;
+#pragma unroll
+    for (int wave = 0; wave < Threads / 64; ++wave) {
+        maximum = fmaxf(maximum, wave_maxima[wave]);
+    }
+
+    maximum = fmaxf(maximum, 1.0e-10f);
+    const float inverse = 127.0f / maximum;
+    if (thread == 0) scales[blockIdx.x] = maximum / 127.0f;
+#pragma unroll
+    for (int i = 0; i < chunks; ++i) {
+        const int column = (i * Threads + thread) * vector_width;
+        if (column < Width) {
+            OutputVector packed;
+#pragma unroll
+            for (int j = 0; j < vector_width; ++j) {
+                packed.val[j] = static_cast<int8_t>(nearbyintf(values[i][j] * inverse));
+            }
+            *reinterpret_cast<OutputVector*>(output + row_offset + column) = packed;
+        }
+    }
+}
+
+template<int Width, int Threads>
+void launch_per_token_quant_int8_bf16_wide(const Tensor& input, Tensor& output,
+                                          Tensor& scales, int64_t rows, cudaStream_t stream) {
+    per_token_quant_int8_bf16_wide_kernel<Width, Threads><<<rows, Threads, 0, stream>>>(
+        input.data_ptr<c10::BFloat16>(), output.data_ptr<int8_t>(), scales.data_ptr<float>());
+}
+#endif
+
 }  // namespace
 
 void per_token_quant_int8_out(
@@ -145,14 +223,22 @@ void per_token_quant_int8_out(
     TORCH_CHECK(input.is_contiguous(), "input must be contiguous");
     TORCH_CHECK(out.is_contiguous(), "out must be contiguous");
     TORCH_CHECK(scales.is_contiguous(), "scales must be contiguous");
-    TORCH_CHECK(input.dim() >= 1 && input.size(-1) == 128,
-                "input must have last dimension 128");
+    TORCH_CHECK(input.dim() >= 1, "input must have a token width");
+    const int64_t width = input.size(-1);
+#ifdef USE_ROCM
+    const bool wide = input.dim() == 2 &&
+        (width == 1792 || width == 2048 || width == 4096 || width == 14336);
+    TORCH_CHECK(width == 128 || wide,
+                "input must have width 128 or a supported wide BF16 token layout");
+#else
+    TORCH_CHECK(width == 128, "input must have last dimension 128");
+#endif
     TORCH_CHECK(input.scalar_type() == at::ScalarType::BFloat16,
                 "input must have dtype torch.bfloat16");
     TORCH_CHECK(out.sizes() == input.sizes(), "out shape must match input");
     TORCH_CHECK(out.scalar_type() == at::ScalarType::Char,
                 "out must have dtype torch.int8");
-    const int64_t num_tokens = input.numel() / 128;
+    const int64_t num_tokens = input.numel() / width;
     TORCH_CHECK(scales.scalar_type() == at::ScalarType::Float,
                 "scales must have dtype torch.float32");
     TORCH_CHECK(scales.numel() == num_tokens,
@@ -170,6 +256,7 @@ void per_token_quant_int8_out(
     TORCH_CHECK(!with_gate || (smooth.has_value() && weights.has_value() && gate_output.has_value()),
                 "smooth, weights and gate_output must be supplied together");
     if (with_gate) {
+        TORCH_CHECK(width == 128, "gate fusion requires token width 128");
         TORCH_CHECK(smooth->scalar_type() == at::ScalarType::Float &&
                         smooth->numel() == 128 && smooth->is_contiguous());
         TORCH_CHECK(weights->scalar_type() == at::ScalarType::Float &&
@@ -188,6 +275,23 @@ void per_token_quant_int8_out(
 
     const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
     const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+#ifdef USE_ROCM
+    if (wide) {
+        TORCH_CHECK(num_tokens <= std::numeric_limits<int>::max(), "too many tokens for the wide INT8 grid");
+        const auto* props = at::cuda::getDeviceProperties(input.get_device());
+        const std::string_view arch(props->gcnArchName);
+        TORCH_CHECK(props->warpSize == 64 && arch.substr(0, arch.find(':')) == "gfx936",
+                    "wide BF16 per-token INT8 quantization requires gfx936 wave64");
+        switch (width) {
+            case 1792: launch_per_token_quant_int8_bf16_wide<1792, 256>(input, out, scales, num_tokens, stream); break;
+            case 2048: launch_per_token_quant_int8_bf16_wide<2048, 256>(input, out, scales, num_tokens, stream); break;
+            case 4096: launch_per_token_quant_int8_bf16_wide<4096, 512>(input, out, scales, num_tokens, stream); break;
+            case 14336: launch_per_token_quant_int8_bf16_wide<14336, 512>(input, out, scales, num_tokens, stream); break;
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return;
+    }
+#endif
     constexpr int threads = 512;
     constexpr int rows_per_block = threads / 16;
     const int64_t blocks =

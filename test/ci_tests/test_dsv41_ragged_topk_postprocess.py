@@ -141,3 +141,13 @@ if __name__=='__main__':
         test();print(test.__name__+': PASS',flush=True)
     result=dict(correctness='PASS',rows=benchmark() if a.benchmark else [])
     if a.json:a.json.write_text(json.dumps(result,indent=2))
+
+@pytest.mark.parametrize("rows,prefix", [(0, 0), (1, 256), (4, 0), (256, 256)])
+def test_ordered_top256_logical_ids(rows, prefix):
+    from lightop.attention import ordered_top256_logical_ids
+
+    x = torch.randint(-20, 513, (rows, 512), dtype=torch.int32, device="cuda")[:, ::2]
+    if rows:
+        x[:, :4] = torch.tensor([-2147483648, 2147483647, -1, 255], device=x.device, dtype=x.dtype)
+    expected = (x.sort(dim=1).values.long() - prefix).clamp_min(-1)
+    torch.testing.assert_close(ordered_top256_logical_ids(x, prefix), expected, atol=0, rtol=0)
