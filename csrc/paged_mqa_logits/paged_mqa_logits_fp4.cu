@@ -86,13 +86,7 @@ constexpr int kScaleRowsPerWave = 16;  // One 256-byte scale buffer slot.
 constexpr int kScaleColumns = 16;
 
 __device__ __forceinline__ floatx4 stage_fp4_scales(
-    unsigned* lds, unsigned k_scale, unsigned q_scale, int wave, int lane, floatx4 acc) {
-    // A wave's dword copy maps lanes [0,16) to rows [0,4), one byte per
-    // K32 group and one column per token. Lanes [16,32) do the same for
-    // Q heads in rows [4,8). Two consecutive rows feed each K64 operand.
-    const int lane_group = lane / kScaleColumns;
-    const unsigned scales = lane_group == 0 ? k_scale :
-                            lane_group == 1 ? q_scale : 0x7f7f7f7fu;
+    unsigned* lds, unsigned scale_word, int wave, int lane, floatx4 acc) {
     const unsigned addr = static_cast<unsigned>(reinterpret_cast<uintptr_t>(lds + lane));
     const int scale_row = __builtin_amdgcn_readfirstlane(wave * kScaleRowsPerWave);
     const int mmac_m0 = scale_row | (scale_row << 16);
@@ -107,13 +101,22 @@ __device__ __forceinline__ floatx4 stage_fp4_scales(
         "s_mov_b32 m0, %[mmac_m0]\n\t"
         "s_nop 1"
         : "+v"(acc)
-        : [addr] "v"(addr), [scales] "v"(scales), [row] "s"(scale_row),
+        : [addr] "v"(addr), [scales] "v"(scale_word), [row] "s"(scale_row),
           [mmac_m0] "s"(mmac_m0)
         : "memory", "m0");
     __builtin_amdgcn_sched_barrier(0);
     // Carry a compiler dependency on the scale upload through Src2. The asm
     // leaves its bits intact, and the builtin reads M0 and the hidden buffer.
     return acc;
+}
+
+template <int KRow, int QRow>
+__device__ __forceinline__ floatx4 native_tile_dot(intx2 k0, intx2 k1, const intx2 (&q)[2], floatx4 initial) {
+    auto dot = __builtin_hcu_mmac_scale_f32_16x16x64_fp4_lit_lts(k0, q[0], initial, false, false, KRow, QRow);
+    dot = __builtin_hcu_mmac_scale_f32_16x16x64_fp4_lit_lts(k1, q[1], dot, false, false, KRow + 2, QRow + 2);
+    asm volatile("s_nop 3" : "+v"(dot) :: "memory");
+    __builtin_amdgcn_sched_barrier(0);
+    return dot;
 }
 #endif
 
@@ -640,38 +643,47 @@ __device__ __forceinline__ void score_split(const Args& a, const RowQ<H, SharedB
                 __shared__ unsigned scale_lds[kWaves][kScaleColumns * 4];
                 const int lane = group * kScaleColumns + row;
 #pragma unroll
-                for (int tile = 0; tile < kTilesPerWave; ++tile) {
+                for (int tile = 0; tile < kTilesPerWave; tile += 2) {
                     const int start = base + tile * kTile;
                     if (start >= reach) break;
-                    const int t = start + row;
-                    intx2 k0{}, k1{};
-                    if (payload[tile]) {
-                        const auto* src = reinterpret_cast<const intx2*>(payload[tile] + group * 8);
-                        k0 = src[0];
-                        k1 = src[4];
+                    intx2 k0[2]{}, k1[2]{};
+#pragma unroll
+                    for (int t = 0; t < 2; ++t) {
+                        if (payload[tile + t]) {
+                            const auto* src = reinterpret_cast<const intx2*>(payload[tile + t] + group * 8);
+                            k0[t] = src[0];
+                            k1[t] = src[4];
+                        }
                     }
 #pragma unroll
                     for (int i = 0; i < Rows; ++i) {
                         if (start >= visible[i]) continue;
-                        floatx4 acc[HT]{};
+                        floatx4 acc[2][HT]{};
 #pragma unroll
-                        for (int h = 0; h < HT; ++h) {
-                            const auto initial = stage_fp4_scales(
-                                scale_lds[wave], sw[tile], q[i].fp4_scales[h], wave, lane, acc[h]);
-                            // K scale rows 0..3 select the four K32 groups;
-                            // Q uses rows 4..7. Each builtin consumes two rows.
-                            auto dot = __builtin_hcu_mmac_scale_f32_16x16x64_fp4_lit_lts(
-                                k0, q[i].fp4[h][0], initial, false, false, 0, 4);
-                            acc[h] = __builtin_hcu_mmac_scale_f32_16x16x64_fp4_lit_lts(
-                                k1, q[i].fp4[h][1], dot, false, false, 2, 6);
-                            // The gfx946 AI-MMAC result needs three wait cycles
-                            // before a VALU reads it. Tie the accumulator through
-                            // the wait so head_sum's ReLU stays after it.
-                            asm volatile("s_nop 3" : "+v"(acc[h]) :: "memory");
-                            __builtin_amdgcn_sched_barrier(0);
+                        for (int h = 0; h < HT; h += 2) {
+                            // Each 16-lane group supplies four scale rows in one upload.
+                            const unsigned word = group == 0 ? sw[tile] :
+                                                  group == 1 ? q[i].fp4_scales[h] :
+                                                  group == 2 ? sw[tile + 1] :
+                                                  HT > 1 ? q[i].fp4_scales[h + 1] : 0x7f7f7f7fu;
+                            auto initial = stage_fp4_scales(scale_lds[wave], word, wave, lane, acc[0][h]);
+                            acc[0][h] = native_tile_dot<0, 4>(k0[0], k1[0], q[i].fp4[h], initial);
+                            if constexpr (HT > 1)
+                                acc[0][h + 1] = native_tile_dot<0, 12>(k0[0], k1[0], q[i].fp4[h + 1], {});
+                            if (start + kTile < visible[i]) {
+                                acc[1][h] = native_tile_dot<8, 4>(k0[1], k1[1], q[i].fp4[h], {});
+                                if constexpr (HT > 1)
+                                    acc[1][h + 1] = native_tile_dot<8, 12>(k0[1], k1[1], q[i].fp4[h + 1], {});
+                            }
                         }
-                        const float logit = head_sum<HT>(acc, q[i].w);
-                        if (group == 0 && t < visible[i]) a.out[(first + i) * a.out_stride + t] = logit;
+#pragma unroll
+                        for (int t = 0; t < 2; ++t) {
+                            const int token = start + t * kTile + row;
+                            if (start + t * kTile >= visible[i]) continue;
+                            const float logit = head_sum<HT>(acc[t], q[i].w);
+                            if (group == 0 && token < visible[i])
+                                a.out[(first + i) * a.out_stride + token] = logit;
+                        }
                     }
                 }
                 return;
