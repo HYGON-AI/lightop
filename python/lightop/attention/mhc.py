@@ -8,18 +8,18 @@ try:
 except ImportError:
     from .. import op as lightop_native
 
-mhc_repeat_cp_sglang = lightop_native.mhc_repeat_cp_sglang
-supports_mhc_repeat_cp_sglang = lightop_native.supports_mhc_repeat_cp_sglang
+# These native ops may be absent in a selective build. Resolve them on access
+# so importing this module never fails for an unbuilt family.
+_LAZY_OP_ALIASES = (
+    "mhc_repeat_cp_sglang",
+    "supports_mhc_repeat_cp_sglang",
+)
+
+__all__ = list(_LAZY_OP_ALIASES)
 
 # The existing public API stays usable with older full-library wheels.
 if hasattr(lightop_native, "mhc_repeat_cp_sglang_out"):
     mhc_repeat_cp_sglang_out = lightop_native.mhc_repeat_cp_sglang_out
-
-__all__ = [
-    "mhc_repeat_cp_sglang",
-    "supports_mhc_repeat_cp_sglang",
-]
-if hasattr(lightop_native, "mhc_repeat_cp_sglang_out"):
     __all__.append("mhc_repeat_cp_sglang_out")
 
 
@@ -78,3 +78,13 @@ def fuse_mhc(x, residual, pre, post, comb, fn, mix_scales, mix_bases, rmsnorm_we
 
 
 __all__.extend(("fuse_mhc", "prepare_fuse_mhc_weight"))
+
+
+def __getattr__(name):
+    if name in _LAZY_OP_ALIASES:
+        return getattr(lightop_native, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))

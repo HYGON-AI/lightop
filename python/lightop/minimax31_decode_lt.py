@@ -16,8 +16,20 @@ _QKV_SOLUTIONS = {64: 26685, 80: 26690, 96: 26690, 128: 26690, 144: 26741}
 def _library(path):
     if path is None:
         from . import op
+        from .core import native_binaries
 
-        path, prefix = op.__file__, "lightop_minimax31_"
+        bins = native_binaries()
+        path = bins.get("lightop._ext.module_dense_gemm")
+        if not path:
+            op_file = getattr(op, "__file__", None)
+            if op_file and op_file.endswith(".so"):
+                path = op_file
+            else:
+                raise RuntimeError(
+                    "minimax31_decode_lt requires the dense_gemm native module "
+                    "(lightop._ext.module_dense_gemm)"
+                )
+        prefix = "lightop_minimax31_"
     else:
         prefix = ""
     lib = ctypes.CDLL(path)

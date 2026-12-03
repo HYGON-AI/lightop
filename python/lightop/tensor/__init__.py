@@ -14,7 +14,17 @@ from .indexing import scatter_rows
 from .elementwise import log
 from .. import op as lightop_native
 
-reshape_to_float = lightop_native.reshape_to_float
+_LAZY_OP_ALIASES = ("reshape_to_float",)
+
+
+def __getattr__(name):
+    if name in _LAZY_OP_ALIASES:
+        return getattr(lightop_native, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))
 
 __all__ = [
     "batch_linear_assignment",

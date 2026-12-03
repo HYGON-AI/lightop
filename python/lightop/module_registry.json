@@ -1,0 +1,229 @@
+{
+    "rmsnorm": {
+        "extension": "lightop._ext.module_rmsnorm",
+        "sources": [
+            "./csrc/kernels/rmsnorm/*.cu",
+            "./csrc/kernels/rmsnorm/binding_rmsnorm.cpp"
+        ]
+    },
+    "mqa_logits": {
+        "extension": "lightop._ext.module_mqa_logits",
+        "sources": [
+            "./csrc/mqa_logits/*.cu",
+            "./csrc/mqa_logits/bf16/*.cu",
+            "./csrc/mqa_logits/fp8/*.cu",
+            "./csrc/mqa_logits/fp8_fp4/*.cu",
+            "./csrc/mqa_logits/int8/*.cu",
+            "./csrc/mqa_logits/paged/*.cu",
+            "./csrc/mqa_logits/sparse/*.cu",
+            "./csrc/kernels/index_k_int8_dequant/*.cu",
+            "./csrc/mqa_logits/binding_mqa.cpp"
+        ]
+    },
+    "marlin_w4a16": {
+        "extension": "lightop._ext.module_marlin_w4a16",
+        "arch_profile": "marlin_w4a16",
+        "sources": [
+            "./csrc/moe_marlin_gemm/w4a16/moe_w4a16.cu",
+            "./csrc/moe_marlin_gemm/w4a16/binding_marlin_w4a16.cpp"
+        ]
+    },
+    "marlin_w4a8": {
+        "extension": "lightop._ext.module_marlin_w4a8",
+        "arch_profile": "marlin_w4a8",
+        "sources": [
+            "./csrc/moe_marlin_gemm/w4a8/moe_w4a8.cu",
+            "./csrc/moe_marlin_gemm/w4a8/binding_marlin_w4a8.cpp"
+        ]
+    },
+    "marlin_w4fp8": {
+        "extension": "lightop._ext.module_marlin_w4fp8",
+        "arch_profile": "marlin_w4a8",
+        "sources": [
+            "./csrc/moe_marlin_gemm/w4fp8/moe_w4fp8.cu",
+            "./csrc/moe_marlin_gemm/w4fp8/binding_marlin_w4fp8.cpp"
+        ]
+    },
+    "layernorm": {
+        "extension": "lightop._ext.module_layernorm",
+        "sources": [
+            "./csrc/kernels/layernorm/*.cu",
+            "./csrc/kernels/layernorm/binding_layernorm.cpp"
+        ]
+    },
+    "groupnorm": {
+        "extension": "lightop._ext.module_groupnorm",
+        "sources": [
+            "./csrc/kernels/groupnorm/*.cu",
+            "./csrc/kernels/groupnorm/binding_groupnorm.cpp"
+        ]
+    },
+    "moe": {
+        "extension": "lightop._ext.module_moe",
+        "sources": [
+            "./csrc/moe_gemm/w16a16/moe_w16a16.cu",
+            "./csrc/moe_gemm/w4a4/*.cu",
+            "./csrc/moe_gemm/w4a8/moe_w4a8.cu",
+            "./csrc/moe_gemm/w8a8/*.cu",
+            "./csrc/kernels/moe_gate/*.cu",
+            "./csrc/kernels/moe_align_sum_kernels.cu",
+            "./csrc/kernels/moe_swiglu_dynamic_quant.cu",
+            "./csrc/kernels/groupgemm_permute_unpermute.cu",
+            "./csrc/kernels/fuse_groupgemm_permute_quant.cu",
+            "./csrc/kernels/deepgemm_moe_permute.cu",
+            "./csrc/kernels/fused_deepep_prepare.cu",
+            "./csrc/moe_gemm/binding_moe.cpp"
+        ]
+    },
+    "asm_gemm": {
+        "extension": "lightop._ext.module_asm_gemm",
+        "sources": [
+            "./csrc/asm/*.cu",
+            "./csrc/asm/binding_asm_gemm.cpp"
+        ]
+    },
+    "lmslim_gemm": {
+        "extension": "lightop._ext.module_lmslim_gemm",
+        "sources": [
+            "./csrc/awq_w4a16_gemm/awq_w4a16_dequant.cu",
+            "./csrc/awq_w4a16_gemm/awq_w4a16_dequant_trans.cu",
+            "./csrc/awq_w4a16_gemm/awq_w4a16_gemm.cu",
+            "./csrc/lmslimquant_native/awq/format.cu",
+            "./csrc/lmslimquant_native/gptq/q_gemm.cu",
+            "./csrc/lmslimquant_native/hipblaslt/int8_blaslt_cached.cu",
+            "./csrc/lmslimquant_native/smoothquant/smquant_gemm.cpp",
+            "./csrc/lmslimquant_native/torch_bridge/call_gemm.cu",
+            "./csrc/lmslimquant_native/bindings.cpp",
+            "./csrc/lmslimquant_native/binding_lmslim_gemm.cpp"
+        ]
+    },
+    "kvcache": {
+        "extension": "lightop._ext.module_kvcache",
+        "sources": [
+            "./csrc/kernels/kvcache/*.cu",
+            "./csrc/kernels/dsv4_gather_upconvert.cu",
+            "./csrc/kernels/fused_metadata.cu",
+            "./csrc/kernels/topk/dsv4_topk_workspace.cu",
+            "./csrc/kernels/kvcache/binding_kvcache.cpp"
+        ]
+    },
+    "quant": {
+        "extension": "lightop._ext.module_quant",
+        "sources": [
+            "./csrc/kernels/per_token_quant/*.cu",
+            "./csrc/kernels/blockwise_scaling/block_scaled_cast_transpose.cu",
+            "./csrc/kernels/quantization_kernels.cu",
+            "./csrc/kernels/fake_quantize_per_affine.cu",
+            "./csrc/kernels/minimax_cp_fp8_pack.cu",
+            "./csrc/kernels/per_token_quant/binding_quant.cpp"
+        ]
+    },
+    "attention_prep": {
+        "extension": "lightop._ext.module_attention_prep",
+        "sources": [
+            "./csrc/kernels/mla/indexer_k_prepare.cu",
+            "./csrc/kernels/mla/indexer_q_prepare.cu",
+            "./csrc/kernels/mla/mla_q_absorb_concat.cu",
+            "./csrc/kernels/mla/spark_mla_rope_cat_store.cu",
+            "./csrc/kernels/rotary_positional_embedding.cu",
+            "./csrc/kernels/mha_modifined.cu",
+            "./csrc/kernels/fuse_concat_and_cast_fp8.cu",
+            "./csrc/kernels/fuse_mhc.cu",
+            "./csrc/kernels/mhc_repeat_cp_sglang.cu",
+            "./csrc/kernels/dsv41_build_swa_token_ids.cu",
+            "./csrc/kernels/dsv41_pair_partners.cu",
+            "./csrc/kernels/dsv41_pool_pairs_norm.cu",
+            "./csrc/kernels/dsv41_remap_indices_to_staging.cu",
+            "./csrc/kernels/dsv41_rope_fake_quant_store.cu",
+            "./csrc/kernels/mla/binding_attention_prep.cpp"
+        ]
+    },
+    "topk_sampling": {
+        "extension": "lightop._ext.module_topk_sampling",
+        "sources": [
+            "./csrc/kernels/topk/combine_topk_swa_indices.cu",
+            "./csrc/kernels/topk/dsv41_ragged_topk_postprocess.cu",
+            "./csrc/kernels/topk/fuse_topk_transform.cu",
+            "./csrc/kernels/topk/topk.cu",
+            "./csrc/topk_power2_opt.cu",
+            "./csrc/kernels/topk/topk_ids_postprocess.cu",
+            "./csrc/kernels/convert_req_index_to_global_index.cu",
+            "./csrc/kernels/sampling/*.cu",
+            "./csrc/kernels/topk/binding_topk_sampling.cpp"
+        ]
+    },
+    "activation": {
+        "extension": "lightop._ext.module_activation",
+        "sources": [
+            "./csrc/kernels/gated_activation/*.cu",
+            "./csrc/kernels/activation_elementwise.cu",
+            "./csrc/kernels/activation_kernels_opt.cu",
+            "./csrc/kernels/relu2.cu",
+            "./csrc/kernels/bias_swiglu.cu",
+            "./csrc/kernels/fuse_bias_gelu.cu",
+            "./csrc/kernels/fuse_relu_dropout.cu",
+            "./csrc/kernels/fuse_dropout_add.cu",
+            "./csrc/kernels/fuse_bias_dropout_add.cu",
+            "./csrc/kernels/droppath.cu",
+            "./csrc/kernels/gated_activation/binding_activation.cpp"
+        ]
+    },
+    "dense_gemm": {
+        "extension": "lightop._ext.module_dense_gemm",
+        "sources": [
+            "./csrc/kernels/bmm_scale/fused_bmm.cu",
+            "./csrc/kernels/gemm.cu",
+            "./csrc/kernels/w8a16.cu",
+            "./csrc/kernels/w8a8_smooth.cu",
+            "./csrc/kernels/fuse_linear_bias.cu",
+            "./csrc/kernels/hc_mix_stats.cu",
+            "./csrc/kernels/hc_mix_sinkhorn.cu",
+            "./csrc/kernels/dpskv4_hc_head_fused.cu",
+            "./csrc/minimax31/decode_lt/lt_plans.cpp",
+            "./csrc/kernels/bmm_scale/binding_dense_gemm.cpp"
+        ]
+    },
+    "softmax": {
+        "extension": "lightop._ext.module_softmax",
+        "sources": [
+            "./csrc/kernels/softmax/*.cu",
+            "./csrc/kernels/scaledmask/*.cu",
+            "./csrc/kernels/softmax/binding_softmax.cpp"
+        ]
+    },
+    "tensor_cp": {
+        "extension": "lightop._ext.module_tensor_cp",
+        "sources": [
+            "./csrc/kernels/concat/concat.cu",
+            "./csrc/kernels/cp_output/interleave.cu",
+            "./csrc/kernels/reduce_op.cu",
+            "./csrc/kernels/reduce_minmax.cu",
+            "./csrc/kernels/gather_rows.cu",
+            "./csrc/kernels/index_add_unique.cu",
+            "./csrc/kernels/log_bf16.cu",
+            "./csrc/kernels/scatter_rows.cu",
+            "./csrc/kernels/fill_zero.cu",
+            "./csrc/kernels/int8_add_sub.cu",
+            "./csrc/kernels/rehshape_to_float.cu",
+            "./csrc/kernels/pack_padded_sequence.cu",
+            "./csrc/kernels/linear_assignment.cu",
+            "./csrc/kernels/engram_hash_ids_hcu.cu",
+            "./csrc/kernels/cp_output/binding_tensor_cp.cpp"
+        ]
+    },
+    "vision_loss": {
+        "extension": "lightop._ext.module_vision_loss",
+        "sources": [
+            "./csrc/kernels/grid_sample/grid_sample.cu",
+            "./csrc/kernels/polyfill/polyfill_baseline.cu",
+            "./csrc/kernels/polyfill/polyfill_opt.cu",
+            "./csrc/kernels/bilinear_upsample.cu",
+            "./csrc/kernels/ms_deform_attn_cuda_kernel.cu",
+            "./csrc/kernels/box_cost_i.cu",
+            "./csrc/kernels/encode_reg_target.cu",
+            "./csrc/kernels/loss/loss_ctcloss.cu",
+            "./csrc/kernels/loss/loss_rnntloss.cu",
+            "./csrc/kernels/grid_sample/binding_vision_loss.cpp"
+        ]
+    }
+}
