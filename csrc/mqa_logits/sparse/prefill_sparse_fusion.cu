@@ -122,7 +122,7 @@ __device__ __forceinline__ void prepare_geometry(Geometry a, int row, int page_r
     }
 }
 
-template<int Lanes, bool Combined, bool Fast, bool Dense=false, bool Direct=false, bool FuseSort=false>
+template<int Lanes, bool Combined, bool Fast, bool Dense=false, bool Direct=false, bool FuseSort=false, bool Int8=false>
 __global__ __launch_bounds__(256) void sparse_fp8_fp4_paged_mqa_logits__prepare_query(
     const at::BFloat16* q, const at::BFloat16* raw, const float* frequency,
     const void* positions, bool position64, bool aligned_q, int rows, int heads, int rope,
@@ -172,10 +172,28 @@ __global__ __launch_bounds__(256) void sparse_fp8_fp4_paged_mqa_logits__prepare_
                     freq=(i&1) ? make_float2(word.z,word.w) : make_float2(word.x,word.y);
                 } else freq=reinterpret_cast<const float2*>(frequency+f)[0];
                 float c=freq.x,t=freq.y;
-                re[i]=bf16_round(r*c-s*t); im[i]=bf16_round(r*t+s*c);
+                re[i]=bf16_round(r*c-s*t);
+                if constexpr(Int8) im[i]=bf16_round(fmaf(s,c,r*t));
+                else im[i]=bf16_round(r*t+s*c);
             } else {re[i]=r;im[i]=s;}
             amax=fmaxf(amax,fmaxf(fabsf(re[i]),fabsf(im[i])));
         }
+        if constexpr(Int8) {
+            #pragma unroll
+            for(int delta=Lanes/2;delta;delta/=2)
+                amax=fmaxf(amax,__shfl_xor(amax,delta,Lanes));
+            const float scale=fmaxf(amax,1.e-6f)/127.f;
+            auto* dst=payload+int64_t(qh)*128+lane*Pairs*2;
+            #pragma unroll
+            for(int i=0;i<Pairs;++i) {
+                dst[2*i]=static_cast<int8_t>(fminf(127.f,fmaxf(-127.f,nearbyintf(re[i]/scale))));
+                dst[2*i+1]=static_cast<int8_t>(fminf(127.f,fmaxf(-127.f,nearbyintf(im[i]/scale))));
+            }
+            if(lane==0) {
+                reinterpret_cast<float*>(scales)[qh]=scale;
+                weights[qh]=bf16_round(float(raw[int64_t(row)*ws0+head*ws1])*weight_scale)*scale;
+            }
+        } else {
         #pragma unroll
         for(int delta=GroupLanes/2;delta;delta/=2)amax=fmaxf(amax,__shfl_xor(amax,delta,GroupLanes));
         uint32_t bits=__float_as_uint(amax*(1.0f/6.0f));
@@ -198,8 +216,12 @@ __global__ __launch_bounds__(256) void sparse_fp8_fp4_paged_mqa_logits__prepare_
         else *reinterpret_cast<uint4*>(dst)=make_uint4(packed_words[0],packed_words[1],packed_words[2],packed_words[3]);
         uint32_t packed=uint32_t(__shfl(e,0,Lanes))+(uint32_t(__shfl(e,GroupLanes,Lanes))<<8)
             +(uint32_t(__shfl(e,2*GroupLanes,Lanes))<<16)+(uint32_t(__shfl(e,3*GroupLanes,Lanes))<<24);
+            if(lane==0) {
+                scales[qh]=packed;
+                weights[qh]=bf16_round(float(raw[int64_t(row)*ws0+head*ws1])*weight_scale);
+            }
+        }
         if(lane==0) {
-            scales[qh]=packed;weights[qh]=bf16_round(float(raw[int64_t(row)*ws0+head*ws1])*weight_scale);
             if(head==0) {
                 int length=floor_div(position+1,ratio),kept=min((length+7)/8,width);
                 lengths[row]=length;valid[row]=length>0 ? 8*(kept-1)+(length-1)%8+1 : 0;
@@ -407,7 +429,7 @@ std::vector<at::Tensor> prefill_sparse_native_prepare_query(
     const at::Tensor& q,const at::Tensor& raw,const at::Tensor& frequency,const at::Tensor& positions,
     int64_t rope,double scale,int64_t ratio,int64_t width,bool fast,c10::optional<at::Tensor> source,
     c10::optional<at::Tensor> map,c10::optional<at::Tensor> request,int64_t context,int64_t page,
-    c10::optional<at::Tensor> flags,int64_t lanes) {
+    c10::optional<at::Tensor> flags,int64_t lanes,bool native_int8) {
     TORCH_CHECK(q.is_cuda() && q.scalar_type()==at::kBFloat16 && q.dim()==3 && q.size(2)==128 && q.stride(2)==1,"q must be GPU BF16 [R,H,128]");
     auto d=q.device();int64_t rows=q.size(0),heads=q.size(1);
     TORCH_CHECK(heads>0 && heads<=32 && heads%4==0 && raw.device()==d && raw.scalar_type()==at::kBFloat16 && raw.dim()==2 && raw.size(0)==rows && raw.size(1)==heads,"invalid BF16 head weights");
@@ -417,8 +439,8 @@ std::vector<at::Tensor> prefill_sparse_native_prepare_query(
     TORCH_CHECK(lanes==4 || lanes==8 || lanes==16,"lanes must be 4,8 or16");
     at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(d);
     auto i=q.options().dtype(at::kInt);std::vector<at::Tensor> out;
-    out.push_back(at::empty({rows,1,heads,64},q.options().dtype(at::kChar)));
-    out.push_back(at::empty({rows,1,heads},i));out.push_back(at::empty({rows,heads},q.options().dtype(at::kFloat)));
+    out.push_back(at::empty({rows,1,heads,native_int8 ? 128 : 64},q.options().dtype(at::kChar)));
+    out.push_back(at::empty({rows,1,heads},native_int8 ? q.options().dtype(at::kFloat) : i));out.push_back(at::empty({rows,heads},q.options().dtype(at::kFloat)));
     for(int n=0;n<4;++n)out.push_back(at::empty({rows},i));
     Geometry g;at::Tensor f;
     if(source) {
@@ -433,12 +455,31 @@ std::vector<at::Tensor> prefill_sparse_native_prepare_query(
         && positions.is_contiguous() && frequency.stride(0)==32 && frequency.stride(1)==1
         && source->size(1)==2048 && source->stride(0)==2048 && page==64 && aligned_q
         && reinterpret_cast<uintptr_t>(q.data_ptr())%16==0 && reinterpret_cast<uintptr_t>(frequency.data_ptr())%16==0;
-    #define ARGS q.data_ptr<at::BFloat16>(),raw.data_ptr<at::BFloat16>(),reinterpret_cast<const float*>(frequency.data_ptr()),positions.data_ptr(),positions.scalar_type()==at::kLong,aligned_q,rows,heads,rope,float(scale),ratio,width,fast,q.stride(0),q.stride(1),raw.stride(0),raw.stride(1),positions.stride(0),frequency.stride(0)*2,frequency.stride(1)*2,out[0].data_ptr<int8_t>(),out[1].data_ptr<int32_t>(),out[2].data_ptr<float>(),out[3].data_ptr<int32_t>(),out[4].data_ptr<int32_t>(),out[5].data_ptr<int32_t>(),out[6].data_ptr<int32_t>(),g
+    #define ARGS q.data_ptr<at::BFloat16>(),raw.data_ptr<at::BFloat16>(),reinterpret_cast<const float*>(frequency.data_ptr()),positions.data_ptr(),positions.scalar_type()==at::kLong,aligned_q,rows,heads,rope,float(scale),ratio,width,fast,q.stride(0),q.stride(1),raw.stride(0),raw.stride(1),positions.stride(0),frequency.stride(0)*2,frequency.stride(1)*2,out[0].data_ptr<int8_t>(),reinterpret_cast<int32_t*>(out[1].data_ptr()),out[2].data_ptr<float>(),out[3].data_ptr<int32_t>(),out[4].data_ptr<int32_t>(),out[5].data_ptr<int32_t>(),out[6].data_ptr<int32_t>(),g
     #define LAUNCH(L,C,G,T) if(fast) {hipLaunchKernelGGL((sparse_fp8_fp4_paged_mqa_logits__prepare_query<L,C,true>),dim3(G),dim3(T),0,stream,ARGS);} else {hipLaunchKernelGGL((sparse_fp8_fp4_paged_mqa_logits__prepare_query<L,C,false>),dim3(G),dim3(T),0,stream,ARGS);}
     #define DENSE_QUERY(L,G,T) if(direct) {hipLaunchKernelGGL((sparse_fp8_fp4_paged_mqa_logits__prepare_query<L,true,true,true,true>),dim3(G),dim3(T),0,stream,ARGS);} else {hipLaunchKernelGGL((sparse_fp8_fp4_paged_mqa_logits__prepare_query<L,true,true,true>),dim3(G),dim3(T),0,stream,ARGS);}
-    bool fused_sort=dense && fast && rows<=32;
+    // Reuse the certified short-row geometry for INT8 without changing its
+    // FMA/RNE quantization. This also distributes page gathers across rows;
+    // the same sort preserves candidate multiplicity and refreshes flags.
+    const bool short_int8=native_int8 && dense && rows<=32;
+    bool fused_sort=short_int8 || (!native_int8 && dense && fast && rows<=32);
     #define SHORT_QUERY(L,G,T) if(direct) {hipLaunchKernelGGL((sparse_fp8_fp4_paged_mqa_logits__prepare_query<L,true,true,true,true,true>),dim3(G),dim3(T),0,stream,ARGS);} else {hipLaunchKernelGGL((sparse_fp8_fp4_paged_mqa_logits__prepare_query<L,true,true,true,false,true>),dim3(G),dim3(T),0,stream,ARGS);}
+    #define INT8_QUERY(L,C,G,T) hipLaunchKernelGGL((sparse_fp8_fp4_paged_mqa_logits__prepare_query<L,C,false,false,false,false,true>),dim3(G),dim3(T),0,stream,ARGS)
+    #define SHORT_INT8_QUERY(L,G,T) hipLaunchKernelGGL((sparse_fp8_fp4_paged_mqa_logits__prepare_query<L,true,false,true,false,true,true>),dim3(G),dim3(T),0,stream,ARGS)
     if(rows) {
+        if(native_int8) {
+            if(short_int8) {
+                if(lanes==4) {SHORT_INT8_QUERY(4,rows,128);}
+                else if(lanes==8) {SHORT_INT8_QUERY(8,rows,256);}
+                else {SHORT_INT8_QUERY(16,rows*2,256);}
+            }
+            else if(source && lanes==4) {INT8_QUERY(4,true,rows,128);}
+            else if(source && lanes==8) {INT8_QUERY(8,true,rows,256);}
+            else if(source) {INT8_QUERY(16,true,rows*2,256);}
+            else if(lanes==4) {INT8_QUERY(4,false,(rows*heads+31)/32,128);}
+            else if(lanes==8) {INT8_QUERY(8,false,(rows*heads+31)/32,256);}
+            else {INT8_QUERY(16,false,(rows*heads+15)/16,256);}
+        } else
         if(fused_sort) {
             bool direct=ratio==1 && positions.scalar_type()==at::kInt && map->scalar_type()==at::kInt && request->scalar_type()==at::kInt;
             if(lanes==4){SHORT_QUERY(4,rows,128)}
@@ -463,6 +504,8 @@ std::vector<at::Tensor> prefill_sparse_native_prepare_query(
     #undef LAUNCH
     #undef DENSE_QUERY
     #undef SHORT_QUERY
+    #undef INT8_QUERY
+    #undef SHORT_INT8_QUERY
     return out;
 }
 std::vector<at::Tensor> prefill_sparse_native_prepare_candidates(

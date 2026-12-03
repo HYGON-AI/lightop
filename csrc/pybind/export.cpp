@@ -156,7 +156,11 @@ void bind_prefill_sparse_fusion(pybind11::module_& m) {
 #endif
   m.attr("PREFILL_SPARSE_SORT_ABI") = 1;
   m.attr("PREFILL_SPARSE_FUSION_ABI")=1;
-  m.def("prefill_sparse_native_prepare_query", &prefill_sparse_native_prepare_query);
+  m.def("prefill_sparse_native_prepare_query", &prefill_sparse_native_prepare_query,
+        py::arg("q"), py::arg("raw"), py::arg("frequencies"), py::arg("positions"),
+        py::arg("rope"), py::arg("weight_scale"), py::arg("ratio"), py::arg("width"), py::arg("fast"),
+        py::arg("source"), py::arg("request_map"), py::arg("request_id"), py::arg("context"),
+        py::arg("page"), py::arg("flags"), py::arg("lanes"), py::arg("native_int8") = false);
   m.def("prefill_sparse_native_prepare_candidates", &prefill_sparse_native_prepare_candidates);
   m.def("prefill_sparse_native_finalize", &prefill_sparse_native_finalize);
   m.def("prefill_sparse_sort_candidates", &prefill_sparse_sort_candidates);
@@ -1709,7 +1713,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ordered_mqa_logits_bf16", &lightop::mqa_bf16::ordered_mqa_logits,
         py::arg("q"), py::arg("k"), py::arg("weights"), py::arg("lengths"), py::arg("width"),
         py::arg("slots") = std::nullopt, py::arg("blocks") = std::nullopt);
-  m.def("mqa_logits", &at::native::mqa_logits, "mqa_logits",
+  m.def("mqa_logits", [](torch::Tensor q, torch::Tensor k,
+      torch::Tensor weights, torch::Tensor ks, torch::Tensor ke,
+      int m, int n, int h, int d, const torch::optional<torch::Tensor>& kv_scale,
+      bool clean_logits, const torch::optional<torch::Tensor>& out, bool native_int8) {
+        if (native_int8) {
+          TORCH_CHECK(q.scalar_type() == torch::kInt8, "native_int8 requires INT8 Q");
+          return lightop::mqa_int8::mqa_logits_int8(
+              q, k, weights, ks, ke, m, n, h, d, kv_scale, clean_logits, out);
+        }
+        return at::native::mqa_logits(q, k, weights, ks, ke, m, n, h, d,
+                                      kv_scale, clean_logits, out);
+      }, "mqa_logits",
       py::arg("Q"),
       py::arg("K"),
       py::arg("Weights"),
@@ -1721,7 +1736,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("head_dim"),
       py::arg("KV_scale") = torch::nullopt, 
       py::arg("clean_logits") = true,
-      py::arg("D_out") = torch::nullopt);
+      py::arg("D_out") = torch::nullopt,
+      py::arg("native_int8") = false);
   m.def("mqa_logits_topk_sampled_int8", &lightop::mqa_int8::mqa_logits_topk_sampled_int8,
       py::arg("q"),
       py::arg("k"),
@@ -1749,6 +1765,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("num_k_slots"), py::arg("max_request_work"));
   m.def("dsv41_gather_index_k_fp4", &lightop::fp4_mqa::dsv41_gather_index_k_fp4,
         py::arg("cache"), py::arg("slots"), py::arg("page_size"));
+  m.def("dsv41_indexer_rope_int8", &lightop::fp4_mqa::dsv41_indexer_rope_int8,
+        py::arg("input"), py::arg("frequencies"), py::arg("positions"),
+        py::arg("raw_weights") = std::nullopt, py::arg("weight_scale") = 1.0,
+        py::arg("cache") = std::nullopt, py::arg("locations") = std::nullopt,
+        py::arg("page_size") = 64, py::arg("ratio") = 1,
+        py::arg("norm_weight") = std::nullopt, py::arg("epsilon") = 1e-6);
+  m.def("dsv41_gather_index_k_int8", &lightop::fp4_mqa::dsv41_gather_index_k_int8,
+        py::arg("cache"), py::arg("slots"), py::arg("page_size") = 64);
   m.def("fp8_fp4_mqa_logits", &lightop::fp4_mqa::fp8_fp4_mqa_logits,
         py::arg("q"), py::arg("kv"), py::arg("weights"),
         py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"),
@@ -1765,6 +1789,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("context_lens"), py::arg("block_table"),
         py::arg("max_context_len"), py::arg("persistent_ctas"),
         py::arg("waves"), py::arg("tiles"), py::arg("rows_per_request"));
+  m.def("_indexer_logits_paged_int8", &lightop::deep_gemm::indexer_logits_paged_int8,
+        py::arg("q"), py::arg("cache"), py::arg("weights"), py::arg("context_lens"),
+        py::arg("block_table"), py::arg("max_context_len"), py::arg("table_block_size") = 64,
+        py::arg("candidate_blocks") = std::nullopt, py::arg("candidate_block_size") = 8,
+        py::arg("clean_logits") = true);
+  m.attr("_indexer_logits_paged_int8_abi") = 1;
   m.def("paged_mqa_logits_persisten", &lightop::deep_gemm::paged_mqa_logits_persisten,
         "dense persistent paged MQA logits with per-request KV reuse",
         py::arg("q"), py::arg("fused_kv_cache"), py::arg("weights"),

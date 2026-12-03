@@ -13,6 +13,16 @@ namespace deep_gemm {
 
 torch::Tensor get_paged_mqa_logits_metadata(const torch::Tensor& context_lens, int block_kv, int num_sms);
 
+// Native INT8 scoring over a physical block table, optionally selecting logical
+// candidate blocks. K remains page-planar throughout; no gathered BF16 buffer.
+torch::Tensor indexer_logits_paged_int8(
+    const torch::Tensor& q, const torch::Tensor& cache,
+    const torch::Tensor& weights, const torch::Tensor& context_lens,
+    const torch::Tensor& block_table, int64_t max_context_len,
+    int64_t table_block_size = 64,
+    const std::optional<torch::Tensor>& candidate_blocks = std::nullopt,
+    int64_t candidate_block_size = 8, bool clean_logits = true);
+
 torch::Tensor paged_mqa_logits(const torch::Tensor& q,
                                const torch::Tensor& fused_kv_cache,
                                const torch::Tensor& weights,
