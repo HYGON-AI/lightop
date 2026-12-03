@@ -174,3 +174,102 @@ assert FuseSoftmax is not None
 assert FusedScaleMaskSoftmax is not None
 '''
     subprocess.run([sys.executable, "-c", script], check=True)
+
+
+def test_phase4_registry_module_routing_and_c_shell():
+    from pathlib import Path
+    import importlib
+    import lightop
+    from lightop.core import MODULES, native_binaries, owner_binary
+
+    expected_modules = {
+        "rmsnorm",
+        "mqa_logits",
+        "marlin_w4a16",
+        "marlin_w4a8",
+        "marlin_w4fp8",
+        "layernorm",
+        "groupnorm",
+        "moe",
+        "asm_gemm",
+        "lmslim_gemm",
+        "kvcache",
+        "quant",
+        "attention_prep",
+        "topk_sampling",
+        "activation",
+        "dense_gemm",
+        "softmax",
+        "tensor_cp",
+        "vision_loss",
+    }
+    assert expected_modules == set(MODULES.keys())
+
+    routed_symbols = (
+        ("tensor_cp", "sum_opt"),
+        ("tensor_cp", "mean_opt"),
+        ("tensor_cp", "ds_concat"),
+        ("tensor_cp", "batch_linear_assignment"),
+        ("tensor_cp", "fill_zeros"),
+        ("tensor_cp", "reshape_to_float"),
+        ("tensor_cp", "add_int8"),
+        ("tensor_cp", "sub_int8"),
+        ("tensor_cp", "pack_padded_sequence_custom"),
+        ("tensor_cp", "engram_hash_ids_hcu"),
+        ("tensor_cp", "interleave_rows_"),
+        ("tensor_cp", "make_interleave_plan_"),
+        ("vision_loss", "grid_sample_forward_autograd"),
+        ("vision_loss", "grid_sample_forward"),
+        ("vision_loss", "grid_sample_backward"),
+        ("vision_loss", "accelerate_rnnt_loss"),
+        ("vision_loss", "accelerate_ctc_loss"),
+        ("vision_loss", "bilinear_upsample"),
+        ("vision_loss", "bilinear_upsample_backward"),
+        ("vision_loss", "ms_deform_attn_forward"),
+        ("vision_loss", "ms_deform_attn_backward"),
+        ("vision_loss", "box_cost"),
+        ("vision_loss", "encode_reg_t"),
+        ("vision_loss", "forward_polyfill_cuda"),
+        ("vision_loss", "backward_polyfill_cuda"),
+        ("vision_loss", "forward_polyfill_lightop"),
+        ("vision_loss", "backward_polyfill_lightop"),
+    )
+    for group, symbol in routed_symbols:
+        assert hasattr(lightop.op, symbol), f"missing Phase 4 export: {symbol}"
+        binary_name = Path(owner_binary(symbol)).name
+        assert binary_name.startswith(f"module_{group}."), (
+            f"{symbol} routed to {binary_name!r} instead of module_{group}"
+        )
+
+    # Verify lightop._C is retained as a minimal compatibility shell.
+    c_mod = importlib.import_module("lightop._C")
+    public_c_exports = [n for n in dir(c_mod) if not n.startswith("__")]
+    assert public_c_exports == [], f"Unexpected exports left in lightop._C: {public_c_exports}"
+    binaries = native_binaries()
+    assert "lightop._C" in binaries and Path(binaries["lightop._C"]).name.startswith("_C.")
+
+
+def test_selective_phase4_module_imports():
+    script = '''
+import lightop
+for name in ("rms_norm_dynamic_per_token_quant", "fused_clamp_smooth"):
+    if hasattr(lightop.op, name):
+        delattr(lightop.op, name)
+from lightop.tensor import batch_linear_assignment, ds_cat, fill_zeros, mean, reshape_to_float, sum as lop_sum
+from lightop.vision import GridSample, bilinear_upsample, bilinear_upsample_backward
+from lightop.loss import CTCLoss, RNNTLoss
+from lightop.engram import engram_hash_ids_hcu
+assert callable(batch_linear_assignment)
+assert callable(ds_cat)
+assert callable(fill_zeros)
+assert callable(mean)
+assert callable(reshape_to_float)
+assert callable(lop_sum)
+assert GridSample is not None
+assert callable(bilinear_upsample)
+assert callable(bilinear_upsample_backward)
+assert CTCLoss is not None
+assert RNNTLoss is not None
+assert callable(engram_hash_ids_hcu)
+'''
+    subprocess.run([sys.executable, "-c", script], check=True)
