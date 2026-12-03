@@ -642,19 +642,21 @@ __device__ __forceinline__ void score_split(const Args& a, const RowQ<H, SharedB
                 // slot. Empty KV lanes still take part in every copy and MMAC.
                 __shared__ unsigned scale_lds[kWaves][kScaleColumns * 4];
                 const int lane = group * kScaleColumns + row;
+                // Issue the payload reads for every live tile before consuming the first pair.
+                intx2 first_half[kTilesPerWave]{}, second_half[kTilesPerWave]{};
+#pragma unroll
+                for (int tile = 0; tile < kTilesPerWave; ++tile) {
+                    if (payload[tile]) {
+                        const auto* src = reinterpret_cast<const intx2*>(payload[tile] + group * 8);
+                        first_half[tile] = src[0];
+                        second_half[tile] = src[4];
+                    }
+                }
+                __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
                 for (int tile = 0; tile < kTilesPerWave; tile += 2) {
                     const int start = base + tile * kTile;
                     if (start >= reach) break;
-                    intx2 k0[2]{}, k1[2]{};
-#pragma unroll
-                    for (int t = 0; t < 2; ++t) {
-                        if (payload[tile + t]) {
-                            const auto* src = reinterpret_cast<const intx2*>(payload[tile + t] + group * 8);
-                            k0[t] = src[0];
-                            k1[t] = src[4];
-                        }
-                    }
 #pragma unroll
                     for (int i = 0; i < Rows; ++i) {
                         if (start >= visible[i]) continue;
@@ -667,13 +669,13 @@ __device__ __forceinline__ void score_split(const Args& a, const RowQ<H, SharedB
                                                   group == 2 ? sw[tile + 1] :
                                                   HT > 1 ? q[i].fp4_scales[h + 1] : 0x7f7f7f7fu;
                             auto initial = stage_fp4_scales(scale_lds[wave], word, wave, lane, acc[0][h]);
-                            acc[0][h] = native_tile_dot<0, 4>(k0[0], k1[0], q[i].fp4[h], initial);
+                            acc[0][h] = native_tile_dot<0, 4>(first_half[tile], second_half[tile], q[i].fp4[h], initial);
                             if constexpr (HT > 1)
-                                acc[0][h + 1] = native_tile_dot<0, 12>(k0[0], k1[0], q[i].fp4[h + 1], {});
+                                acc[0][h + 1] = native_tile_dot<0, 12>(first_half[tile], second_half[tile], q[i].fp4[h + 1], {});
                             if (start + kTile < visible[i]) {
-                                acc[1][h] = native_tile_dot<8, 4>(k0[1], k1[1], q[i].fp4[h], {});
+                                acc[1][h] = native_tile_dot<8, 4>(first_half[tile + 1], second_half[tile + 1], q[i].fp4[h], {});
                                 if constexpr (HT > 1)
-                                    acc[1][h + 1] = native_tile_dot<8, 12>(k0[1], k1[1], q[i].fp4[h + 1], {});
+                                    acc[1][h + 1] = native_tile_dot<8, 12>(first_half[tile + 1], second_half[tile + 1], q[i].fp4[h + 1], {});
                             }
                         }
 #pragma unroll
