@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <torch/extension.h>
+#include "../include/fuse_mhc.h"
 
 namespace at::native {
 torch::Tensor minimax_cp_fp8_pack(torch::Tensor,torch::Tensor,torch::Tensor,double,double,bool,bool);
@@ -2234,6 +2235,14 @@ m.def("main_kv_loc_to_compact", &at::native::main_kv_loc_to_compact, py::arg("lo
  m.def("ep_build_m_indices", &at::native::ep_build_m_indices,"ep_build_m_indices");
  m.def("ep_fused_fp8_quant_scatter", &at::native::ep_fused_fp8_quant_scatter,"ep_fused_fp8_quant_scatter");
  m.def("quantize_nope_fp8_rope_bf16_pack_store", &at::native::quantize_nope_fp8_rope_bf16_pack_store, "quantize_nope_fp8_rope_bf16_pack_store");
+ m.def("fuse_mhc", &lightop::mhc::fuse_mhc,
+        py::arg("x"), py::arg("residual"), py::arg("pre"), py::arg("post"), py::arg("comb"),
+        py::arg("fn"), py::arg("mix_scales"), py::arg("mix_bases"), py::arg("rmsnorm_weight"),
+        py::arg("num_sinkhorn_iters") = 20,
+        py::arg("hc_norm_eps") = 1e-6, py::arg("hc_pre_eps") = 1e-6,
+        py::arg("hc_post_scale") = 2.0, py::arg("sinkhorn_eps") = 1e-6,
+        py::arg("rmsnorm_eps") = 1e-6, py::arg("rmsnorm_scale") = 1.0, py::arg("solution") = -1,
+        py::arg("combine_fma") = false);
  m.def("supports_mhc_repeat_cp_sglang", &at::native::supports_mhc_repeat_cp_sglang,
        "Metadata-only SGLang mHC repeat+CP preflight",
        py::arg("hidden_states"), py::arg("hc_mult"), py::arg("cp_size"), py::arg("cp_rank"));

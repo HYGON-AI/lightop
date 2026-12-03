@@ -20,7 +20,8 @@ from ..dsv4_prefill import (
     dsv41_rope_fake_quant_store,
 )
 from .fused_infer_attention import fused_infer_attention
-from .mhc import mhc_repeat_cp_sglang, supports_mhc_repeat_cp_sglang
+from .mhc import (fuse_mhc, mhc_repeat_cp_sglang, prepare_fuse_mhc_weight,
+                  supports_mhc_repeat_cp_sglang)
 from .mqa import (
     fp8_fp4_paged_sparse_mqa_logits,
     prefill_sparse_mqa_fused,
@@ -127,6 +128,8 @@ __all__ = [
     "get_paged_sparse_mqa_logits_metadata",
     "gammarms_rotary_embedding_fuse_with_kv_store",
     "gammarms_rotary_embedding_fuse_with_kv_store_fake",
+    "fuse_mhc",
+    "prepare_fuse_mhc_weight",
     "mhc_repeat_cp_sglang",
     "mimo_v2_split_rope_vscale_kv_store",
     "gather_paged_index_rows",
