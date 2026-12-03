@@ -22,6 +22,8 @@ from ..dsv4_prefill import (
 from .fused_infer_attention import fused_infer_attention
 from .mhc import mhc_repeat_cp_sglang, supports_mhc_repeat_cp_sglang
 from .mqa import (
+    dsv41_gather_index_k_int8,
+    dsv41_indexer_rope_int8,
     fp8_fp4_paged_sparse_mqa_logits,
     prefill_sparse_mqa_fused,
     sparse_fp8_fp4_paged_mqa_logits,
@@ -39,6 +41,7 @@ from .mqa import (
     paged_mqa_topk_sampled_int8,
     ordered_mqa_logits_bf16,
     paged_mqa_logits_fp4,
+    sparse_paged_mqa_logits,
     paged_mqa_logits_route_lens,
     page_mqa_logits_sparse_mask,
     dsv41_candidate_block_table,
@@ -93,6 +96,9 @@ from .rope import (
 
 __all__ = [
     "fused_infer_attention",
+    "dsv41_gather_index_k_int8",
+    "dsv41_indexer_rope_int8",
+    "sparse_paged_mqa_logits",
     "COMBINE_TOPK_SWA_INDICES_ABI",
     "combine_topk_swa_indices_hcu",
     "minimax31_project_qkv",
