@@ -14,6 +14,7 @@ from .config_smooth_gemm import (
 )
 from .config_deepgemm import gemm_w8a8_deepgemm_masked_config
 from .config import get_awq_w4a16_gemm_marlin_config
+from .tuning import scaled_w8a8_solution
 from .config_paged_mqa import select_grouped_int8_paged_mqa_schedule
 
 
@@ -136,13 +137,33 @@ def gemm_w8a8_smooth(a, b, scale_a, scale_b, bias, out_dtype, *,
     use_gemm_w8s8_smooth_print = os.getenv("LIGHTOP_GEMM_W8A8_SMOOTH_PRINT", "0")
     if use_gemm_w8s8_smooth_print == "1":
         print(f"[LIGHTOP] gemm_w8a8_smooth: m={m}, n={n}, k={k}, scale_a.shape={scale_a.shape}, scale_b.shape={scale_b.shape}, bias={bias}, out_dtype={out_dtype}")
-    # The native plan cache validates layout, scales and hardware once per call.
-    if _int8_blaslt_scaled_mm is not None and out_dtype == torch.bfloat16 and bias is None:
+    if (out_dtype == torch.bfloat16 and bias is None and a.is_cuda
+            and a.dtype == b.dtype == torch.int8 and b.shape == (k, n)
+            and b.stride() == (1, k) and a.device == b.device == scale_a.device == scale_b.device
+            and scale_a.dtype == scale_b.dtype == torch.float32
+            and scale_a.shape == (m, 1) and scale_b.shape == (n, 1)
+            and scale_a.is_contiguous() and scale_b.is_contiguous()):
+        choice = scaled_w8a8_solution(m, n, k, a.device)
+        if choice is not None:
+            backend, solution = choice
+            if backend == "lt" and _int8_blaslt_scaled_mm is not None:
+                output = _int8_blaslt_scaled_mm(a, b, scale_a, scale_b, solution)
+                if output is not None:
+                    return True, output
+            if backend == "asm" and k % 256 == 0 and not isNOt_exist_co_dir():
+                return True, op.gemm_w8a8_smooth_asm(
+                    a, b, scale_a, scale_b, None, out_dtype, m, n, k, True, solution)
+
+        # Preserve existing prefill defaults only on the hardware they were tuned for.
         cached_algo = _W8A8_SMOOTH_GFX936_CACHED_ALGOS.get((m, k, n))
-        if cached_algo is not None and os.getenv("HIPBLASLT_TENSILE_LIBPATH"):
-            output = _int8_blaslt_scaled_mm(a, b, scale_a, scale_b, cached_algo)
-            if output is not None:
-                return True, output
+        if (cached_algo is not None and _int8_blaslt_scaled_mm is not None
+                and os.getenv("HIPBLASLT_TENSILE_LIBPATH")):
+            properties = torch.cuda.get_device_properties(a.device)
+            if (properties.gcnArchName.partition(":")[0] == "gfx936"
+                    and properties.multi_processor_count == 80):
+                output = _int8_blaslt_scaled_mm(a, b, scale_a, scale_b, cached_algo)
+                if output is not None:
+                    return True, output
 
     # Only the measured gfx936/80CU prefill shapes use the fused BLASLt path.
     if (m in (4046, 4096)

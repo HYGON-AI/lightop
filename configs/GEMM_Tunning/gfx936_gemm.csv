@@ -1,0 +1,7 @@
+arch,cu_count,op,backend,m,n,k,solution,transA,transB,batch_count,alpha,beta,lda,ldb,ldc,input_type,output_type,compute_type
+gfx936,80,w8a8_outer_nobias,lightop_lt,20,4096,2048,11751,T,N,1,1,0,2048,2048,4096,i8_r,bf16_r,i32_r
+gfx936,80,w8a8_outer_nobias,lightop_lt,20,4096,4096,11751,T,N,1,1,0,4096,4096,4096,i8_r,bf16_r,i32_r
+gfx936,80,w8a8_outer_nobias,lightop_lt,20,4096,14336,11751,T,N,1,1,0,14336,14336,4096,i8_r,bf16_r,i32_r
+gfx936,80,w8a8_outer_nobias,lightop_lt,20,28672,4096,11765,T,N,1,1,0,4096,4096,28672,i8_r,bf16_r,i32_r
+gfx936,80,mhc_projection,lightop_lt,2048,48,20480,9610,T,N,1,1,0,20480,20480,48,bf16_r,f32_r,f32_r
+gfx936,80,mhc_projection,lightop_lt,4096,48,20480,9610,T,N,1,1,0,20480,20480,48,bf16_r,f32_r,f32_r
