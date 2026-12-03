@@ -19,14 +19,15 @@ def _library(path):
         from .core import native_binaries
 
         bins = native_binaries()
-        path = bins.get("lightop._C")
+        path = bins.get("lightop._ext.module_dense_gemm")
         if not path:
             op_file = getattr(op, "__file__", None)
             if op_file and op_file.endswith(".so"):
                 path = op_file
             else:
                 raise RuntimeError(
-                    "minimax31_decode_lt requires the lightop._C native module"
+                    "minimax31_decode_lt requires the dense_gemm native module "
+                    "(lightop._ext.module_dense_gemm)"
                 )
         prefix = "lightop_minimax31_"
     else:

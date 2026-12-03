@@ -149,5 +149,44 @@
             "./csrc/kernels/sampling/*.cu",
             "./csrc/kernels/topk/binding_topk_sampling.cpp"
         ]
+    },
+    "activation": {
+        "extension": "lightop._ext.module_activation",
+        "sources": [
+            "./csrc/kernels/gated_activation/*.cu",
+            "./csrc/kernels/activation_elementwise.cu",
+            "./csrc/kernels/activation_kernels_opt.cu",
+            "./csrc/kernels/relu2.cu",
+            "./csrc/kernels/bias_swiglu.cu",
+            "./csrc/kernels/fuse_bias_gelu.cu",
+            "./csrc/kernels/fuse_relu_dropout.cu",
+            "./csrc/kernels/fuse_dropout_add.cu",
+            "./csrc/kernels/fuse_bias_dropout_add.cu",
+            "./csrc/kernels/droppath.cu",
+            "./csrc/kernels/gated_activation/binding_activation.cpp"
+        ]
+    },
+    "dense_gemm": {
+        "extension": "lightop._ext.module_dense_gemm",
+        "sources": [
+            "./csrc/kernels/bmm_scale/fused_bmm.cu",
+            "./csrc/kernels/gemm.cu",
+            "./csrc/kernels/w8a16.cu",
+            "./csrc/kernels/w8a8_smooth.cu",
+            "./csrc/kernels/fuse_linear_bias.cu",
+            "./csrc/kernels/hc_mix_stats.cu",
+            "./csrc/kernels/hc_mix_sinkhorn.cu",
+            "./csrc/kernels/dpskv4_hc_head_fused.cu",
+            "./csrc/minimax31/decode_lt/lt_plans.cpp",
+            "./csrc/kernels/bmm_scale/binding_dense_gemm.cpp"
+        ]
+    },
+    "softmax": {
+        "extension": "lightop._ext.module_softmax",
+        "sources": [
+            "./csrc/kernels/softmax/*.cu",
+            "./csrc/kernels/scaledmask/*.cu",
+            "./csrc/kernels/softmax/binding_softmax.cpp"
+        ]
     }
 }

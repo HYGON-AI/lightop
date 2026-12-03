@@ -104,3 +104,73 @@ assert callable(hipblaslt_w8a8_gemm)
 assert callable(rocblas_scaled_mm_nn)
 '''
     subprocess.run([sys.executable, "-c", script], check=True)
+
+
+def test_phase3b_registry_and_module_routing():
+    from pathlib import Path
+    import lightop
+    from lightop.core import MODULES, owner_binary
+
+    expected_modules = {
+        "rmsnorm",
+        "mqa_logits",
+        "marlin_w4a16",
+        "marlin_w4a8",
+        "marlin_w4fp8",
+        "layernorm",
+        "groupnorm",
+        "moe",
+        "asm_gemm",
+        "lmslim_gemm",
+        "kvcache",
+        "quant",
+        "attention_prep",
+        "topk_sampling",
+        "activation",
+        "dense_gemm",
+        "softmax",
+    }
+    assert expected_modules.issubset(MODULES.keys())
+
+    routed_symbols = (
+        ("activation", "droppath_forward_autograd"),
+        ("activation", "fuse_silu_mul_clamp_quant"),
+        ("activation", "SILU_CLAMP_QUANT_ROUNDING_VERSION"),
+        ("activation", "swiglu_oai_int8_quant_contiguous_tables"),
+        ("activation", "silu_and_mul_opt"),
+        ("dense_gemm", "fused_linear_bias_forward_autograd"),
+        ("dense_gemm", "create_gemmbias_handle"),
+        ("dense_gemm", "fused_bmm"),
+        ("dense_gemm", "gemm_w4_a16"),
+        ("dense_gemm", "hc_mix_stats_sinkhorn_bf16x3"),
+        ("dense_gemm", "dpskv4_hc_head_fused"),
+        ("softmax", "softmax_forward_autograd"),
+        ("softmax", "scaled_masked_softmax_forward_autograd"),
+        ("softmax", "get_batch_per_block"),
+        ("softmax", "topk_softmax"),
+    )
+    for group, symbol in routed_symbols:
+        assert hasattr(lightop.op, symbol), f"missing Phase 3B export: {symbol}"
+        binary_name = Path(owner_binary(symbol)).name
+        assert binary_name.startswith(f"module_{group}."), (
+            f"{symbol} routed to {binary_name!r} instead of module_{group}"
+        )
+
+
+def test_selective_phase3b_module_imports():
+    script = '''
+import lightop
+for name in ("rms_norm_dynamic_per_token_quant", "fused_clamp_smooth"):
+    if hasattr(lightop.op, name):
+        delattr(lightop.op, name)
+from lightop.activation import fuse_silu_mul_clamp_quant, DropPath
+from lightop.gemm_ops import gemm_w4a16, fused_bmm
+from lightop.attention import FuseSoftmax, FusedScaleMaskSoftmax
+assert callable(fuse_silu_mul_clamp_quant)
+assert DropPath is not None
+assert callable(gemm_w4a16)
+assert callable(fused_bmm)
+assert FuseSoftmax is not None
+assert FusedScaleMaskSoftmax is not None
+'''
+    subprocess.run([sys.executable, "-c", script], check=True)
