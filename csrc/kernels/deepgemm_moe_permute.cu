@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <cub/block/block_scan.cuh>
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -374,7 +376,7 @@ __launch_bounds__(BLOCK_SIZE) __global__ void quant_scatter_opt_kernel(
 
 template <typename T, typename ScaleT, typename TopKType,
           int SCATTER_THREADS_PER_GROUP, int SCATTER_MAX_K>
-__launch_bounds__(1024) __global__
+__launch_bounds__(SCATTER_THREADS_PER_GROUP * SCATTER_MAX_K) __global__
     void ep_scatter_kernel(const T *__restrict__ aq,            // int8
                            const ScaleT *__restrict__ aq_scale, // float
                            const TopKType *__restrict__ topk_ids,
@@ -959,7 +961,7 @@ __global__ void ep_gather_kernel(
     const bool accumulate
 ) {
   
-    constexpr int VEC_SIZE = 8;
+    constexpr int VEC_SIZE = 16 / sizeof(scalar_t);
     using VecType = AlignedVector<scalar_t, VEC_SIZE>;
 
     const int col_offset_base = blockIdx.x * blockDim.x * VEC_SIZE;
@@ -1055,6 +1057,25 @@ void launch_ep_scatter(
             inv_perm_ptr, m_indices_ptr, num_tokens, K, local_num_experts, H,
             expert_map_size, has_expert_map);
     return;
+  }
+
+  // This tuning override is only for large Top4 prefill batches. The
+  // two-token CTA above still owns the small-batch range, including 4096.
+  if (K == 4 && H == 6144 && HS == 1 && !has_expert_map) {
+    const char* threads = std::getenv("LIGHTOP_EP_SCATTER_TOP4_THREADS");
+    if (threads != nullptr && std::strcmp(threads, "512") == 0) {
+      constexpr int SCATTER_THREADS_PER_GROUP = 128;
+      constexpr int SCATTER_MAX_K = 4;
+      ep_scatter_kernel<data_t, scale_t, TopKType, SCATTER_THREADS_PER_GROUP,
+                        SCATTER_MAX_K>
+          <<<num_tokens, SCATTER_THREADS_PER_GROUP * SCATTER_MAX_K,
+             H * sizeof(data_t), stream>>>(
+              aq_ptr, aq_scale_ptr, topk_ids.data_ptr<TopKType>(),
+              expert_map_ptr, expert_counters_ptr, aq_out_ptr, aq_scale_out_ptr,
+              inv_perm_ptr, m_indices_ptr, num_tokens, K, local_num_experts, H,
+              HS, expert_map_size, has_expert_map);
+      return;
+    }
   }
 
   if (K <= 8) {
@@ -1317,23 +1338,14 @@ void ep_gather(
             TORCH_CHECK(hidden_size % VEC_SIZE == 0, "Hidden size must be divisible by vector size");
 
             int threads_per_block = 256;
-            int elements_per_thread = VEC_SIZE;
-            int elements_per_block = threads_per_block * elements_per_thread;
-            int grid_x = (hidden_size + elements_per_block - 1) / elements_per_block;
-            int grid_y = num_tokens;
-
-            bool is_deepseek_config = (hidden_size == 7168) && (VEC_SIZE == 8);
-            // 7168 * 8 128线程*8 = 7168 loop 8次
-            if (is_deepseek_config) {
+            const bool is_deepseek_config = hidden_size == 7168 && VEC_SIZE == 8;
+            const bool is_4096_config = hidden_size == 4096 && num_tokens >= 256 && num_tokens <= 512;
+            if (is_deepseek_config || is_4096_config) {
                 threads_per_block = 128;
-                grid_x = 7;
             }
-
-            if(num_tokens >= 256 && num_tokens <= 512 && hidden_size == 4096) {
-                threads_per_block = 128;
-                grid_x = 4;
-            };
-            // if (grid_y > 65535) grid_y = 65535;
+            const int elements_per_block = threads_per_block * VEC_SIZE;
+            const int grid_x = (hidden_size + elements_per_block - 1) / elements_per_block;
+            const int grid_y = num_tokens;
             dim3 block(threads_per_block);
             dim3 grid(grid_x, grid_y);
 
