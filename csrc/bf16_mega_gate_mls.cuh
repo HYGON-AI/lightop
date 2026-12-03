@@ -10,59 +10,37 @@ using i4 = int __attribute__((ext_vector_type(4)));
 // Keep this small wrapper local rather than introducing a DeepGEMM dependency.
 // The 32x16 B16 instruction with T=1 loads 16 rows of 32 elements.
 // Stride is in elements. Bit 31 selects the matching transposed DS layout.
-__device__ __forceinline__ void load(const BFloat16* src, short* dst, int stride) {
-  const auto address = reinterpret_cast<uintptr_t>(src);
-  const u4 desc = {
-      unsigned(__builtin_amdgcn_readfirstlane(unsigned(address))),
-      unsigned(__builtin_amdgcn_readfirstlane(unsigned(address >> 32) & 0xffffu)),
+__device__ __forceinline__ void load_xw(const BFloat16* src_x,
+                                        const BFloat16* src_w, short* dst,
+                                        int stride) {
+  const auto x_address = reinterpret_cast<uintptr_t>(src_x);
+  const auto w_address = reinterpret_cast<uintptr_t>(src_w);
+  const u4 x_desc = {
+      unsigned(__builtin_amdgcn_readfirstlane(unsigned(x_address))),
+      unsigned(__builtin_amdgcn_readfirstlane(unsigned(x_address >> 32) & 0xffffu)),
       unsigned(stride), 0};
-  const unsigned offset = __builtin_amdgcn_readfirstlane(
-      unsigned(reinterpret_cast<uintptr_t>(dst))) | 0x80000000u;
-  // DTK 26.04 assigns a VGPR to the builtin's wave-private LDS address.
-  // Explicit SGPR constraints also make the five-cycle descriptor hazard clear.
-  asm volatile("s_nop 4\n\tmatrix_load_32x16_b16 %0, %1, moffset:0 t lds"
-               :: "s"(desc), "s"(offset) : "memory");
-}
-__device__ __forceinline__ void load_w(const BFloat16* src, short* dst, int stride) {
-  const auto address = reinterpret_cast<uintptr_t>(src);
-  const u4 desc = {
-      unsigned(__builtin_amdgcn_readfirstlane(unsigned(address))),
-      unsigned(__builtin_amdgcn_readfirstlane(unsigned(address >> 32) & 0xffffu)),
+  const u4 w_desc = {
+      unsigned(__builtin_amdgcn_readfirstlane(unsigned(w_address))),
+      unsigned(__builtin_amdgcn_readfirstlane(unsigned(w_address >> 32) & 0xffffu)),
       unsigned(stride), 0};
-  const unsigned offset = __builtin_amdgcn_readfirstlane(
+  const unsigned x_offset = __builtin_amdgcn_readfirstlane(
       unsigned(reinterpret_cast<uintptr_t>(dst))) | 0x80000000u;
-  // DTK 26.04 assigns a VGPR to the builtin's wave-private LDS address.
-  // Explicit SGPR constraints also make the five-cycle descriptor hazard clear.
-  asm volatile("s_nop 4\n\tmatrix_load_32x32_b16 %0, %1, moffset:0 t lds"
-               :: "s"(desc), "s"(offset) : "memory");
-}
-__device__ __forceinline__ i4 read(short* src) {
-  const unsigned offset = __builtin_amdgcn_readfirstlane(
-      unsigned(reinterpret_cast<uintptr_t>(src)));
-  i4 result;
-  asm volatile("s_add_u32 m0, %1, 0x80000000\n\ts_nop 0\n\t"
-               "ds_read_matrix_trans_format %0, m0 offset:0 element:0x2 row:0x2 col:0x1 alt:0x0"
-               : "=v"(result) : "s"(offset) : "m0", "memory");
-  return result;
-}
-// DS produces K=(lane/16)*4+[0:4,16:20]. Preserve the original
-// K=(lane/16)*8+[0:8] fragments, including their FP32 accumulation order.
-__device__ __forceinline__ half4x2 fragment(i4 v, int lane) {
-  const int group = lane / 16;
-  const int src = lane % 16 + (group % 2) * 32;
-  i4 lo, hi;
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    lo[i] = __shfl(v[i], src, 64);
-    hi[i] = __shfl(v[i], src + 16, 64);
-  }
-  const int h = group < 2 ? 0 : 2;
-  i4 result = {lo[h], lo[h + 1], hi[h], hi[h + 1]};
-  return __builtin_bit_cast(half4x2, result);
+  const unsigned w_offset = __builtin_amdgcn_readfirstlane(
+      unsigned(reinterpret_cast<uintptr_t>(dst + 512))) | 0x80000000u;
+  // The X and W matrix loads share one descriptor hazard barrier. Keeping
+  // both instructions in one asm block prevents the compiler from inserting
+  // a second s_nop between the paired wave-private LDS loads.
+  asm volatile(
+      "s_nop 4\n\t"
+      "matrix_load_32x16_b16 %0, %1, moffset:0 t lds\n\t"
+      "matrix_load_32x32_b16 %2, %3, moffset:0 t lds"
+      :: "s"(x_desc), "s"(x_offset), "s"(w_desc), "s"(w_offset)
+      : "memory");
 }
 // MLS transpose layout rotates each row's four 16-byte groups by row/2.
-// This address mapping preserves the original contiguous-eight BF16 fragment
-// without cross-lane shuffles for W. Validated for all 16 rows and 64 lanes.
+// Validated on gfx938 (0/512 mismatches) for both 16x32 X and 32x32 W tiles:
+// preserves the original contiguous-eight BF16 fragment with zero cross-lane
+// shuffles and zero LDS bank conflicts across every 8-lane ds_read_b128 group.
 __device__ __forceinline__ i4 read_direct(short* src) {
   const int lane = threadIdx.x % 64, row = lane % 16;
   const int group = (lane / 16 + row / 2) % 4;

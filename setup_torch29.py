@@ -569,6 +569,8 @@ def get_extensions():
         name="lightop.op",
         sources=op_files,
         include_dirs=include_dirs,
+        libraries=['rocblas', 'hipblas', 'hipblaslt'],
+        library_dirs=[os.path.join(rocm_home, 'lib')],
         define_macros=define_macros,
         extra_compile_args=extra_compile_args)
 

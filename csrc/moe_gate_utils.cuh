@@ -9,6 +9,7 @@
 #include <torch/all.h>
 
 #include <cstdint>
+#include <type_traits>
 
 #if defined(__gfx938__) || defined(__gfx946__)
 constexpr float LOG2_E_VAL = 1.44269504089f;
@@ -195,6 +196,186 @@ __device__ __forceinline__ void topk_row(
     output[row * TOP_K + lane] =
         valid ? value / norm * (apply_scale ? scale : 1.0f) : 0.0f;
     ids[row * TOP_K + lane] = valid ? (physical_map ? physical_map[selected] : selected) : -1;
+  }
+}
+
+// Fast log1pf for non-negative ex = exp(x): avoids OCML's ~140-instruction
+// software polynomial expansion while keeping sqrtsoftplus within ~5e-7 rel
+// error (and exact on 0, +-inf, NaN).
+__device__ __forceinline__ float fast_log1pf(float ex) {
+#if defined(__gfx938__) || defined(__gfx946__)
+  constexpr float kLn2 = 0.69314718056f;
+  const float poly =
+      ex * fmaf(ex, fmaf(ex, fmaf(ex, fmaf(ex, 0.2f, -0.25f), 0.333333343f),
+                         -0.5f),
+                1.0f);
+  const float hw = __builtin_amdgcn_logf(1.0f + ex) * kLn2;
+  return ex < 0.0625f ? poly : hw;
+#else
+  return log1pf(ex);
+#endif
+}
+
+// Keep the scoring operation identical to the producer epilogue.  This is
+// used by the standalone Top-K path, where logits are materialized once and
+// routes are not needed as a second [M,E] scratch tensor.
+__device__ __forceinline__ float sqrtsoftplus_score(float x) {
+  const float ex = exp_func(x);
+  const float sp = fast_log1pf(ex);
+  return sqrtf(x > 20.0f ? x : sp);
+}
+
+struct alignas(8) bf16x4_t {
+  BFloat16 x, y, z, w;
+};
+
+template <typename InT>
+__device__ __forceinline__ float4 load_logits4(const InT* ptr) {
+  if constexpr (std::is_same_v<InT, float>) {
+    return *reinterpret_cast<const float4*>(ptr);
+  } else {
+    const bf16x4_t r = *reinterpret_cast<const bf16x4_t*>(ptr);
+    return {float(r.x), float(r.y), float(r.z), float(r.w)};
+  }
+}
+
+template <typename InT>
+__device__ __forceinline__ float load_logit1(const InT* ptr) {
+  if constexpr (std::is_same_v<InT, float>) {
+    return *ptr;
+  } else {
+    return float(*ptr);
+  }
+}
+
+// Standalone Top-K over an already materialized logits matrix.  With bias,
+// ranking follows sqrtsoftplus(logits)+bias exactly as the fused producer;
+// without bias, ranking remains on raw logits to preserve the existing tie
+// contract.  Only selected values are activated for the normalization pass.
+template <int EXPERT_CAPACITY, int TOP_K_STATIC, bool PADDED,
+          typename InT = float, bool WRITE_FP32_LOGITS = false>
+__device__ __forceinline__ void topk_row_from_logits(
+    const InT* __restrict__ logits_in,
+    float* __restrict__ logits_fp32_out,
+    const float* __restrict__ bias,
+    const bool* __restrict__ mask,
+    float* __restrict__ output,
+    int64_t* __restrict__ ids,
+    int row, int rows, int num_experts, int runtime_topk,
+    bool renormalize, float scale, bool apply_scale,
+    const int64_t* __restrict__ physical_map = nullptr) {
+  constexpr int WIDTH = 32;
+  static_assert(TOP_K_STATIC >= 0 && TOP_K_STATIC <= WIDTH);
+  static_assert(EXPERT_CAPACITY % (WIDTH * 4) == 0 && EXPERT_CAPACITY <= 512);
+  const int experts = PADDED ? num_experts : EXPERT_CAPACITY;
+  const int topk = TOP_K_STATIC > 0 ? TOP_K_STATIC : runtime_topk;
+  if (row >= rows) return;
+  constexpr int GROUPS = EXPERT_CAPACITY / (WIDTH * 4);
+  const int lane = threadIdx.x % WIDTH;
+  const int row_offset = row * experts;
+  float4 ranked[GROUPS];
+  unsigned permutations[GROUPS];
+
+#pragma unroll
+  for (int group = 0; group < GROUPS; ++group) {
+    const int first = group * WIDTH * 4 + lane * 4;
+    float v[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+    if (first < experts) {
+      const float4 r = load_logits4(logits_in + row_offset + first);
+      if constexpr (WRITE_FP32_LOGITS) {
+        *reinterpret_cast<float4*>(logits_fp32_out + row_offset + first) = r;
+      }
+      if (bias != nullptr) {
+        const float4 b = *reinterpret_cast<const float4*>(bias + first);
+        const float lv[4] = {r.x, r.y, r.z, r.w};
+        const float bv[4] = {b.x, b.y, b.z, b.w};
+        float ex[4], sp[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) ex[i] = exp_func(lv[i]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) sp[i] = fast_log1pf(ex[i]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          v[i] = sqrtf(lv[i] > 20.0f ? lv[i] : sp[i]) + bv[i];
+          if (v[i] != v[i]) v[i] = INFINITY;
+        }
+      } else {
+        v[0] = r.x;
+        v[1] = r.y;
+        v[2] = r.z;
+        v[3] = r.w;
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+          if (v[i] != v[i]) v[i] = INFINITY;
+      }
+    }
+    ranked[group] = {v[0], v[1], v[2], v[3]};
+    permutations[group] = sort_four(ranked[group]);
+  }
+
+  unsigned cursors = 0;
+  int selected = 0;
+  const auto select_rank = [&](int rank) {
+    float best = -INFINITY;
+    int expert = EXPERT_CAPACITY, local_group = 0;
+#pragma unroll
+    for (int group = 0; group < GROUPS; ++group) {
+      const unsigned cursor = (cursors >> (3 * group)) & 7;
+      const int first = group * WIDTH * 4 + lane * 4;
+      const float4 v = ranked[group];
+      const float value = (cursor & 2) ? ((cursor & 1) ? v.w : v.z)
+                                       : ((cursor & 1) ? v.y : v.x);
+      const int candidate = first + ((permutations[group] >> (2 * cursor)) & 3);
+      if (cursor < 4 && first < experts &&
+          (value > best || (value == best && candidate < expert))) {
+        best = value;
+        expert = candidate;
+        local_group = group;
+      }
+    }
+    const int local_expert = expert;
+    unsigned bits = __float_as_uint(best == 0.0f ? 0.0f : best);
+    const unsigned ordered =
+        (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+    unsigned long long key =
+        (static_cast<unsigned long long>(ordered) << 32) |
+        (0xffffffffu - static_cast<unsigned>(expert));
+#pragma unroll
+    for (int delta = WIDTH / 2; delta > 0; delta /= 2) {
+      const auto other = LIGHTOP_SHFL_XOR_WIDTH(key, delta, WIDTH);
+      key = other > key ? other : key;
+    }
+    expert = int(0xffffffffu - static_cast<unsigned>(key));
+    if (local_expert == expert) cursors += 1u << (3 * local_group);
+    if (lane == rank) selected = expert;
+  };
+
+  if constexpr (TOP_K_STATIC > 0) {
+#pragma unroll
+    for (int rank = 0; rank < TOP_K_STATIC; ++rank) select_rank(rank);
+  } else {
+    for (int rank = 0; rank < topk; ++rank) select_rank(rank);
+  }
+
+  float value = 0.0f;
+  if (lane < topk)
+    value = sqrtsoftplus_score(load_logit1(logits_in + row_offset + selected));
+  float sum = 0.0f;
+  if constexpr (TOP_K_STATIC > 0) {
+#pragma unroll
+    for (int rank = 0; rank < TOP_K_STATIC; ++rank)
+      sum += LIGHTOP_SHFL_BCAST_WIDTH(value, rank, WIDTH);
+  } else {
+    for (int rank = 0; rank < topk; ++rank)
+      sum += LIGHTOP_SHFL_BCAST_WIDTH(value, rank, WIDTH);
+  }
+  if (lane < topk) {
+    const float norm = renormalize && sum > 0.0f ? sum : 1.0f;
+    const bool valid = mask == nullptr || mask[row];
+    output[row * topk + lane] =
+        valid ? value / norm * (apply_scale ? scale : 1.0f) : 0.0f;
+    ids[row * topk + lane] =
+        valid ? (physical_map ? physical_map[selected] : selected) : -1;
   }
 }
 }  // namespace at::native::moe_gate

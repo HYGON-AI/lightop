@@ -73,6 +73,7 @@ def bf16_mega_gate_hcu(
             x, weight, bias, num_topk, renormalize, routed_scaling_factor,
             apply_scale, out=None if out is None else (out[1], out[0]), mask=mask,
             physical_map=to_physical_map, round_logits_to_bf16=True,
+            return_logits=return_logits,
         )
         return (ids, weights, logits) if return_logits else (ids, weights)
     if return_logits or not renormalize or not apply_scale:
@@ -96,6 +97,7 @@ def bf16_mega_gate_hcu(
         weights, ids, logits = op._bf16_mega_gate_hcu(
             x, weight, bias, num_topk, renormalize, routed_scaling_factor,
             apply_scale, out=None if out is None else (out[1], out[0]), mask=mask,
+            return_logits=return_logits,
         )
         if out is not None:
             ids, weights = out
