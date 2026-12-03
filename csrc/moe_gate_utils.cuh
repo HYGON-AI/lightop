@@ -97,12 +97,36 @@ __device__ __forceinline__ unsigned sort_four(float4& v) {
   return unsigned(a | b << 2 | c << 4 | d << 6);
 }
 
+// Fast log1pf for non-negative ex = exp(x): avoids OCML's ~140-instruction
+// software polynomial expansion while keeping sqrtsoftplus within ~5e-7 rel
+// error (and exact on 0, +-inf, NaN).
+__device__ __forceinline__ float fast_log1pf(float ex) {
+#if defined(__gfx938__) || defined(__gfx946__)
+  constexpr float kLn2 = 0.69314718056f;
+  const float poly =
+      ex * fmaf(ex, fmaf(ex, fmaf(ex, fmaf(ex, 0.2f, -0.25f), 0.333333343f),
+                         -0.5f),
+                1.0f);
+  const float hw = __builtin_amdgcn_logf(1.0f + ex) * kLn2;
+  return ex < 0.0625f ? poly : hw;
+#else
+  return log1pf(ex);
+#endif
+}
+
+__device__ __forceinline__ float sqrtsoftplus_score(float x) {
+  const float ex = exp_func(x);
+  const float sp = fast_log1pf(ex);
+  return sqrtf(x > 20.0f ? x : sp);
+}
+
 template <int EXPERT_CAPACITY, int TOP_K, bool PADDED>
 __device__ __forceinline__ void topk_row(
     const float* __restrict__ input, const float* __restrict__ bias,
     const float* __restrict__ logits, const bool* __restrict__ mask,
     float* __restrict__ output, int64_t* __restrict__ ids, int row, int rows,
-    int num_experts, bool renormalize, float scale, bool apply_scale) {
+    int num_experts, bool renormalize, float scale, bool apply_scale,
+    const int64_t* __restrict__ physical_map = nullptr) {
   constexpr int WIDTH = 32;
   static_assert(TOP_K > 0 && TOP_K <= WIDTH);
   static_assert(EXPERT_CAPACITY % (WIDTH * 4) == 0 && EXPERT_CAPACITY <= 512);
@@ -110,6 +134,7 @@ __device__ __forceinline__ void topk_row(
   if (row >= rows) return;
   constexpr int GROUPS = EXPERT_CAPACITY / (WIDTH * 4);
   const int lane = threadIdx.x % WIDTH;
+  const int row_offset = row * experts;
   float4 ranked[GROUPS];
   unsigned permutations[GROUPS];
 #pragma unroll
@@ -117,12 +142,13 @@ __device__ __forceinline__ void topk_row(
     const int first = group * WIDTH * 4 + lane * 4;
     float v[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
     float4 b = {0, 0, 0, 0};
-    if (first < experts) {
+    if (!PADDED || first < experts) {
       // Without a bias, rank raw logits as DeepGEMM does. The activation is
       // monotonic, but rounding its output can otherwise introduce new ties.
-      const float* ranking = bias != nullptr ? input : logits;
+      const float* ranking =
+          (bias != nullptr && input != nullptr) ? input : logits;
       const float4 r =
-          *reinterpret_cast<const float4*>(ranking + row * experts + first);
+          *reinterpret_cast<const float4*>(ranking + row_offset + first);
       v[0] = r.x;
       v[1] = r.y;
       v[2] = r.z;
@@ -137,6 +163,13 @@ __device__ __forceinline__ void topk_row(
     }
     ranked[group] = {v[0], v[1], v[2], v[3]};
     permutations[group] = sort_four(ranked[group]);
+#if defined(__gfx938__) || defined(__gfx946__)
+    if constexpr (GROUPS >= 3) {
+      // Keep loads and sort temporaries scoped per group so LLVM does not hoist
+      // all GROUPS float4 loads simultaneously (keeps CAPACITY=512 <= 64 VGPR).
+      __builtin_amdgcn_sched_barrier(0);
+    }
+#endif
   }
   unsigned cursors = 0;
   int selected = 0;
@@ -152,7 +185,7 @@ __device__ __forceinline__ void topk_row(
       const float value = (cursor & 2) ? ((cursor & 1) ? v.w : v.z)
                                        : ((cursor & 1) ? v.y : v.x);
       const int candidate = first + ((permutations[group] >> (2 * cursor)) & 3);
-      if (cursor < 4 && first < experts &&
+      if (cursor < 4 && (!PADDED || first < experts) &&
           (value > best || (value == best && candidate < expert))) {
         best = value;
         expert = candidate;
@@ -181,9 +214,13 @@ __device__ __forceinline__ void topk_row(
   }
   // Re-read only the selected values. Retain the baseline's serial sum
   // order instead of changing it to a tree reduction or adding an epsilon.
+  // When routes (input) was omitted (bias == nullptr), activate only the
+  // TOP_K winning entries here after ranked/permutations are dead.
   float value = 0.0f;
   if (lane < TOP_K) {
-    value = input[row * experts + selected];
+    value = input != nullptr
+                ? input[row_offset + selected]
+                : sqrtsoftplus_score(logits[row_offset + selected]);
   }
   float sum = 0.0f;
 #pragma unroll
@@ -194,7 +231,8 @@ __device__ __forceinline__ void topk_row(
     const bool valid = mask == nullptr || mask[row];
     output[row * TOP_K + lane] =
         valid ? value / norm * (apply_scale ? scale : 1.0f) : 0.0f;
-    ids[row * TOP_K + lane] = valid ? selected : -1;
+    ids[row * TOP_K + lane] =
+        valid ? (physical_map ? physical_map[selected] : selected) : -1;
   }
 }
 }  // namespace at::native::moe_gate
