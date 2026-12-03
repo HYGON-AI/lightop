@@ -161,6 +161,10 @@ EXPERT_PARALLEL_APIS = [
     "ep_build_m_indices",
     "ep_gather",
     "ep_scatter",
+    "moe_gather",
+    "moe_gather_build_inv_perm",
+    "moe_gather_sp_res_range",
+    "moe_gather_should_apply_residual",
 ]
 
 
@@ -327,4 +331,4 @@ def test_moe_public_api_inventory():
         + LMSLIM_MIGRATED_W4A16_APIS
         + LMSLIM_OPTIONAL_INT4_CUDA_APIS
     )
-    assert set(lightop.moe.__all__) == set(expected)
+    assert set(lightop.moe.__all__) == set(expected) | {"bf16_router_gemm"}
