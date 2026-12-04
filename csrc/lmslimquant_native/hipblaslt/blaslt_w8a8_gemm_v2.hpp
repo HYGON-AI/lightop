@@ -13,6 +13,7 @@
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
 
 #include <torch/extension.h>
+#include <c10/core/DeviceGuard.h>
 
 #include <mutex>
 #include <unordered_map>
@@ -178,6 +179,7 @@ torch::Tensor hipblaslt_gemm_channelwise(const torch::Tensor& d_A, const torch::
         const torch::Tensor& alpha, const torch::Tensor& beta,
         const std::optional<torch::Tensor>& bias) {
 
+    const c10::DeviceGuard guard(d_A.device());
     hipblasLtHandle_t handle = HipBlasLtHandleManager::instance().getHandleForCurrentDevice();
 
      std::vector<long> size_D{batch, n, m};
@@ -261,15 +263,15 @@ torch::Tensor hipblaslt_gemm_channelwise(const torch::Tensor& d_A, const torch::
             reinterpret_cast<void*>(&scale_b_ptr), sizeof(void*));
 
     hipblasLtMatmulMatrixScale_t mode = HIPBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F;
-    hipblasLtMatmulDescSetAttribute(matmul_desc, HIPBLASLT_MATMUL_DESC_A_SCALE_MODE, (void*)&mode, sizeof(void*));
-    hipblasLtMatmulDescSetAttribute(matmul_desc, HIPBLASLT_MATMUL_DESC_B_SCALE_MODE, (void*)&mode, sizeof(void*));
+    hipblasLtMatmulDescSetAttribute(matmul_desc, HIPBLASLT_MATMUL_DESC_A_SCALE_MODE, &mode, sizeof(mode));
+    hipblasLtMatmulDescSetAttribute(matmul_desc, HIPBLASLT_MATMUL_DESC_B_SCALE_MODE, &mode, sizeof(mode));
 
     hipblasLtEpilogue_t epilogue = HIPBLASLT_EPILOGUE_DEFAULT;
 
     if (bias.has_value()) {
         epilogue = HIPBLASLT_EPILOGUE_BIAS;
         void* bias_ptr = reinterpret_cast<void*>(bias.value().data_ptr());
-        hipDataType  bias_type  = HIP_R_16F; //getDataType(bias.value());
+        hipDataType bias_type = getDataType(bias.value());
         hipblasLtMatmulDescSetAttribute(matmul_desc, HIPBLASLT_MATMUL_DESC_BIAS_DATA_TYPE,
                 &bias_type, sizeof(int32_t));
         hipblasLtMatmulDescSetAttribute(matmul_desc,
@@ -281,11 +283,11 @@ torch::Tensor hipblaslt_gemm_channelwise(const torch::Tensor& d_A, const torch::
     hipblasLtMatmulDescSetAttribute(matmul_desc, HIPBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(int32_t));
 
     // 设置查询信息
-    hipblasLtMatmulHeuristicResult_t heuristicResult[1];
+    hipblasLtMatmulHeuristicResult_t heuristicResult[1]{};
     hipblasLtMatmulPreference_t pref;
     int returnedAlgoCount = 0;
     hipblasLtMatmulPreferenceCreate(&pref);
-    int max_workspace_size=0;
+    uint64_t max_workspace_size = 0;
     hipblasLtMatmulPreferenceSetAttribute(
             pref,
             HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
@@ -297,29 +299,28 @@ torch::Tensor hipblaslt_gemm_channelwise(const torch::Tensor& d_A, const torch::
             handle, matmul_desc,
             matA, matB, matC, matD,
             pref, 1, heuristicResult, &returnedAlgoCount);
-    if (status != HIPBLAS_STATUS_SUCCESS || returnedAlgoCount == 0) {
-        std::cerr << "[BLASLT] No suitable hipBLASLt algo found, m: "
-                << m << ", n: " << n << ", k: " << k << " status: "<<status<<std::endl;
-    }
-
-    const hipStream_t stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
-    status=hipblasLtMatmul(
-            handle, matmul_desc, alpha.data_ptr(),
-            d_A.data_ptr(), matA,
-            d_B.data_ptr(), matB,
-            beta.data_ptr(),
-            output.data_ptr(), matC,
-            output.data_ptr(), matD,
-            &heuristicResult[0].algo, nullptr, 0, stream);
-    if (status != HIPBLAS_STATUS_SUCCESS ) {
-        std::cerr << "[BLASLT] hipblasLtMatmul  failed , m: "
-                << m << ", n: " << n << ", k: " << k << " status: "<<status<<std::endl;
+    const bool has_algo = status == HIPBLAS_STATUS_SUCCESS && returnedAlgoCount > 0
+                       && heuristicResult[0].state == HIPBLAS_STATUS_SUCCESS;
+    if (has_algo) {
+        const hipStream_t stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
+        status = hipblasLtMatmul(
+                handle, matmul_desc, alpha.data_ptr(),
+                d_A.data_ptr(), matA,
+                d_B.data_ptr(), matB,
+                beta.data_ptr(),
+                output.data_ptr(), matC,
+                output.data_ptr(), matD,
+                &heuristicResult[0].algo, nullptr, 0, stream);
     }
     hipblasLtMatrixLayoutDestroy(matA);
     hipblasLtMatrixLayoutDestroy(matB);
     hipblasLtMatrixLayoutDestroy(matC);
     hipblasLtMatrixLayoutDestroy(matD);
     hipblasLtMatmulPreferenceDestroy(pref);
+    TORCH_CHECK(has_algo, "No hipBLASLt channelwise GEMM algorithm for M=", n,
+                ", N=", m, ", K=", k, ", status=", static_cast<int>(status));
+    TORCH_CHECK(status == HIPBLAS_STATUS_SUCCESS, "hipBLASLt channelwise GEMM failed for M=", n,
+                ", N=", m, ", K=", k, ", status=", static_cast<int>(status));
     return output;
 }
 

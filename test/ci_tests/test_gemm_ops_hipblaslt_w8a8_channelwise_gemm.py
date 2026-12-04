@@ -23,15 +23,26 @@ def test_hipblaslt_w8a8_channelwise_gemm_is_direct_public_binding():
     ]
 
 
-@pytest.mark.parametrize("out_dtype", [torch.float16, torch.bfloat16])
-def test_hipblaslt_w8a8_channelwise_gemm_matches_torch(out_dtype):
+@pytest.mark.parametrize(
+    "in_dtype,out_dtype",
+    [
+        (torch.int8, torch.float16),
+        (torch.int8, torch.bfloat16),
+        (torch.float8_e4m3fn, torch.bfloat16),
+    ],
+)
+def test_hipblaslt_w8a8_channelwise_gemm_matches_torch(in_dtype, out_dtype):
     if not torch.cuda.is_available():
         pytest.skip("requires a CUDA/ROCm device")
+    if in_dtype == torch.float8_e4m3fn:
+        arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
+        if not arch.startswith("gfx938"):
+            pytest.skip("requires gfx938 FP8 channelwise GEMM")
 
     torch.manual_seed(17)
     m, n, k = 128, 256, 512
-    a = torch.randint(-8, 8, (1, m, k), device="cuda", dtype=torch.int8)
-    b = torch.randint(-8, 8, (1, n, k), device="cuda", dtype=torch.int8)
+    a = torch.randint(-8, 8, (1, m, k), device="cuda", dtype=torch.int8).to(in_dtype)
+    b = torch.randint(-8, 8, (1, n, k), device="cuda", dtype=torch.int8).to(in_dtype)
     scale_a = torch.rand((1, m, 1), device="cuda", dtype=torch.float32) * 0.05
     scale_b = torch.rand((1, n, 1), device="cuda", dtype=torch.float32) * 0.05
     bias = torch.randn((1, n), device="cuda", dtype=out_dtype)
