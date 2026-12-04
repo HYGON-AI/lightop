@@ -496,18 +496,12 @@ def get_extensions():
     # 已整体迁入 module_registry.json 的家族目录不在此列，避免把被 #include 的
     # 内部 .cu（如 moe_marlin_gemm/*、moe_gemm/w4a8/gemm2_prefill.cu）编入 _C。
     _CSRC_DIRS = [
-        ('common', '*.cpp'),
         ('kernels', '*.cu'),
-        ('kernels/bmm_scale', '*.cu'),
         ('kernels/concat', '*.cu'),
         ('kernels/cp_output', '*.cu'),
-        ('kernels/gated_activation', '*.cu'),
         ('kernels/grid_sample', '*.cu'),
         ('kernels/loss', '*.cu'),
         ('kernels/polyfill', '*.cu'),
-        ('kernels/scaledmask', '*.cu'),
-        ('kernels/softmax', '*.cu'),
-        ('minimax31/decode_lt', '*.cpp'),
         ('pybind', '*.cpp'),
     ]
 
