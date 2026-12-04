@@ -3,17 +3,23 @@
 
 #include <torch/extension.h>
 
-namespace at::native {
-std::vector<torch::Tensor> minimax_qk_norm_rope(torch::Tensor,torch::Tensor,torch::Tensor,torch::Tensor,torch::Tensor,torch::Tensor,torch::Tensor,torch::Tensor,torch::Tensor,torch::Tensor,double,int64_t,bool,int64_t);
-}
-
 #if (defined(LIGHTOP_MHC_REPEAT_CP_ONLY) + defined(LIGHTOP_CP_OUTPUT_ONLY) + \
      defined(LIGHTOP_TOPK_WORKSPACE_ONLY) + defined(LIGHTOP_SPARSE_MQA_ONLY) + \
-     defined(LIGHTOP_PREFILL_FUSION_ONLY)) > 1
+     defined(LIGHTOP_PREFILL_FUSION_ONLY) + defined(LIGHTOP_FP8_GEMM_ONLY)) > 1
 #error "Select only one focused LightOp extension"
 #endif
 
-#if defined(LIGHTOP_MHC_REPEAT_CP_ONLY)
+#if defined(LIGHTOP_FP8_GEMM_ONLY)
+#include "../lmslimquant_native/hipblaslt/blaslt_w8a8_gemm_v2.hpp"
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
+  module.def("_lmslimquant_hipblaslt_gemm_per_token_per_tensor",
+             &hipblaslt_gemm_v2::hipblaslt_gemm_per_token_per_tensor,
+             py::arg("a"), py::arg("weight"), py::arg("activation_scale"),
+             py::arg("weight_scale"), py::arg("bias") = py::none());
+}
+
+#elif defined(LIGHTOP_MHC_REPEAT_CP_ONLY)
 namespace at::native {
 bool supports_mhc_repeat_cp_sglang(const torch::Tensor&, int64_t, int64_t,
                                    int64_t);
@@ -109,120 +115,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #endif
 }
 #else
-#include <torch/extension.h>
-#include <ATen/ATen.h>
-#include <c10/macros/Macros.h>
-#include <vector>
-#include <optional>
-
-namespace lightop::cp_output {
-void interleave_rows_(at::Tensor, int64_t, const at::Tensor&);
-void make_interleave_plan_(at::Tensor, int64_t, int64_t);
-}
-
-namespace at {  namespace native {
-Tensor grid_sample_forward_autograd(const Tensor& input, const Tensor& grid, int64_t interpolation_mode, int64_t padding_mode, bool align_corners);
-Tensor grid_sample_forward(const Tensor& input, const Tensor& grid, int64_t interpolation_mode, int64_t padding_mode, bool align_corners);
-std::tuple<Tensor,Tensor> grid_sample_backward(const Tensor& grad_output, const Tensor& input, const Tensor& grid, int64_t interpolation_mode, int64_t padding_mode, bool align_corners, std::array<bool, 2> output_mask);
-Tensor accelerate_rnnt_loss(Tensor &logits, const Tensor &targets, const Tensor &logit_lengths, const Tensor &target_lengths, int blank, double clamp, bool compute_sum, bool compute_mean, bool check_lengths);
-Tensor accelerate_ctc_loss(Tensor &logits, const Tensor &targets, const Tensor &logit_lengths, const Tensor &target_lengths, int blank, double clamp, bool logits_time_major, bool compute_sum, bool compute_mean, bool check_lengths);
-Tensor sum_opt(const Tensor& x,int dim);
-Tensor mean_opt(const Tensor& x,int dim);
-Tensor tensor_embedding(Tensor& dst, const Tensor& index, const Tensor& weight);
-Tensor tensor_gather_rows_out(Tensor& dst, const Tensor& index, const Tensor& src);
-Tensor tensor_index_select(const Tensor& input, int64_t dim, const Tensor& index,
-                           const std::optional<Tensor>& out, bool assume_valid);
-bool try_index_add_unique_gfx936(Tensor& dst, const Tensor& index, const Tensor& src);
-std::tuple<Tensor, Tensor> try_reduce_minmax_gfx936(const Tensor& input, bool max,
-    const std::optional<Tensor>& values_out, const std::optional<Tensor>& indices_out);
-Tensor tensor_scatter_rows(Tensor& dst, const Tensor& index, const Tensor& src);
-Tensor tensor_log(const Tensor& input, const std::optional<Tensor>& out);
-Tensor ds_concat(torch::Tensor input_A, torch::Tensor input_B, torch::Tensor output, int32_t mode);
-Tensor ms_deform_attn_cuda_forward(const Tensor &value, const Tensor &spatial_shapes, const Tensor &level_start_index, const Tensor &sampling_loc, const Tensor &attn_weight, const int im2col_step);
-void ms_deform_attn_cuda_backward(const Tensor &value, const Tensor &spatial_shapes, const Tensor &level_start_index, const Tensor &sampling_loc, const Tensor &attn_weight, const Tensor &grad_output, Tensor &grad_value, Tensor &grad_sampling_loc, Tensor &grad_attn_weight, const int im2col_step);
-torch::Tensor box_cost(const torch::Tensor &pred, const torch::Tensor &target, const torch::Tensor &inst_weights, const torch::Tensor &dim_weights, const float cost_weight);
-torch::Tensor encode_reg_t(const torch::Tensor &input, const torch::Tensor &lengths);
-std::vector<torch::Tensor> batch_linear_assignment(torch::Tensor cost);
-void fill_zeros(Tensor &out, int bs, int hidden_size);
-torch::Tensor backward_polyfill_cuda(torch::Tensor vertices,torch::Tensor output,torch::Tensor nearest_edge_map,torch::Tensor grad_output,torch::Tensor grad_vertices,int width,int height,float inv_smoothness,int mode);
-std::vector<torch::Tensor> forward_polyfill_cuda(torch::Tensor vertices,torch::Tensor output,torch::Tensor nearest_edge_map,int width,int height,float inv_smoothness,int mode);
-torch::Tensor backward_polyfill_lightop(torch::Tensor vertices,torch::Tensor output,torch::Tensor nearest_edge_map,torch::Tensor grad_output,torch::Tensor grad_vertices,int width,int height,float inv_smoothness,int mode);
-std::vector<torch::Tensor> forward_polyfill_lightop(torch::Tensor vertices,torch::Tensor output,torch::Tensor nearest_edge_map,int width,int height,float inv_smoothness,int mode);
-torch::Tensor reshape_to_float(torch::Tensor input, int64_t vocab_size);
-torch::Tensor add_int8(const torch::Tensor& a, const torch::Tensor& b, bool saturate=true);
-torch::Tensor sub_int8(const torch::Tensor& a, const torch::Tensor& b, bool saturate=true);
-std::tuple<torch::Tensor, torch::Tensor> pack_padded_sequence_custom(
-    const torch::Tensor& input,
-    const torch::Tensor& lengths,
-    bool batch_first);
-//------------------------------------------------- bilinear_upsample ---------------------------------------//
-torch::Tensor bilinear_upsample(const torch::Tensor& x, const std::vector<int64_t>& output_size);
-torch::Tensor bilinear_upsample_backward(const torch::Tensor& grad_output, const std::vector<int64_t>& input_size);
-//------------------------------------------------- bilinear_upsample ---------------------------------------//
-Tensor engram_gated_residual(const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&);
-Tensor engram_check_columns(const Tensor&, int64_t);
-Tensor engram_unpack_columns(const Tensor&, const Tensor&, int64_t);
-Tensor engram_gather_owned_fp8(const Tensor& ids, int64_t weight_address,
-                               int64_t scale_address, int64_t row_lo, int64_t row_hi);
-std::vector<Tensor> engram_hash_ids_hcu(
-    const Tensor&, const Tensor&, const Tensor&,
-    const std::optional<Tensor>&, const std::optional<Tensor>&,
-    const Tensor&, const Tensor&, const Tensor&, const Tensor&,
-    int64_t, int64_t, int64_t, int64_t, int64_t);
-}
-}
-
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-
-  m.def("grid_sample_forward_autograd", &at::native::grid_sample_forward_autograd, "grid_sample forward autograd");
-  m.def("grid_sample_forward", &at::native::grid_sample_forward, "grid_sample forward");
-  m.def("grid_sample_backward", &at::native::grid_sample_backward, "grid_sample backward");
-
-  m.def("accelerate_rnnt_loss", &at::native::accelerate_rnnt_loss, "accelerated rnntloss");
-  m.def("accelerate_ctc_loss", &at::native::accelerate_ctc_loss, "accelerated ctcloss");
-  m.def("sum_opt", &at::native::sum_opt, "sum_opt");
-  m.def("mean_opt", &at::native::mean_opt, "mean_opt");
-  m.def("tensor_embedding", &at::native::tensor_embedding, "Look up preallocated embedding rows");
-  m.def("tensor_gather_rows_out", &at::native::tensor_gather_rows_out, "Gather into preallocated rows");
-  m.def("tensor_index_select", &at::native::tensor_index_select, "Index select with a gfx936 row path");
-  m.def("try_index_add_unique_gfx936", &at::native::try_index_add_unique_gfx936, "Try in-place unique row addition");
-  m.def("try_reduce_minmax_gfx936", &at::native::try_reduce_minmax_gfx936, "Try native row extrema on gfx936");
-  m.def("tensor_scatter_rows", &at::native::tensor_scatter_rows, "Scatter complete tensor rows in place");
-  m.def("tensor_log", &at::native::tensor_log, "Natural logarithm with a BF16 path on gfx936");
-  m.def("bilinear_upsample", &at::native::bilinear_upsample, "bilinear_upsample");
-  m.def("bilinear_upsample_backward", &at::native::bilinear_upsample_backward, "bilinear_upsample_backward");
-
-  m.def("ds_concat",&at::native::ds_concat,"ds_concat");
-  m.def("ms_deform_attn_forward", &at::native::ms_deform_attn_cuda_forward,"ms_deform_attn_forward");
-  m.def("ms_deform_attn_backward", &at::native::ms_deform_attn_cuda_backward,"ms_deform_attn_backward");
-  m.def("box_cost", &at::native::box_cost, "box_cost");
-  m.def("encode_reg_t", &at::native::encode_reg_t, "encode_reg_t");
-
-  m.def("batch_linear_assignment", &at::native::batch_linear_assignment, "batch_linear_assignment");
-  m.def("fill_zeros", &at::native::fill_zeros,"fill_zeros");
-
-  m.def("backward_polyfill_cuda", &at::native::backward_polyfill_cuda, "backward_polyfill_cuda");
-  m.def("forward_polyfill_cuda", &at::native::forward_polyfill_cuda, "forward_polyfill_cuda");
-  m.def("forward_polyfill_lightop", &at::native::forward_polyfill_lightop, "forward_polyfill_lightop");
-  m.def("backward_polyfill_lightop", &at::native::backward_polyfill_lightop, "backward_polyfill_lightop");
-
-  m.def("reshape_to_float", &at::native::reshape_to_float, "reshape_to_float");
-  m.def("add_int8", &at::native::add_int8, "add_int8", py::arg("a"), py::arg("b"), py::arg("saturate") = true);
-  m.def("sub_int8", &at::native::sub_int8, "sub_int8", py::arg("a"), py::arg("b"), py::arg("saturate") = true);
-  m.def("pack_padded_sequence_custom", &at::native::pack_padded_sequence_custom, "pack_padded_sequence_custom");
-
-  m.def("engram_gated_residual", &at::native::engram_gated_residual);
-  m.def("engram_check_columns", &at::native::engram_check_columns);
-  m.def("engram_unpack_columns", &at::native::engram_unpack_columns);
-  m.def("engram_gather_owned_fp8", &at::native::engram_gather_owned_fp8);
-  m.def("engram_hash_ids_hcu", &at::native::engram_hash_ids_hcu,
-        "HCU Engram EXTEND predecessor lookup and exact INT64 hashing");
-
-  m.def("interleave_rows_", &lightop::cp_output::interleave_rows_,
-        py::arg("gathered"), py::arg("cp_size"), py::arg("cycle_leaders"));
-  m.def("make_interleave_plan_", &lightop::cp_output::make_interleave_plan_,
-        py::arg("cycle_leaders"), py::arg("rows"), py::arg("cp_size"));
-
+  // All native operators have been migrated to lightop._ext.module_* extensions.
+  // lightop._C is retained as a minimal compatibility shell and fallback entry point.
+  (void)m;
 }
 
 #endif  // focused extension or complete lightop.op

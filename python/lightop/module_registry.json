@@ -190,5 +190,40 @@
             "./csrc/kernels/scaledmask/*.cu",
             "./csrc/kernels/softmax/binding_softmax.cpp"
         ]
+    },
+    "tensor_cp": {
+        "extension": "lightop._ext.module_tensor_cp",
+        "sources": [
+            "./csrc/kernels/concat/concat.cu",
+            "./csrc/kernels/cp_output/interleave.cu",
+            "./csrc/kernels/reduce_op.cu",
+            "./csrc/kernels/reduce_minmax.cu",
+            "./csrc/kernels/gather_rows.cu",
+            "./csrc/kernels/index_add_unique.cu",
+            "./csrc/kernels/log_bf16.cu",
+            "./csrc/kernels/scatter_rows.cu",
+            "./csrc/kernels/fill_zero.cu",
+            "./csrc/kernels/int8_add_sub.cu",
+            "./csrc/kernels/rehshape_to_float.cu",
+            "./csrc/kernels/pack_padded_sequence.cu",
+            "./csrc/kernels/linear_assignment.cu",
+            "./csrc/kernels/engram_hash_ids_hcu.cu",
+            "./csrc/kernels/cp_output/binding_tensor_cp.cpp"
+        ]
+    },
+    "vision_loss": {
+        "extension": "lightop._ext.module_vision_loss",
+        "sources": [
+            "./csrc/kernels/grid_sample/grid_sample.cu",
+            "./csrc/kernels/polyfill/polyfill_baseline.cu",
+            "./csrc/kernels/polyfill/polyfill_opt.cu",
+            "./csrc/kernels/bilinear_upsample.cu",
+            "./csrc/kernels/ms_deform_attn_cuda_kernel.cu",
+            "./csrc/kernels/box_cost_i.cu",
+            "./csrc/kernels/encode_reg_target.cu",
+            "./csrc/kernels/loss/loss_ctcloss.cu",
+            "./csrc/kernels/loss/loss_rnntloss.cu",
+            "./csrc/kernels/grid_sample/binding_vision_loss.cpp"
+        ]
     }
 }

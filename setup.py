@@ -497,11 +497,6 @@ def get_extensions():
     # 内部 .cu（如 moe_marlin_gemm/*、moe_gemm/w4a8/gemm2_prefill.cu）编入 _C。
     _CSRC_DIRS = [
         ('kernels', '*.cu'),
-        ('kernels/concat', '*.cu'),
-        ('kernels/cp_output', '*.cu'),
-        ('kernels/grid_sample', '*.cu'),
-        ('kernels/loss', '*.cu'),
-        ('kernels/polyfill', '*.cu'),
         ('pybind', '*.cpp'),
     ]
 
