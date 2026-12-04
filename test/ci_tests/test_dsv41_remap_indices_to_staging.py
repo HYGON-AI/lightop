@@ -27,7 +27,14 @@ def reference(indices,pages,page_size,max_pages,static=False):
     valid=indices>=0;safe=indices.clamp_min(0)
     ids=torch.div(safe,page_size,rounding_mode='floor')
     offset=safe-ids*page_size
-    return torch.where(valid,page_map[ids.long()].to(indices.dtype)*page_size+offset,indices)
+    # Unmapped pages and pages past max_pages both emit the explicit -1 sentinel.
+    # Folding them into map*page_size+offset used to yield -page_size+offset, a
+    # negative location the dequantizer could not tell apart from a legal index.
+    in_range=ids<max_pages
+    mapped=page_map[ids.clamp(max=max_pages-1).long()]
+    result=torch.where(mapped<0,torch.full_like(mapped,-1),mapped*page_size+offset)
+    result=torch.where(in_range,result,torch.full_like(result,-1))
+    return torch.where(valid,result.to(indices.dtype),indices)
 
 
 def test_exact():

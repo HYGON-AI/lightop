@@ -30,12 +30,16 @@ __global__ void invert_selected_pages(const void* pages, int64_t stride, bool wi
         if (static_pages) return;
         page += max_pages;
     }
+    // A page id outside [0, max_pages) must not form a map index: it would be an
+    // out-of-bounds write and would also poison every later remap lookup.
+    if (page < 0 || page >= max_pages) return;
     map[page] = static_cast<int32_t>(i);
 }
 
 template <typename T>
 __global__ void remap_indices_kernel(const T* indices, const int32_t* map, T* output,
-    int64_t count, int64_t width, int64_t row_stride, int64_t col_stride, int64_t page_size) {
+    int64_t count, int64_t width, int64_t row_stride, int64_t col_stride,
+    int64_t page_size, int64_t max_pages) {
     const int64_t i = static_cast<int64_t>(blockIdx.x) * kThreads + threadIdx.x;
     if (i >= count) return;
     const T token = indices[(i / width) * row_stride + (i % width) * col_stride];
@@ -45,7 +49,21 @@ __global__ void remap_indices_kernel(const T* indices, const int32_t* map, T* ou
     }
     const int64_t page = static_cast<int64_t>(token) / page_size;
     const int64_t offset = static_cast<int64_t>(token) - page * page_size;
-    output[i] = static_cast<T>(static_cast<int64_t>(map[page]) * page_size + offset);
+    // Out-of-range page: emit the unmapped sentinel (-1) instead of indexing the
+    // page map out of bounds.  Consumers treat any negative location as invalid
+    // and skip it, so this stays inside the existing convention.
+    if (page >= max_pages) {
+        output[i] = static_cast<T>(-1);
+        return;
+    }
+    const int32_t mapped = map[page];
+    // Unmapped page: keep the explicit sentinel (-1).  Folding it into
+    // `map[page] * page_size + offset` produces a negative location such as
+    // -page_size+offset, which downstream code cannot tell apart from a legal
+    // index near a page boundary.
+    output[i] = mapped < 0
+        ? static_cast<T>(-1)
+        : static_cast<T>(static_cast<int64_t>(mapped) * page_size + offset);
 }
 }  // namespace
 
@@ -88,11 +106,11 @@ torch::Tensor remap_indices_to_staging(const torch::Tensor& indices,
     if (input.scalar_type() == torch::kInt32) {
         remap_indices_kernel<int32_t><<<blocks, kThreads, 0, stream>>>(input.data_ptr<int32_t>(),
             map.data_ptr<int32_t>(), output.data_ptr<int32_t>(), input.numel(), width,
-            row_stride, col_stride, page_size);
+            row_stride, col_stride, page_size, max_pages);
     } else {
         remap_indices_kernel<int64_t><<<blocks, kThreads, 0, stream>>>(input.data_ptr<int64_t>(),
             map.data_ptr<int32_t>(), output.data_ptr<int64_t>(), input.numel(), width,
-            row_stride, col_stride, page_size);
+            row_stride, col_stride, page_size, max_pages);
     }
     TORCH_CHECK(hipGetLastError() == hipSuccess, "remap_indices_to_staging: kernel launch failed");
     return output;
