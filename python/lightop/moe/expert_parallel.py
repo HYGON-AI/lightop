@@ -12,9 +12,11 @@ import torch
 
 from .. import op as lightop_native
 
-ep_build_m_indices = lightop_native.ep_build_m_indices
-ep_gather = lightop_native.ep_gather
-ep_scatter = lightop_native.ep_scatter
+_NATIVE_EXPORTS = (
+    "ep_build_m_indices",
+    "ep_gather",
+    "ep_scatter",
+)
 
 # ep_gather instantiates one kernel per supported top-k bucket.
 _MOE_GATHER_MAX_TOPK = 16
@@ -338,7 +340,7 @@ def moe_gather(
         valid, gather_weights, torch.zeros_like(gather_weights)
     )
 
-    ep_gather(
+    lightop_native.ep_gather(
         scatter_tokens,
         inv_perm_tensor,
         gather_weights,
@@ -352,11 +354,21 @@ def moe_gather(
 
 
 __all__ = [
-    "ep_build_m_indices",
-    "ep_gather",
-    "ep_scatter",
+    *_NATIVE_EXPORTS,
     "moe_gather",
     "moe_gather_build_inv_perm",
     "moe_gather_sp_res_range",
     "moe_gather_should_apply_residual",
 ]
+
+
+def __getattr__(name):
+    if name not in _NATIVE_EXPORTS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(lightop_native, name)
+    globals()[name] = value
+    return value
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))
