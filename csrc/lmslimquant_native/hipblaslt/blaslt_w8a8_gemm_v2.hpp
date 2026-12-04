@@ -13,7 +13,6 @@
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
 
 #include <torch/extension.h>
-#include <c10/core/DeviceGuard.h>
 
 #include <mutex>
 #include <unordered_map>
@@ -179,7 +178,6 @@ torch::Tensor hipblaslt_gemm_channelwise(const torch::Tensor& d_A, const torch::
         const torch::Tensor& alpha, const torch::Tensor& beta,
         const std::optional<torch::Tensor>& bias) {
 
-    const c10::DeviceGuard guard(d_A.device());
     hipblasLtHandle_t handle = HipBlasLtHandleManager::instance().getHandleForCurrentDevice();
 
      std::vector<long> size_D{batch, n, m};
@@ -263,8 +261,8 @@ torch::Tensor hipblaslt_gemm_channelwise(const torch::Tensor& d_A, const torch::
             reinterpret_cast<void*>(&scale_b_ptr), sizeof(void*));
 
     hipblasLtMatmulMatrixScale_t mode = HIPBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F;
-    hipblasLtMatmulDescSetAttribute(matmul_desc, HIPBLASLT_MATMUL_DESC_A_SCALE_MODE, &mode, sizeof(mode));
-    hipblasLtMatmulDescSetAttribute(matmul_desc, HIPBLASLT_MATMUL_DESC_B_SCALE_MODE, &mode, sizeof(mode));
+    hipblasLtMatmulDescSetAttribute(matmul_desc, HIPBLASLT_MATMUL_DESC_A_SCALE_MODE, (void*)&mode, sizeof(void*));
+    hipblasLtMatmulDescSetAttribute(matmul_desc, HIPBLASLT_MATMUL_DESC_B_SCALE_MODE, (void*)&mode, sizeof(void*));
 
     hipblasLtEpilogue_t epilogue = HIPBLASLT_EPILOGUE_DEFAULT;
 
