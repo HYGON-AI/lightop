@@ -203,17 +203,27 @@ def time_case(case, args):
 
 def package_info(commit):
     import lightop
-    from lightop import op
+    from lightop.core import native_binaries
 
-    native = Path(op.__file__)
-    with native.open("rb") as stream:
-        digest = hashlib.sha256()
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
+    bins = native_binaries()
+    digest = hashlib.sha256()
+    per_binary = {}
+    for mod_name in sorted(bins):
+        so_path = bins[mod_name]
+        if not so_path:
+            continue
+        p = Path(so_path)
+        file_digest = hashlib.sha256()
+        with p.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                file_digest.update(block)
+                digest.update(block)
+        per_binary[mod_name] = {"path": str(p), "sha256": file_digest.hexdigest()}
     return {
         "commit": commit,
         "package": lightop.__file__,
-        "native": str(native),
+        "native": bins,
+        "native_binaries": per_binary,
         "native_sha256": digest.hexdigest(),
     }
 
