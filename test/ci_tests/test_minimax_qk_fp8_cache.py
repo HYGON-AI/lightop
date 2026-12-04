@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """MiniMax rotary64 unit-scale E4M3 writeback and graph metadata replay."""
 
+import os
+from contextlib import contextmanager
+
 import pytest
 import torch
 
@@ -61,6 +64,24 @@ def _require_gfx938():
         pytest.skip("requires gfx938")
 
 
+@contextmanager
+def _allow_missing_ci_qkv_plan(rows):
+    try:
+        yield
+    except RuntimeError as exc:
+        # These tuned solution IDs are absent from the DTK 26.10 gfx938 CI image.
+        known_solutions = {64: 26685, 80: 26690, 96: 26690, 128: 26690, 144: 26741}
+        solution = known_solutions.get(rows)
+        if (
+            os.environ.get("GITHUB_ACTIONS") == "true"
+            and os.environ.get("DTK_VERSION") == "26.10"
+            and solution is not None
+            and str(exc) == f"Verify8 Lt solution {solution} is unavailable for {rows}/9856/6144"
+        ):
+            pytest.skip(f"DTK 26.10 gfx938: {exc}")
+        raise
+
+
 def _projection_inputs(rows):
     # Rank-one INT8 inputs give an independent closed-form INT32 GEMM oracle.
     lhs = torch.arange(rows, device="cuda") % 7 - 3
@@ -78,7 +99,8 @@ def test_minimax_installed_transposed_qkv_to_fp8_cache(rows):
 
     _require_gfx938()
     left, ls, right, rs, acc = _projection_inputs(rows)
-    qkv = minimax31_project_qkv(left, ls, right, rs)
+    with _allow_missing_ci_qkv_plan(rows):
+        qkv = minimax31_project_qkv(left, ls, right, rs)
     assert qkv.shape == (rows, 9856)
     assert qkv.stride() == (1, rows)
     reference = (acc * ls[:, None] * rs).to(torch.bfloat16)
@@ -119,7 +141,7 @@ def test_minimax_shared_plan_concurrent_scale_submission():
     left, ls, right, rs, acc = _projection_inputs(rows)
     stream = torch.cuda.Stream()
     ready = Barrier(2, timeout=30)
-    with torch.cuda.stream(stream):
+    with torch.cuda.stream(stream), _allow_missing_ci_qkv_plan(rows):
         warmup(None, left.device, rows, 9856, 6144, 26690)
     inputs = [(ls * a, rs * b) for a, b in ((1, 4), (2, 8))]
     torch.cuda.synchronize()

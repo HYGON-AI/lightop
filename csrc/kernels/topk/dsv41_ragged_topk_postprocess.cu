@@ -13,7 +13,7 @@ namespace lightop::dsv41 {
 namespace {
 constexpr int kThreads = 128;
 
-template <int Items>
+template <int Items, bool Logical = false>
 __global__ void ragged_topk_postprocess_kernel(
     const float* scores, const int32_t* selected, const int32_t* offsets,
     const void* slots, bool wide_slots, int32_t* pages, int32_t* raw,
@@ -21,18 +21,18 @@ __global__ void ragged_topk_postprocess_kernel(
     int64_t score_row_stride, int64_t score_col_stride, int64_t selected_row_stride,
     int64_t selected_col_stride, int64_t offset_stride, int64_t slot_stride,
     int64_t page_row_stride, int64_t page_col_stride, int64_t raw_row_stride,
-    int64_t raw_col_stride) {
+    int64_t raw_col_stride, int64_t* logical_out = nullptr, int64_t prefix = 0) {
     using Sort = hipcub::BlockRadixSort<int32_t, kThreads, Items>;
     __shared__ typename Sort::TempStorage storage;
     const int64_t row = blockIdx.x;
-    const int64_t offset = offsets[row * offset_stride];
+    const int64_t offset = Logical ? 0 : offsets[row * offset_stride];
     int32_t keys[Items];
     #pragma unroll
     for (int i = 0; i < Items; ++i) {
         const int64_t col = threadIdx.x + i * kThreads;
         int32_t key = col < k ? selected[row * selected_row_stride + col * selected_col_stride]
                               : INT32_MAX;
-        if (key < 0) key = INT32_MAX;
+        if (!Logical && key < 0) key = INT32_MAX;
         if (mask_scores && key != INT32_MAX) {
             const int64_t local = static_cast<int64_t>(key) - offset;
             if (local < 0 || local >= score_width ||
@@ -50,6 +50,11 @@ __global__ void ragged_topk_postprocess_kernel(
         const int64_t col = threadIdx.x + i * kThreads;
         if (col >= k) continue;
         const int32_t key = keys[i];
+        if constexpr (Logical) {
+            const int64_t local = static_cast<int64_t>(key) - prefix;
+            logical_out[row * k + col] = local < 0 ? -1 : local;
+            continue;
+        }
         int32_t physical = -1, relative = -1;
         if (key != INT32_MAX) {
             const int64_t clamped = key < num_slots ? key : num_slots - 1;
@@ -77,6 +82,23 @@ void launch(const torch::Tensor& scores, const torch::Tensor& selected,
         raw ? raw->stride(0) : 0, raw ? raw->stride(1) : 0);
 }
 }  // namespace
+
+torch::Tensor ordered_top256_logical_ids(const torch::Tensor& selected, int64_t prefix) {
+    TORCH_CHECK(selected.is_cuda() && selected.dim() == 2 && selected.size(1) == 256 &&
+                selected.scalar_type() == torch::kInt32 && prefix >= 0 && prefix <= INT32_MAX &&
+                selected.size(0) <= INT32_MAX,
+                "ordered_top256_logical_ids expects device int32 [rows,256] and a nonnegative int32 prefix");
+    const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(selected.device());
+    auto output = torch::empty(selected.sizes(), selected.options().dtype(torch::kInt64));
+    if (selected.size(0)) {
+        ragged_topk_postprocess_kernel<2, true><<<selected.size(0), kThreads, 0, at::hip::getCurrentHIPStream()>>>(
+            nullptr, selected.data_ptr<int32_t>(), nullptr, nullptr, false, nullptr, nullptr,
+            256, 0, 0, false, 0, 0, selected.stride(0), selected.stride(1),
+            0, 0, 0, 0, 0, 0, output.data_ptr<int64_t>(), prefix);
+        TORCH_CHECK(hipGetLastError() == hipSuccess, "ordered_top256_logical_ids: kernel launch failed");
+    }
+    return output;
+}
 
 void ragged_topk_postprocess(const torch::Tensor& scores, const torch::Tensor& selected,
     const torch::Tensor& offsets, const torch::Tensor& slots, torch::Tensor& pages,

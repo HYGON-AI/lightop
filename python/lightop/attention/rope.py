@@ -33,3 +33,7 @@ __all__ = [
     "rotary_embedding_deepseek_fuse",
     "rotary_embedding_fuse",
 ]
+
+
+def inverse_rope_copy_bf16_64(tensor, frequencies, positions):
+    return lightop_native.inverse_rope_copy_bf16_64(tensor, frequencies, positions)

@@ -17,6 +17,22 @@ def get_op():
     return dsv41_build_swa_token_ids
 
 
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("batch", [0, 1, 2, 17, 129])
+def test_swa_ring_slots(dtype, batch):
+    if not torch.cuda.is_available() or torch.version.hip is None:
+        pytest.skip("requires a HIP GPU")
+    from lightop.attention import swa_ring_slots
+
+    # Take strided views, including negative positions used for masked/idle rows.
+    data = torch.arange(batch * 3, dtype=dtype, device="cuda")
+    requests = data[1::3]
+    positions = (3 - data)[::3]
+    for window in (1, 128, 256):
+        expected = requests * window + positions.remainder(window)
+        assert torch.equal(swa_ring_slots(requests, positions, window), expected)
+
+
 def reference(seq, extend, req, table, mapping, window, total):
     lens = torch.minimum(seq, extend + window - 1).int()
     first = seq - lens

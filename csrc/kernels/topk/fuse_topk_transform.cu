@@ -1313,7 +1313,7 @@ void launch_adaptive_topk(
           cu ? cu->data_ptr<int32_t>() : nullptr,
           static_cast<int>(pages ? pages->size(0) : score.size(0)),
           raw ? raw->data_ptr<int32_t>() : nullptr, output.data_ptr<int32_t>(),
-          nullptr, true, page_bits, offsets ? offsets->data_ptr<int32_t>() : nullptr);
+          nullptr, K != 256, page_bits, offsets ? offsets->data_ptr<int32_t>() : nullptr);
   const auto result = cudaGetLastError();
   TORCH_CHECK(result == cudaSuccess, "Adaptive TopK failed: ",
               ::cudaGetErrorString(result));
@@ -3291,6 +3291,37 @@ void fast_kpool_topk_transform_interface(
       "fused kpool topk transform kernel failed:",
       ::cudaGetErrorString(result));
 }
+at::Tensor adaptive_top256_logical_ids(const at::Tensor& scores, const at::Tensor& lengths, bool sort_indices) {
+  TORCH_CHECK(scores.is_cuda() && scores.scalar_type() == at::kFloat && scores.dim() == 2 &&
+              scores.stride(1) == 1 && scores.stride(0) >= scores.size(1),
+              "adaptive_top256_logical_ids expects a device FP32 matrix with contiguous rows");
+  TORCH_CHECK(lengths.device() == scores.device() && lengths.scalar_type() == at::kInt &&
+              lengths.dim() == 1 && lengths.size(0) == scores.size(0) && lengths.is_contiguous(),
+              "adaptive_top256_logical_ids expects contiguous int32 row lengths");
+  TORCH_CHECK(scores.size(0) <= INT_MAX / 256 && scores.size(1) <= INT_MAX - 256 - 1023,
+              "adaptive_top256_logical_ids exceeds safe int32 indexing");
+#ifdef USE_ROCM
+  const c10::cuda::CUDAGuard guard(scores.device());
+  TORCH_CHECK(at::cuda::getCurrentDeviceProperties()->warpSize == 64,
+              "adaptive_top256_logical_ids requires wave64");
+  auto result = at::empty({scores.size(0), 256}, scores.options().dtype(at::kLong));
+  if (scores.size(0) && scores.size(1)) {
+    adaptive_topk_kernel<256, false, false, false, true>
+        <<<scores.size(0), adaptive_topk_detail::Threads, 0, at::cuda::getCurrentCUDAStream().stream()>>>(
+            scores.data_ptr<float>(), scores.stride(0), scores.size(1), lengths.data_ptr<int>(),
+            nullptr, nullptr, 0, 0, nullptr, 0, nullptr, nullptr, nullptr, false,
+            0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, result.data_ptr<int64_t>(), sort_indices);
+    const auto error = cudaGetLastError();
+    TORCH_CHECK(error == cudaSuccess, "adaptive_top256_logical_ids: ", cudaGetErrorString(error));
+  } else if (scores.size(0)) {
+    result.fill_(-1);
+  }
+  return result;
+#else
+  TORCH_CHECK(false, "adaptive_top256_logical_ids requires a HIP build");
+#endif
+}
+
 void topk_transform_ragged_v2_interface(
     const at::Tensor& score,
     const at::Tensor& lengths,
@@ -3327,6 +3358,9 @@ void topk_transform_ragged_v2_interface(
   if (row_starts_opt) check_vector(row_starts_opt.value());
   const auto* starts = row_starts_opt ? &row_starts_opt.value() : nullptr;
   switch (output.size(1)) {
+    case 256:
+      return launch_adaptive_topk<256>(
+          score, lengths, output, nullptr, nullptr, starts, 0, nullptr, &offsets);
     case 512:
       return launch_adaptive_topk<512>(
           score, lengths, output, nullptr, nullptr, starts, 0, nullptr, &offsets);
@@ -3337,7 +3371,7 @@ void topk_transform_ragged_v2_interface(
       return launch_adaptive_topk<2048>(
           score, lengths, output, nullptr, nullptr, starts, 0, nullptr, &offsets);
     default:
-      TORCH_CHECK(false, "ragged TopK requires topk=512, 1024, or 2048");
+      TORCH_CHECK(false, "ragged TopK requires topk=256, 512, 1024, or 2048");
   }
 }
 
