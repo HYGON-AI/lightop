@@ -107,8 +107,7 @@ torch::Tensor indexer_logits_paged_int8(
             // Adjacent Verify rows share K in cache without changing arithmetic
             // or addressing. Keep short, independent-query Draft batches on
             // the original traversal: interleaving those rows can lose locality.
-            if (rows >= 24 && architecture.rfind("gfx936", 0) == 0 &&
-                device_properties.multiProcessorCount == 80) {
+            if (rows >= 24) {
                 const dim3 rows_first_grid(rows, blocks);
                 indexer_logits_paged_int8_kernel<H, C, T, S, Clean, true><<<rows_first_grid, 256, 0, at::hip::getCurrentHIPStream()>>>(
                     q.data_ptr<int8_t>(), reinterpret_cast<const uint8_t*>(cache.data_ptr()), weights.data_ptr<float>(),
@@ -383,7 +382,9 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
                                const bool& is_prefill) {
     // Keep dense INT8 behind the established public API. This specialization
     // reads the same page-planar cache and reuses Q across two physical pages.
-    // Other layouts, next-N groups and head counts retain the legacy dispatch.
+    // The native launcher handles the supported MMAC architectures without a
+    // model-specific architecture or CU-count restriction here. Other layouts,
+    // next-N groups and head counts retain the legacy dispatch.
     if (!is_prefill && q.is_cuda() && q.dim() == 4 && q.scalar_type() == at::kChar &&
         q.size(1) == 1 && q.size(3) == 128 && q.size(0) <= 65535 &&
         (q.size(2) == 16 || q.size(2) == 32 || q.size(2) == 64) &&
@@ -393,15 +394,9 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
         fused_kv_cache.size(3) == 132 && fused_kv_cache.is_contiguous() &&
         reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0 &&
         reinterpret_cast<uintptr_t>(fused_kv_cache.data_ptr()) % 16 == 0) {
-        hipDeviceProp_t properties;
-        TORCH_CHECK(hipGetDeviceProperties(&properties, q.get_device()) == hipSuccess,
-                    "paged MQA: failed to get HIP device properties");
-        if (std::string(properties.gcnArchName).rfind("gfx936", 0) == 0 &&
-            properties.multiProcessorCount == 80) {
-            return indexer_logits_paged_int8(
-                q, fused_kv_cache, weights, context_lens, block_table,
-                max_context_len, 64, std::nullopt, 8, clean_logits);
-        }
+        return indexer_logits_paged_int8(
+            q, fused_kv_cache, weights, context_lens, block_table,
+            max_context_len, 64, std::nullopt, 8, clean_logits);
     }
     if (is_prefill) {
         return paged_mqa_logits_prefill(q, fused_kv_cache, weights, context_lens, block_table,
