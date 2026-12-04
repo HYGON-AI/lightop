@@ -17,6 +17,8 @@ LightOp 是面向海光 HCU 的高性能算子库，为 PyTorch 模型的推理�
 
 各算子支持的数据类型、输入形状和硬件架构以接口及对应测试为准。
 
+gfx938 上的 FP8 GEMM 支持 [激活逐 token、权重逐张量缩放](docs/migration/hipblaslt_gemm_per_token_per_tensor.md)。
+
 ## 安装
 
 请在可访问海光 HCU 的 Linux 环境中编译，预先安装 DTK 及配套的 HIP 版 PyTorch、`setuptools`、`wheel` 和 `ninja`。构建环境可参考 [CI 配置](.github/workflows/pr-test.yml)。
