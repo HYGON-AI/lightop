@@ -271,7 +271,7 @@ torch::Tensor hipblaslt_gemm_channelwise(const torch::Tensor& d_A, const torch::
     if (bias.has_value()) {
         epilogue = HIPBLASLT_EPILOGUE_BIAS;
         void* bias_ptr = reinterpret_cast<void*>(bias.value().data_ptr());
-        hipDataType bias_type = getDataType(bias.value());
+        hipDataType  bias_type  = HIP_R_16F; //getDataType(bias.value());
         hipblasLtMatmulDescSetAttribute(matmul_desc, HIPBLASLT_MATMUL_DESC_BIAS_DATA_TYPE,
                 &bias_type, sizeof(int32_t));
         hipblasLtMatmulDescSetAttribute(matmul_desc,
