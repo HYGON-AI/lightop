@@ -15,11 +15,21 @@ std::vector<torch::Tensor> minimax_qk_norm_rope(torch::Tensor,torch::Tensor,torc
 
 #if (defined(LIGHTOP_MHC_REPEAT_CP_ONLY) + defined(LIGHTOP_CP_OUTPUT_ONLY) + \
      defined(LIGHTOP_TOPK_WORKSPACE_ONLY) + defined(LIGHTOP_SPARSE_MQA_ONLY) + \
-     defined(LIGHTOP_PREFILL_FUSION_ONLY)) > 1
+     defined(LIGHTOP_PREFILL_FUSION_ONLY) + defined(LIGHTOP_FP8_GEMM_ONLY)) > 1
 #error "Select only one focused LightOp extension"
 #endif
 
-#if defined(LIGHTOP_MHC_REPEAT_CP_ONLY)
+#if defined(LIGHTOP_FP8_GEMM_ONLY)
+#include "../lmslimquant_native/hipblaslt/blaslt_w8a8_gemm_v2.hpp"
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
+  module.def("_lmslimquant_hipblaslt_gemm_per_token_per_tensor",
+             &hipblaslt_gemm_v2::hipblaslt_gemm_per_token_per_tensor,
+             py::arg("a"), py::arg("weight"), py::arg("activation_scale"),
+             py::arg("weight_scale"), py::arg("bias") = py::none());
+}
+
+#elif defined(LIGHTOP_MHC_REPEAT_CP_ONLY)
 namespace at::native {
 bool supports_mhc_repeat_cp_sglang(const torch::Tensor&, int64_t, int64_t,
                                    int64_t);
@@ -1345,6 +1355,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &lightop::lmslimquant_native::gptq_gemm_native);
   m.def("_lmslimquant_gptq_shuffle",
         &lightop::lmslimquant_native::gptq_shuffle_native);
+  m.def("_lmslimquant_hipblaslt_gemm_per_token_per_tensor",
+        &hipblaslt_gemm_v2::hipblaslt_gemm_per_token_per_tensor,
+        py::arg("a"), py::arg("weight"), py::arg("activation_scale"),
+        py::arg("weight_scale"), py::arg("bias") = py::none());
   m.def("_lmslimquant_hipblaslt_gemm_channelwise",
         &hipblaslt_gemm_v2::hipblaslt_gemm_channelwise);
   m.def("_lmslimquant_hipblaslt_gemm_channelwise_kme",
