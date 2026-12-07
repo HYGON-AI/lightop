@@ -33,6 +33,11 @@ def hcu_alloc_extend_kernel(
     bs: int,
     page_size: int,
 ):
+    """Allocate KV slots for the first ``bs`` requests in metadata order.
+
+    All tensors must be contiguous INT64 on the same GPU. The caller supplies
+    enough free pages and a flat output buffer sized for the total extension.
+    """
     return op.hcu_alloc_extend_kernel(
         pre_lens_ptr,
         seq_lens_ptr,

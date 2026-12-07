@@ -218,13 +218,18 @@ void lightop_hcu_alloc_extend_kernel(
   TORCH_CHECK(last_loc_ptr.scalar_type() == at::kLong);
   TORCH_CHECK(free_page_ptr.scalar_type() == at::kLong);
   TORCH_CHECK(out_indices.scalar_type() == at::kLong);
-  TORCH_CHECK(pre_lens_ptr.is_contiguous());
-  TORCH_CHECK(seq_lens_ptr.is_contiguous());
-  TORCH_CHECK(last_loc_ptr.is_contiguous());
-  TORCH_CHECK(free_page_ptr.is_contiguous());
-  TORCH_CHECK(out_indices.is_contiguous());
+  for (const auto& tensor :
+       {pre_lens_ptr, seq_lens_ptr, last_loc_ptr, free_page_ptr, out_indices}) {
+    TORCH_CHECK(tensor.is_cuda() && tensor.device() == out_indices.device(),
+                "Extend tensors must be on the same GPU");
+    TORCH_CHECK(tensor.is_contiguous(), "Extend tensors must be contiguous");
+  }
   TORCH_CHECK(page_size > 0);
   TORCH_CHECK(bs >= 0);
+  TORCH_CHECK(
+      pre_lens_ptr.numel() >= bs && seq_lens_ptr.numel() >= bs &&
+          last_loc_ptr.numel() >= bs,
+      "Extend metadata tensors must each contain at least bs elements");
 
   if (bs == 0 || out_indices.numel() == 0) {
     return;

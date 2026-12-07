@@ -138,6 +138,24 @@ def test_empty_extend(prefixes):
     check_case(op, make_case(prefixes, [0] * len(prefixes), 64))
 
 
+@pytest.mark.parametrize("metadata_idx", [0, 1, 2])
+def test_extend_rejects_short_metadata(metadata_idx):
+    op = get_op()
+    case = make_case([1, 65], [1, 1], 64)
+    case["inputs"][metadata_idx] = case["inputs"][metadata_idx][:1]
+    with pytest.raises(RuntimeError, match="at least bs elements"):
+        invoke(op, case)
+
+
+@pytest.mark.parametrize("tensor_idx", range(5))
+def test_extend_rejects_cpu_tensor(tensor_idx):
+    op = get_op()
+    tensors = [torch.empty(0, dtype=torch.int64, device="cuda") for _ in range(5)]
+    tensors[tensor_idx] = tensors[tensor_idx].cpu()
+    with pytest.raises(RuntimeError, match="same GPU"):
+        op(*tensors, 0, 64)
+
+
 def test_extend_entirely_in_existing_page():
     op = get_op()
     check_case(op, make_case([1, 65, 131], [3, 7, 9], 64))
