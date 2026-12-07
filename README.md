@@ -17,6 +17,8 @@ LightOp 是面向海光 HCU 的高性能算子库，为 PyTorch 模型的推理�
 
 各算子支持的数据类型、输入形状和硬件架构以接口及对应测试为准。
 
+gfx938 上的 FP8 GEMM 支持 [激活逐 token、权重逐张量缩放](docs/migration/hipblaslt_gemm_per_token_per_tensor.md)。
+
 ## 安装
 
 请在可访问海光 HCU 的 Linux 环境中编译，预先安装 DTK 及配套的 HIP 版 PyTorch、`setuptools`、`wheel` 和 `ninja`。构建环境可参考 [CI 配置](.github/workflows/pr-test.yml)。
@@ -70,10 +72,18 @@ python3 -m pytest -v -p no:cacheprovider --tb=short
 ```text
 $lightop-kernel-agent-loop
 优化 RMSNorm 的 hidden_size=6144 路径，保留其他输入的原有行为。
-先验证数值和算子稳定收益，再汇报结果，不提交代码。
+先验证数值和算子稳定收益，再汇报结果。
 ```
 
 需要编包时使用 [build-hcu-wheel](.agents/skills/build-hcu-wheel/SKILL.md)。知识索引可离线查询，未缓存的外部证据按需联网获取；缓存默认在 `~/.cache/lightop-kernel-agent/`，不会进入源码或 wheel。详见 [知识检索与缓存说明](.agents/skills/lightop-kernel-agent-loop/assets/lightop-kernel-knowledge/references/corpus-packaging.md)。
+
+### MoE size 选优
+
+支持从模型 `config.json` 或指定 GEMM size 做离线选优，详见 [使用流程](.agents/skills/lightop-kernel-agent-loop/references/moe-size-tuning.md)。
+
+```text
+$lightop-kernel-agent-loop 根据 /path/to/model/config.json 做 MoE size 选优。
+```
 
 ## 许可证
 

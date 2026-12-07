@@ -33,6 +33,205 @@ inline __device__ __forceinline__ void builtin_i8_mmac(const int8x8_t& reg_a, co
 #endif
 }
 
+// DTK's wave64 acquire/release synchronization, from amd_warp_sync_functions.h.
+// Used only after Q's cross-wave handoff: each wave then owns a disjoint 2KiB
+// K region. Preserve cross-lane LDS visibility and completion before overwrite.
+inline __device__ __forceinline__ void indexed_wave_barrier() {
+#if defined(__gfx936__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+#else
+    __syncthreads();
+#endif
+}
+
+// All active lanes in a wave carry the same metadata at these call sites.
+// Mark that fact explicitly so page addressing uses scalar registers on gfx936.
+inline __device__ __forceinline__ int indexed_wave_uniform(int value) {
+#if defined(__gfx936__)
+    return __builtin_amdgcn_readfirstlane(value);
+#else
+    return value;
+#endif
+}
+
+// The existing INT8 matrix fragments are reused here, with arbitrary physical
+// cache pages and optional candidate addressing. Dense waves process two
+// complete pages to amortize Q/weight setup; general/candidate waves retain
+// four tiles. Invalid tokens write -inf without reading their page.
+template<int Heads, bool Candidates, int TableBlock = 0, int StoragePage = 0, bool Clean = true, bool RowsFirst = false>
+__global__ void indexer_logits_paged_int8_kernel(
+    const int8_t* q, const uint8_t* cache, const float* weights,
+    const int32_t* lengths, const int32_t* table, const int32_t* candidates,
+    float* output, int width, int output_stride, int table_columns,
+    int64_t table_stride, int64_t candidate_stride, int candidate_columns,
+    int runtime_table_block, int candidate_block, int runtime_storage_page,
+    int64_t cache_pages, int64_t cache_stride) {
+    const int table_block = TableBlock ? TableBlock : runtime_table_block;
+    const int storage_page = StoragePage ? StoragePage : runtime_storage_page;
+    // Candidate blocks are always eight tokens (validated by the launcher).
+    // Keep general page geometries, but fold divisions for the model's pages.
+    constexpr int CandidateBlock = 8;
+    constexpr int HeadTiles = Heads / 16;
+    constexpr bool DensePage = !Candidates && TableBlock == 64 && StoragePage == 64;
+    constexpr bool LiveGrid = DensePage && !Clean;
+    constexpr int Tiles = DensePage ? 8 : 4;
+    const int row = RowsFirst ? blockIdx.x : blockIdx.y;
+    const int row_length = indexed_wave_uniform(lengths[row]);
+    const int first_block_base = int(RowsFirst ? blockIdx.y : blockIdx.x) * (4 * Tiles * 16);
+    // Graph replay keeps the maximum-context output shape. Entirely padded
+    // CTAs only fill the promised -inf output: no Q/K loads or matrix work.
+    // Candidate columns are indirect and cannot use this logical-length test.
+    if constexpr (!Candidates) {
+        if (first_block_base >= row_length) {
+            if constexpr (Clean) {
+                for (int offset = threadIdx.x; offset < 4 * Tiles * 16; offset += 256) {
+                    const int column = first_block_base + offset;
+                    if (column < width) output[int64_t(row) * output_stride + column] = -INFINITY;
+                }
+            }
+            return;
+        }
+    }
+    const int lane = threadIdx.x % 64;
+    const int wave = indexed_wave_uniform(threadIdx.x / 64);
+    const int channel_group = lane / 16;
+    const int token_lane = lane % 16;
+    // Stage one 16-token tile per wave. Four adjacent lanes load one 64-byte
+    // half-row, matching the contiguous lane mapping of the regular INT8 path.
+    // XOR the 16-byte chunks so MMAC fragment reads do not all hit one LDS bank.
+    __shared__ __align__(16) uint8_t key_tiles[4 * 16 * 128];
+    // Load Q once per CTA with contiguous vector loads. The four waves read
+    // their MMAC fragments from LDS, then reuse the same storage for K tiles.
+    #pragma unroll
+    for (int vector_index = threadIdx.x; vector_index < Heads * 8; vector_index += 256) {
+        const int head = vector_index / 8;
+        const int chunk = vector_index % 8;
+        const int swizzled = (chunk ^ (head & 7)) * 16;
+        *reinterpret_cast<int8x16_t*>(key_tiles + head * 128 + swizzled) =
+            *reinterpret_cast<const int8x16_t*>(q + int64_t(row) * Heads * 128 + vector_index * 16);
+    }
+    __syncthreads();
+    int8x8_t queries[HeadTiles][4];
+    float head_weights[HeadTiles][4];
+    #pragma unroll
+    for (int h = 0; h < HeadTiles; ++h) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int head = h * 16 + token_lane;
+            const int channel = channel_group * 8 + k * 32;
+            const int swizzled = ((channel / 16) ^ (head & 7)) * 16 + channel % 16;
+            queries[h][k] = *reinterpret_cast<const int8x8_t*>(key_tiles + head * 128 + swizzled);
+            head_weights[h][k] = weights[int64_t(row) * Heads + h * 16 + channel_group + k * 4];
+        }
+    }
+    __syncthreads();
+    // Query each physical page once and reuse it across four 16-token
+    // MMAC tiles. The dense path handles a second page with the same Q setup.
+    // A bounded grid walks live columns on device during graph replay. Q
+    // remains in registers; each wave still owns its disjoint K staging area.
+    const int walk_end = LiveGrid ? min(width, row_length) : first_block_base + 4 * Tiles * 16;
+    const int walk_step = LiveGrid ? int(RowsFirst ? gridDim.y : gridDim.x) * (4 * Tiles * 16) : 4 * Tiles * 16;
+    for (int64_t block_base = first_block_base; block_base < walk_end; block_base += walk_step) {
+    const int wave_base = block_base + wave * Tiles * 16;
+    int32_t dense_physical = -1;
+    bool dense_page_valid = false;
+    const uint8_t* dense_page = cache;
+    if constexpr (DensePage) {
+        if (wave_base < width && wave_base < row_length && wave_base / 64 < table_columns)
+            dense_physical = indexed_wave_uniform(table[int64_t(row) * table_stride + wave_base / 64]);
+        dense_page_valid = dense_physical >= 0 && int64_t(dense_physical) < cache_pages;
+        if (dense_page_valid) dense_page = cache + int64_t(dense_physical) * cache_stride;
+    }
+    #pragma unroll
+    for (int tile = 0; tile < Tiles; ++tile) {
+        const int column = block_base + (wave * Tiles + tile) * 16 + token_lane;
+        const int load_token = lane / 4;
+        bool valid;
+        bool load_valid;
+        const uint8_t* load_page;
+        int load_offset;
+        float scale;
+        if constexpr (DensePage) {
+            if (tile == 4) {
+                const int page_base = wave_base + 64;
+                dense_physical = -1;
+                if (page_base < width && page_base < row_length && page_base / 64 < table_columns)
+                    dense_physical = indexed_wave_uniform(table[int64_t(row) * table_stride + page_base / 64]);
+                dense_page_valid = dense_physical >= 0 && int64_t(dense_physical) < cache_pages;
+                dense_page = dense_page_valid ? cache + int64_t(dense_physical) * cache_stride : cache;
+            }
+            const int page_tile = tile % 4;
+            valid = dense_page_valid && column < width && column < row_length;
+            scale = valid ? reinterpret_cast<const float*>(dense_page + 64 * 128)[page_tile * 16 + token_lane] : 0.f;
+            const int load_column = wave_base + tile * 16 + load_token;
+            load_valid = dense_page_valid && load_column < width && load_column < row_length;
+            load_page = dense_page;
+            load_offset = page_tile * 16 + load_token;
+        } else {
+        int64_t logical = column;
+        valid = column < width;
+        if constexpr (Candidates) {
+            const int block = column / CandidateBlock;
+            const int32_t selected = valid && block < candidate_columns ? candidates[int64_t(row) * candidate_stride + block] : -1;
+            logical = int64_t(selected) * CandidateBlock + column % CandidateBlock;
+            valid = valid && selected >= 0;
+        }
+        valid = valid && logical >= 0 && logical < row_length && logical / table_block < table_columns;
+        const int32_t physical = valid ? table[int64_t(row) * table_stride + logical / table_block] : -1;
+        const int64_t slot = int64_t(physical) * table_block + logical % table_block;
+        valid = valid && physical >= 0 && slot >= 0 && slot < cache_pages * storage_page;
+        const uint8_t* page = valid ? cache + slot / storage_page * cache_stride : cache;
+        const int offset = valid ? slot % storage_page : 0;
+        scale = valid ? reinterpret_cast<const float*>(page + storage_page * 128)[offset] : 0.f;
+        // The first 16 lanes hold one address per token. Broadcast it to the
+        // four adjacent loading lanes; MMAC retains its token-major mapping.
+        const uint64_t load_slot = uint64_t(__shfl(uint32_t(slot), load_token, 64)) |
+            (uint64_t(__shfl(uint32_t(uint64_t(slot) >> 32), load_token, 64)) << 32);
+        load_valid = __shfl(int(valid), load_token, 64) != 0;
+        load_page = load_valid ? cache + load_slot / storage_page * cache_stride : cache;
+        load_offset = load_valid ? load_slot % storage_page : 0;
+        }
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int channel = (lane % 4) * 16 + half * 64;
+            // Raw dword transport avoids scalarizing the conditional i8x16
+            // value into 16 byte phi nodes. The 128 payload bits are unchanged.
+            uint4 vector = {};
+            if (load_valid) vector = *reinterpret_cast<const uint4*>(load_page + load_offset * 128 + channel);
+            const int swizzled = ((channel / 16) ^ (load_token & 7)) * 16;
+            *reinterpret_cast<uint4*>(key_tiles + (wave * 16 + load_token) * 128 + swizzled) = vector;
+        }
+        indexed_wave_barrier();
+        int32x4_t acc[HeadTiles];
+        #pragma unroll
+        for (int h = 0; h < HeadTiles; ++h) acc[h] = {0, 0, 0, 0};
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int channel = channel_group * 8 + k * 32;
+            const int swizzled = ((channel / 16) ^ (token_lane & 7)) * 16 + channel % 16;
+            const int8x8_t key = *reinterpret_cast<const int8x8_t*>(
+                key_tiles + (wave * 16 + token_lane) * 128 + swizzled);
+            #pragma unroll
+            for (int h = 0; h < HeadTiles; ++h) builtin_i8_mmac(key, queries[h][k], acc[h]);
+        }
+        float sum = 0.f;
+        #pragma unroll
+        for (int h = 0; h < HeadTiles; ++h) {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) sum += fmaxf(float(acc[h][k]), 0.f) * head_weights[h][k];
+        }
+        sum *= scale;
+        sum += __shfl_down(sum, 16, 64);
+        sum += __shfl_down(sum, 32, 64);
+        if (lane < 16 && column < width)
+            output[int64_t(row) * output_stride + column] = valid ? sum : -INFINITY;
+        indexed_wave_barrier();
+    }
+    }
+}
+
 template <typename Element, int kNextN = 1, int kNumHeads = 64, int kHeadDim = 128, int BLOCK_KV = 64, int kBatchSplit,
           int kNumWarps = 4, int kTokensPerWarp = BLOCK_KV>
 __attribute__((amdgpu_flat_work_group_size(1, 512))) __global__ void
