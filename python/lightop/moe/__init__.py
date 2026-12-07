@@ -19,7 +19,15 @@ from .config import (
     get_moe_groupgemm_config_w4a8,
     get_moe_groupgemm_marlin_config_w4a8,
 )
-from .expert_parallel import ep_build_m_indices, ep_gather, ep_scatter
+from .expert_parallel import (
+    ep_build_m_indices,
+    ep_gather,
+    ep_scatter,
+    moe_gather,
+    moe_gather_build_inv_perm,
+    moe_gather_sp_res_range,
+    moe_gather_should_apply_residual,
+)
 from .gemm import (
     moe_gemm_w16a16,
     moe_gemm_w4a8,
@@ -35,6 +43,15 @@ from .marlin import (
     moe_groupgemm_marlin_w4a8,
     moe_marlin_w4a16,
 )
+from .group_matmul_gelu_quant import (
+    group_matmul_gelu_quant,
+    group_matmul_gelu_quant_fp8,
+    group_matmul_gelu_quant_int8,
+)
+from .group_matmul import group_matmul
+from .group_matmul_swiglu_quant import group_matmul_swiglu_quant
+from .moe_finalize_routing import build_src_to_dst, moe_finalize_routing
+from .moe_init_routing import moe_init_routing
 from .permutation import (
     fuse_groupgemm_permute_quant,
     groupgemm_permute,
@@ -79,11 +96,18 @@ def __getattr__(name):
 
 
 __all__ = [
+    "group_matmul",
+    "group_matmul_swiglu_quant",
+    "build_src_to_dst",
     "bf16_router_gemm",
     "bf16_mega_gate_hcu",
     "ep_build_m_indices",
     "ep_gather",
     "ep_scatter",
+    "moe_gather",
+    "moe_gather_build_inv_perm",
+    "moe_gather_sp_res_range",
+    "moe_gather_should_apply_residual",
     "fused_experts_cuda",
     "fused_experts_impl_fp8_marlin",
     "fused_experts_impl_cuda",
@@ -107,10 +131,15 @@ __all__ = [
     "get_moe_cuda_marlin_config_w4a8",
     "get_moe_groupgemm_config_w4a8",
     "get_moe_groupgemm_marlin_config_w4a8",
+    "group_matmul_gelu_quant",
+    "group_matmul_gelu_quant_fp8",
+    "group_matmul_gelu_quant_int8",
     "groupgemm_permute",
     "groupgemm_unpermute",
     "moe_align_block_size",
     "moe_align_block_size_out",
+    "moe_finalize_routing",
+    "moe_init_routing",
     "moe_fused_gate",
     "moe_fused_gate_sqrtsoftplus",
     "moe_fused_gate_sqrtsoftplus_v41_hcu",
@@ -131,3 +160,7 @@ __all__ = [
     "topk_ids_postprocess",
     "topk_softmax",
 ]
+
+from .minimax31_shared_w8a8 import minimax31_shared_gate_up_w8a8
+
+__all__.append("minimax31_shared_gate_up_w8a8")

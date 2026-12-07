@@ -381,3 +381,53 @@ std::optional<Tensor> hc_mix_stats(const Tensor& x, const Tensor& w, double eps)
 }
 }  // namespace native
 }  // namespace at
+
+namespace at::native {
+namespace {
+using Raw4=uint16_t __attribute__((ext_vector_type(4)));
+using Float4=float __attribute__((ext_vector_type(4)));
+
+__device__ __forceinline__ float add(float a,float b){
+    float v;
+    asm("v_add_f32 %0, %1, %2":"=v"(v):"v"(a),"v"(b));
+    return v;
+}
+
+__global__ __launch_bounds__(512) void cast_moment_kernel(const Raw4* src,Float4* dst,float* means){
+    int row=blockIdx.x;
+    int tid=threadIdx.x;
+    float acc[4]={};
+    for(int col=tid;col<4096;col+=512){
+        int index=row*4096+col;
+        Raw4 v=src[index];
+        Float4 f;
+        for(int j=0;j<4;++j){
+            f[j]=__uint_as_float(uint32_t(v[j])<<16);
+            acc[j]=add(acc[j],f[j]*f[j]);
+        }
+        dst[index]=f;
+    }
+    float sum=add(add(add(acc[0],acc[1]),acc[2]),acc[3]);
+    for(int d=1;d<64;d*=2)sum=add(sum,__shfl_down(sum,d,64));
+    __shared__ float partial[8];
+    if(tid%64==0)partial[tid/64]=sum;
+    __syncthreads();
+    if(tid<4)partial[tid]=add(partial[tid],partial[tid+4]);
+    __syncthreads();
+    if(tid<2)partial[tid]=add(partial[tid],partial[tid+2]);
+    __syncthreads();
+    if(!tid)means[row]=add(partial[0],partial[1])*(1.f/16384.f);
+}
+}
+
+std::vector<torch::Tensor> hc_cast_mean_square(const torch::Tensor& x){
+    TORCH_CHECK(x.is_cuda() && x.scalar_type()==at::kBFloat16 && x.is_contiguous() && x.dim()==2 && x.size(1)==16384 && x.size(0)>0 && x.size(0)<=4096 && reinterpret_cast<uintptr_t>(x.data_ptr()) % 8 == 0);
+    const c10::cuda::CUDAGuard guard(x.device());
+    auto f=torch::empty(x.sizes(),x.options().dtype(at::kFloat));
+    auto m=torch::empty({x.size(0),1},f.options());
+    cast_moment_kernel<<<x.size(0), 512, 0, at::cuda::getCurrentCUDAStream()>>>(static_cast<const Raw4*>(x.data_ptr()),reinterpret_cast<Float4*>(f.data_ptr<float>()),m.data_ptr<float>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {f,m};
+}
+
+}
