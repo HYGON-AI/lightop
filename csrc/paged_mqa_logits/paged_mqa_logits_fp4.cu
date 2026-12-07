@@ -17,6 +17,10 @@
 // 128 products of a head enter one FP32 accumulator, and relu, the head weight
 // and the head reduction stay in FP32 (DeepGEMM's block-scaled MMA contract).
 //
+// gfx946 uses scaled compact FP4 MMAC. Each K64 instruction consumes two
+// independently scaled K32 groups. Extreme exponents use the BF16 path
+// to preserve the operator's legacy decode and subnormal handling.
+//
 // gfx938 has no FP4 MMAC. E2M1 codes are m * 2^e with e in [-1, 2]; shifting
 // the E4M3 exponent field by a per-block delta in [-6, 5] encodes a block's
 // value times 2^(scale - pivot) exactly. With one pivot per query row and one
@@ -25,8 +29,7 @@
 // independent of accumulation order. Rows or tiles whose scales span more than
 // 11 steps take an exact BF16 MMAC path instead (BF16 holds any E2M1 * 2^s).
 //
-// BF16 decode (every tile on gfx936/928, the fallback on gfx938) dominates the
-// kernel there, so it is table driven: per tile, the eight E2M1 magnitudes times
+// BF16 decode on gfx928/936/938 is table driven: per tile, the eight E2M1 magnitudes times
 // the lane's block scale become two v_perm byte tables, and each payload byte
 // (two codes) costs four v_perm and one or3. Scales outside [2, 252], or a tile
 // whose products would leave the FP32 normal range (BF16 MMAC flushes or coarsely
@@ -51,6 +54,8 @@
 // The schedule, if any, is planned on the route lengths (the longer row's);
 // each row still stops writing at its own length. Pairing needs H <= 32 (two
 // rows' Q in VGPRs) and is skipped below kPagedMqaLogitsFp4PairMinRequests.
+#include "../multidie_launch.cuh"
+#include "hcu_fp4.h"
 #include "hcu_mmac.h"
 #include "paged_mqa_logits_fp4.h"
 #include <ATen/hip/HIPContext.h>
@@ -75,6 +80,42 @@ constexpr int kTilesPerWave = kSplitKV / kWaves / kTile;
 constexpr int kPageSlots = 64;
 constexpr int kPayloadBytes = 64;
 constexpr int kFp4PlannerThreads = 256;
+
+#if defined(__gfx946__)
+constexpr int kScaleRowsPerWave = 16;  // One 256-byte scale buffer slot.
+constexpr int kScaleColumns = 16;
+
+__device__ __forceinline__ floatx4 stage_fp4_scales(
+    unsigned* lds, unsigned k_scale, unsigned q_scale, int wave, int lane, floatx4 acc) {
+    // A wave's dword copy maps lanes [0,16) to rows [0,4), one byte per
+    // K32 group and one column per token. Lanes [16,32) do the same for
+    // Q heads in rows [4,8). Two consecutive rows feed each K64 operand.
+    const int lane_group = lane / kScaleColumns;
+    const unsigned scales = lane_group == 0 ? k_scale :
+                            lane_group == 1 ? q_scale : 0x7f7f7f7fu;
+    const unsigned addr = static_cast<unsigned>(reinterpret_cast<uintptr_t>(lds + lane));
+    const int scale_row = __builtin_amdgcn_readfirstlane(wave * kScaleRowsPerWave);
+    const int mmac_m0 = scale_row | (scale_row << 16);
+    __builtin_amdgcn_sched_barrier(0);
+    asm volatile(
+        "ds_write_b32 %[addr], %[scales]\n\t"
+        "s_waitcnt lgkmcnt(0)\n\t"
+        "s_mov_b32 m0, 0\n\t"
+        "s_nop 1\n\t"
+        "ds_scale_copy_ds2buf %[addr], %[row] op_ctrl0:2\n\t"
+        "s_waitcnt lgkmcnt(0)\n\t"
+        "s_mov_b32 m0, %[mmac_m0]\n\t"
+        "s_nop 1"
+        : "+v"(acc)
+        : [addr] "v"(addr), [scales] "v"(scales), [row] "s"(scale_row),
+          [mmac_m0] "s"(mmac_m0)
+        : "memory", "m0");
+    __builtin_amdgcn_sched_barrier(0);
+    // Carry a compiler dependency on the scale upload through Src2. The asm
+    // leaves its bits intact, and the builtin reads M0 and the hidden buffer.
+    return acc;
+}
+#endif
 
 // Maximum persistent CTA counts by device. The planner can leave empty CTA
 // ranges for short walks; [ctas + 1, 2] still stores consecutive route/split
@@ -296,6 +337,10 @@ __device__ __attribute__((noinline)) bf16x4 decode_fp4x4_edge(unsigned packed, u
 __device__ __forceinline__ bf16x4 decode_fp4x4(unsigned packed, unsigned scale) {
     bf16x4 result;
     if (scale >= 2 && scale <= 252) {
+#if defined(LIGHTOP_GFX946_FP4_CVT)
+        result = __builtin_bit_cast(bf16x4, uint2{fp4_pair_to_bf16<0>(packed, scale),
+                                                fp4_pair_to_bf16<1>(packed, scale)});
+#else
         const int delta = (static_cast<int>(scale) - 127) * 128;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -305,12 +350,14 @@ __device__ __forceinline__ bf16x4 decode_fp4x4(unsigned packed, unsigned scale) 
             const int base = mag >= 2 ? 0x3f00 + (mag << 6) : 0x3f00;
             result[j] = sign | (mag == 0 ? 0 : base + delta);
         }
+#endif
     } else {
         result = decode_fp4x4_edge(packed, scale);
     }
     return result;
 }
 
+#if !defined(LIGHTOP_GFX946_FP4_CVT)
 // BF16 of each E2M1 magnitude m times 2^(scale - 127), scale in [2, 252], as
 // v_perm tables: byte m of lo/hi is the low/high byte of entry m, entry 0 zero.
 struct Bf16Lut {
@@ -351,6 +398,9 @@ __device__ __forceinline__ void decode_fp4x32(const uintx4& packed, const Bf16Lu
     }
 }
 
+#endif
+
+#if defined(__gfx938__)
 // Eight E2M1 codes (low nibble first) times 2^-delta as exact E4M3, delta in
 // [-6, 5]: at 5 the smallest byte is 0x08 (the minimum normal), at -6 the
 // largest is 0x7c (below the 0x7f NaN). Byte 0 of `lo` stays zero so code 0
@@ -366,10 +416,11 @@ __device__ __forceinline__ intx2 fp4_to_fp8(unsigned packed, int delta) {
             static_cast<int>(__builtin_amdgcn_perm(odd, even, 0x07030602u))};
 }
 
+#endif
+
 __device__ __forceinline__ floatx4 mmac_bf16(bf16x4 a, bf16x4 b, floatx4 c) {
-#if defined(__gfx938__) || defined(__gfx946__)
-    return __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(a, b, c, false, false);
-#elif defined(__gfx936__) || (defined(__gfx928__) || defined(__gfx92a__))
+#if defined(__gfx928__) || defined(__gfx936__) || defined(__gfx938__) || \
+    defined(__gfx92a__) || defined(__gfx946__)
     return HCU_MMAC_F32_BF16(a, b, c);
 #else
     // Runtime dispatch rejects other architectures before launching. Trap
@@ -403,7 +454,11 @@ struct RowQ {
     float w[HT][4];
     // The row's smallest and largest Q scale, which bound the BF16 subnormal shift.
     int smin, smax;
-#if defined(__gfx938__) || defined(__gfx946__)
+#if defined(__gfx946__)
+    intx2 fp4[SharedBf ? 1 : HT][2];
+    unsigned fp4_scales[SharedBf ? 1 : HT];
+#endif
+#if defined(__gfx938__)
     // FP8 fragments exist only where the FP8 MMAC does; elsewhere they would
     // cost the fragments' VGPRs for nothing.
     intx2 f8[HT][4];
@@ -421,7 +476,11 @@ struct RowQ {
             const int head = h * 16 + row;
             qb[h] = *reinterpret_cast<const uintx4*>(
                 q_fp4 + (static_cast<int64_t>(r) * H + head) * kPayloadBytes + group * 16);
-            sq[h] = (static_cast<unsigned>(q_sf[static_cast<int64_t>(r) * H + head]) >> (group * 8)) & 255u;
+            const unsigned scales = static_cast<unsigned>(q_sf[static_cast<int64_t>(r) * H + head]);
+            sq[h] = (scales >> (group * 8)) & 255u;
+#if defined(__gfx946__)
+            if constexpr (!SharedBf) fp4_scales[h] = scales;
+#endif
 #pragma unroll
             for (int j = 0; j < 4; ++j) w[h][j] = weights[r * w_stride + h * 16 + j * 4 + group];
         }
@@ -441,7 +500,22 @@ struct RowQ {
         }
         smax = wave_max(smax);
         smin = wave_min(smin);
-#if defined(__gfx938__) || defined(__gfx946__)
+#if defined(__gfx946__)
+        if constexpr (!SharedBf) {
+            if (smin >= 2 && smax <= 252) {
+#pragma unroll
+                for (int h = 0; h < HT; ++h) {
+                    const int64_t head = static_cast<int64_t>(r) * H + h * 16 + row;
+                    const auto* src = reinterpret_cast<const intx2*>(
+                        q_fp4 + head * kPayloadBytes + group * 8);
+                    // Each lane provides 16 consecutive FP4 values in each K64 half.
+                    fp4[h][0] = src[0];
+                    fp4[h][1] = src[4];
+                }
+            }
+        }
+#endif
+#if defined(__gfx938__)
         pq = min(smax, smin + 5);
         fp8_ok = smax - smin <= 11;
 #pragma unroll
@@ -539,16 +613,88 @@ __device__ __forceinline__ void score_split(const Args& a, const RowQ<H, SharedB
                 : static_cast<int64_t>(bt[t / TB]) * TB + t % TB;
             const uint8_t* page = a.kv + (slot / kPageSlots) * a.kv_page_stride;
             const int off = static_cast<int>(slot % kPageSlots);
-            payload[tile] = page + off * kPayloadBytes + group * 16;
+            payload[tile] = page + off * kPayloadBytes;
             sw[tile] = *reinterpret_cast<const unsigned*>(page + kPageSlots * kPayloadBytes + off * 4);
         }
     }
+#if defined(__gfx946__)
+    if constexpr (!SharedBf) {
+        const int qmin = min(q[0].smin, q[Rows - 1].smin);
+        const int qmax = max(q[0].smax, q[Rows - 1].smax);
+        if (qmin >= 2 && qmax <= 252) {
+            const int min_k_scale = max(2, 130 - qmin);
+            const int max_k_scale = min(252, 368 - qmax);
+            bool fallback = false;
+#pragma unroll
+            for (int tile = 0; tile < kTilesPerWave; ++tile) {
+                const unsigned scales = sw[tile];
+                const int s0 = scales & 255u, s1 = (scales >> 8) & 255u;
+                const int s2 = (scales >> 16) & 255u, s3 = scales >> 24;
+                const int kmin = min(min(s0, s1), min(s2, s3));
+                const int kmax = max(max(s0, s1), max(s2, s3));
+                fallback |= payload[tile] && (kmin < min_k_scale || kmax > max_k_scale);
+            }
+            if (__ballot(fallback) == 0) {
+                // Each wave owns its LDS scratch and corresponding scale buffer
+                // slot. Empty KV lanes still take part in every copy and MMAC.
+                __shared__ unsigned scale_lds[kWaves][kScaleColumns * 4];
+                const int lane = group * kScaleColumns + row;
+#pragma unroll
+                for (int tile = 0; tile < kTilesPerWave; ++tile) {
+                    const int start = base + tile * kTile;
+                    if (start >= reach) break;
+                    const int t = start + row;
+                    intx2 k0{}, k1{};
+                    if (payload[tile]) {
+                        const auto* src = reinterpret_cast<const intx2*>(payload[tile] + group * 8);
+                        k0 = src[0];
+                        k1 = src[4];
+                    }
+#pragma unroll
+                    for (int i = 0; i < Rows; ++i) {
+                        if (start >= visible[i]) continue;
+                        floatx4 acc[HT]{};
+#pragma unroll
+                        for (int h = 0; h < HT; ++h) {
+                            const auto initial = stage_fp4_scales(
+                                scale_lds[wave], sw[tile], q[i].fp4_scales[h], wave, lane, acc[h]);
+                            // K scale rows 0..3 select the four K32 groups;
+                            // Q uses rows 4..7. Each builtin consumes two rows.
+                            auto dot = __builtin_hcu_mmac_scale_f32_16x16x64_fp4_lit_lts(
+                                k0, q[i].fp4[h][0], initial, false, false, 0, 4);
+                            acc[h] = __builtin_hcu_mmac_scale_f32_16x16x64_fp4_lit_lts(
+                                k1, q[i].fp4[h][1], dot, false, false, 2, 6);
+                            // The gfx946 AI-MMAC result needs three wait cycles
+                            // before a VALU reads it. Tie the accumulator through
+                            // the wait so head_sum's ReLU stays after it.
+                            asm volatile("s_nop 3" : "+v"(acc[h]) :: "memory");
+                            __builtin_amdgcn_sched_barrier(0);
+                        }
+                        const float logit = head_sum<HT>(acc, q[i].w);
+                        if (group == 0 && t < visible[i]) a.out[(first + i) * a.out_stride + t] = logit;
+                    }
+                }
+                return;
+            }
+        }
+        if constexpr (Rows == 2) {
+            // Each row needs its own scale eligibility and BF16 exponent shift
+            // when the joint native check fails. Keep the shared path above
+            // for waves where both rows can use scaled FP4.
+            score_split<H, TB, 1>(a, q, first, split, visible, wave, row, group);
+            score_split<H, TB, 1>(a, q + 1, first + 1, split, visible + 1, wave, row, group);
+            return;
+        }
+    }
+#endif
 #pragma unroll
     for (int tile = 0; tile < kTilesPerWave; ++tile) {
         kb[tile] = uintx4{0, 0, 0, 0};
-        if (payload[tile]) kb[tile] = *reinterpret_cast<const uintx4*>(payload[tile]);
+        if (payload[tile]) {
+            kb[tile] = *reinterpret_cast<const uintx4*>(payload[tile] + group * 16);
+        }
     }
-#if defined(__gfx938__) || defined(__gfx946__)
+#if defined(__gfx938__)
     if constexpr (SharedBf && H == 32 && TB == 64) {
         // A common K exponent gives pk == sk and an exact zero-offset FP8 conversion.
         // The data payload may have any E2M1 values. Fallback handles mixed scales.
@@ -689,7 +835,7 @@ __device__ __forceinline__ void score_split(const Args& a, const RowQ<H, SharedB
             shift = max(0, min(max(need, 2) - kmin, min(252 - kmax, 368 - qmax - kmax)));
         }
         bool need_bf16 = true;
-#if defined(__gfx938__) || defined(__gfx946__)
+#if defined(__gfx938__)
         const int s0 = sw[tile] & 255u, s1 = (sw[tile] >> 8) & 255u;
         const int s2 = (sw[tile] >> 16) & 255u, s3 = sw[tile] >> 24;
         const int kmax = max(max(s0, s1), max(s2, s3));
@@ -722,7 +868,18 @@ __device__ __forceinline__ void score_split(const Args& a, const RowQ<H, SharedB
 #pragma unroll
                 for (int k = 0; k < 8; ++k) kbf[k] = decode_fp4x4((kb[tile][k / 2] >> ((k & 1) * 16)) & 0xffffu, sk + shift);
             } else {
+#if defined(LIGHTOP_GFX946_FP4_CVT)
+#pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    const unsigned packed = kb[tile][w];
+                    kbf[2 * w] = __builtin_bit_cast(bf16x4, uint2{fp4_pair_to_bf16<0>(packed, sk),
+                                                               fp4_pair_to_bf16<1>(packed, sk)});
+                    kbf[2 * w + 1] = __builtin_bit_cast(bf16x4, uint2{fp4_pair_to_bf16<2>(packed, sk),
+                                                                   fp4_pair_to_bf16<3>(packed, sk)});
+                }
+#else
                 decode_fp4x32(kb[tile], bf16_lut(sk), kbf);
+#endif
             }
         }
 #pragma unroll
@@ -732,7 +889,7 @@ __device__ __forceinline__ void score_split(const Args& a, const RowQ<H, SharedB
 #pragma unroll
             for (int h = 0; h < HT; ++h) acc[h] = floatx4{0.0f, 0.0f, 0.0f, 0.0f};
             float logit;
-#if defined(__gfx938__) || defined(__gfx946__)
+#if defined(__gfx938__)
             if (fp8[i]) {
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
@@ -830,6 +987,9 @@ __device__ __forceinline__ void score_route(const Args& a, RowQ<H, SharedBf> (&q
 
 template<int H, int TB, bool Pair>
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
+#if defined(__gfx946__)
+__attribute__((hcu_scale_buffer_size(kWaves)))
+#endif
 __global__ void fp4_paged_logits_persistent(const Args a) {
     const int wave = threadIdx.x / 64, lane = threadIdx.x % 64;
     const int row = lane % 16, group = lane / 16;
@@ -850,6 +1010,9 @@ __global__ void fp4_paged_logits_persistent(const Args a) {
 
 template<int H, int TB, bool Pair>
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
+#if defined(__gfx946__)
+__attribute__((hcu_scale_buffer_size(kWaves)))
+#endif
 __global__ void fp4_paged_logits_grid(const Args a) {
     const int wave = threadIdx.x / 64, lane = threadIdx.x % 64;
     const int row = lane % 16, group = lane / 16;
@@ -1013,8 +1176,8 @@ torch::Tensor paged_mqa_logits_fp4(
         grid = dim3(static_cast<unsigned>((max_context_len + kSplitKV - 1) / kSplitKV), static_cast<unsigned>(routes));
     }
 #define FP4_LAUNCH(H, TB, Pair) do {                                                        \
-    if (persistent) { fp4_paged_logits_persistent<H, TB, Pair><<<grid, 256, 0, stream>>>(a); } \
-    else { fp4_paged_logits_grid<H, TB, Pair><<<grid, 256, 0, stream>>>(a); }                \
+    if (persistent) { lightop::multidie::launch<>(fp4_paged_logits_persistent<H, TB, Pair>, grid, 256, 0, stream, a); }\
+    else { lightop::multidie::launch<>(fp4_paged_logits_grid<H, TB, Pair>, grid, 256, 0, stream, a); }\
 } while (0)
 #define FP4_DISPATCH_TB(H) do {                                                         \
     if (table_block_size == 64) { FP4_LAUNCH(H, 64, false); } else { FP4_LAUNCH(H, 8, false); } \
@@ -1030,18 +1193,18 @@ torch::Tensor paged_mqa_logits_fp4(
         case 16:
             if (cached_dense) {
                 if (pair) {
-                    fp4_paged_logits_row_reuse<16, true><<<grid, 256, 0, stream>>>(a);
+                    lightop::multidie::launch<>(fp4_paged_logits_row_reuse<16, true>, grid, 256, 0, stream, a);
                 } else {
-                    fp4_paged_logits_row_reuse<16, false><<<grid, 256, 0, stream>>>(a);
+                    lightop::multidie::launch<>(fp4_paged_logits_row_reuse<16, false>, grid, 256, 0, stream, a);
                 }
             } else if (pair) { FP4_LAUNCH(16, 64, true); } else { FP4_DISPATCH_TB(16); }
             break;
         case 32:
             if (cached_dense) {
                 if (pair) {
-                    fp4_paged_logits_row_reuse<32, true><<<grid, 256, 0, stream>>>(a);
+                    lightop::multidie::launch<>(fp4_paged_logits_row_reuse<32, true>, grid, 256, 0, stream, a);
                 } else {
-                    fp4_paged_logits_row_reuse<32, false><<<grid, 256, 0, stream>>>(a);
+                    lightop::multidie::launch<>(fp4_paged_logits_row_reuse<32, false>, grid, 256, 0, stream, a);
                 }
             } else if (pair) { FP4_LAUNCH(32, 64, true); } else { FP4_DISPATCH_TB(32); }
             break;

@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
+#include "../multidie_launch.cuh"
 #include "type_convert.cuh"
 #include <torch/cuda.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -423,9 +424,9 @@ static inline bool launch_rms_small_hidden_multi_token(
   do {                                                                        \
     constexpr int TokensPerBlock = BlockSize / THREADS_PER_TOKEN;             \
     const int grid = (num_tokens + TokensPerBlock - 1) / TokensPerBlock;       \
-    rms_kernel_small_hidden_multi_token<                                      \
+    lightop::multidie::launch<IS_GEMMA>(rms_kernel_small_hidden_multi_token<              \
         scalar_t, T_ACC, HIDDEN_SIZE, THREADS_PER_TOKEN, BlockSize,            \
-        IS_GEMMA, APPLY_CLAMP><<<grid, BlockSize, 0, stream>>>(                             \
+        IS_GEMMA, APPLY_CLAMP>, grid, BlockSize, 0, stream,                               \
         input, output, gamma, eps, num_tokens, limit);                                \
     return true;                                                              \
   } while (0)
@@ -455,9 +456,9 @@ static inline bool launch_fused_add_rms_small_hidden_multi_token(
   do {                                                                        \
     constexpr int TokensPerBlock = BlockSize / THREADS_PER_TOKEN;             \
     const int grid = (num_tokens + TokensPerBlock - 1) / TokensPerBlock;       \
-    fused_add_rms_kernel_small_hidden_multi_token<                            \
+    lightop::multidie::launch<IS_GEMMA>(fused_add_rms_kernel_small_hidden_multi_token<    \
         scalar_t, T_ACC, HIDDEN_SIZE, THREADS_PER_TOKEN, BlockSize,            \
-        IS_GEMMA, APPLY_CLAMP><<<grid, BlockSize, 0, stream>>>(                             \
+        IS_GEMMA, APPLY_CLAMP>, grid, BlockSize, 0, stream,                               \
         input, residual, gamma, eps, num_tokens, limit);                              \
     return true;                                                              \
   } while (0)
@@ -758,19 +759,19 @@ void rms_norm_opt_impl(torch::Tensor& out,    // [..., hidden_size]
       }
 #endif
       if (hidden_size<=1024){
-          fused_rms_kernel_opt<scalar_t,T_ACC,8,128, IS_GEMMA, APPLY_CLAMP><<<grid,  128, 0, stream>>>(self_data,out_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
+          lightop::multidie::launch<IS_GEMMA>(fused_rms_kernel_opt<scalar_t,T_ACC,8,128, IS_GEMMA, APPLY_CLAMP>, grid,  128, 0, stream, self_data,out_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
       }
       else if(hidden_size<=2048){
-          fused_rms_kernel_opt<scalar_t,T_ACC,8,256, IS_GEMMA, APPLY_CLAMP><<<grid,  256, 0, stream>>>(self_data,out_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
+          lightop::multidie::launch<IS_GEMMA>(fused_rms_kernel_opt<scalar_t,T_ACC,8,256, IS_GEMMA, APPLY_CLAMP>, grid,  256, 0, stream, self_data,out_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
       }
       else if(hidden_size<=4096){
-           fused_rms_kernel_opt<scalar_t,T_ACC,8,512, IS_GEMMA, APPLY_CLAMP><<<grid,  512, 0, stream>>>(self_data,out_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
+           lightop::multidie::launch<IS_GEMMA>(fused_rms_kernel_opt<scalar_t,T_ACC,8,512, IS_GEMMA, APPLY_CLAMP>, grid,  512, 0, stream, self_data,out_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
       }
       else if(hidden_size<=8192){
-           fused_rms_kernel_opt<scalar_t,T_ACC,8,1024, IS_GEMMA, APPLY_CLAMP><<<grid,  1024, 0, stream>>>(self_data,out_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
+           lightop::multidie::launch<IS_GEMMA>(fused_rms_kernel_opt<scalar_t,T_ACC,8,1024, IS_GEMMA, APPLY_CLAMP>, grid,  1024, 0, stream, self_data,out_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
       }
       else{
-          fused_rms_kernel_opt<scalar_t,T_ACC,16,1024, IS_GEMMA, APPLY_CLAMP><<<grid,  1024, 0, stream>>>(self_data,out_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
+          lightop::multidie::launch<IS_GEMMA>(fused_rms_kernel_opt<scalar_t,T_ACC,16,1024, IS_GEMMA, APPLY_CLAMP>, grid,  1024, 0, stream, self_data,out_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
       }
     });
   }
@@ -781,7 +782,7 @@ void rms_norm_opt_impl(torch::Tensor& out,    // [..., hidden_size]
     AT_DISPATCH_FLOATING_TYPES_AND2(
         at::ScalarType::Half,
         at::ScalarType::BFloat16,input.scalar_type(), "rms_norm_kernel", [&] {
-      vllm::rms_norm_kernel<scalar_t, IS_GEMMA, APPLY_CLAMP><<<grid, block, 0, stream>>>(
+      lightop::multidie::launch<IS_GEMMA>(vllm::rms_norm_kernel<scalar_t, IS_GEMMA, APPLY_CLAMP>, grid, block, 0, stream,
           out.data_ptr<scalar_t>(), input.data_ptr<scalar_t>(),
           weight.data_ptr<scalar_t>(), epsilon, num_tokens, hidden_size,
           static_cast<float>(limit));
@@ -917,8 +918,8 @@ void rms_norm_no_weight(
      AT_DISPATCH_FLOATING_TYPES_AND2(at::ScalarType::Half,                     \
         at::ScalarType::BFloat16,                                              \
       input.scalar_type(), "fused_add_rms_norm_kernel", [&] {                  \
-        vllm::fused_add_rms_norm_kernel<scalar_t, width, is_gemma, APPLY_CLAMP>             \
-            <<<grid, block, 0, stream>>>(input.data_ptr<scalar_t>(),           \
+        lightop::multidie::launch<is_gemma>(vllm::fused_add_rms_norm_kernel<scalar_t, width, is_gemma, APPLY_CLAMP>,\
+            grid, block, 0, stream, input.data_ptr<scalar_t>(),                           \
                                          residual.data_ptr<scalar_t>(),        \
                                          weight.data_ptr<scalar_t>(), epsilon, \
                                          num_tokens, hidden_size, limit);      \
@@ -962,14 +963,14 @@ void fused_add_rms_norm_opt_impl(torch::Tensor& input,     // [..., hidden_size]
         // The tiled path is specialized for aligned BF16/FP16 rows.
         if constexpr (sizeof(scalar_t) == 2) {
           if (hidden_size == 4096) {
-            fused_add_rms_kernel_fp32_tiled<scalar_t, 4096, 512, IS_GEMMA, APPLY_CLAMP>
-                <<<num_tokens, 512, 0, stream>>>(
+            lightop::multidie::launch<IS_GEMMA>(fused_add_rms_kernel_fp32_tiled<scalar_t, 4096, 512, IS_GEMMA, APPLY_CLAMP>,
+                num_tokens, 512, 0, stream,
                     self_data, other_data, weight_data, eps, static_cast<float>(limit));
             return;
           }
           if (hidden_size == 8192) {
-            fused_add_rms_kernel_fp32_tiled<scalar_t, 8192, 512, IS_GEMMA, APPLY_CLAMP>
-                <<<num_tokens, 512, 0, stream>>>(
+            lightop::multidie::launch<IS_GEMMA>(fused_add_rms_kernel_fp32_tiled<scalar_t, 8192, 512, IS_GEMMA, APPLY_CLAMP>,
+                num_tokens, 512, 0, stream,
                     self_data, other_data, weight_data, eps, static_cast<float>(limit));
             return;
           }
@@ -984,19 +985,19 @@ void fused_add_rms_norm_opt_impl(torch::Tensor& input,     // [..., hidden_size]
         }
 #endif
         if (hidden_size<=1024){
-            fused_add_rms_kernel_opt<scalar_t,T_ACC,8,128, IS_GEMMA, APPLY_CLAMP><<<grid,  128, 0, stream>>>(self_data,other_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
+            lightop::multidie::launch<IS_GEMMA>(fused_add_rms_kernel_opt<scalar_t,T_ACC,8,128, IS_GEMMA, APPLY_CLAMP>, grid,  128, 0, stream, self_data,other_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
         }
         else if(hidden_size<=2048){
-            fused_add_rms_kernel_opt<scalar_t,T_ACC,8,256, IS_GEMMA, APPLY_CLAMP><<<grid,  256, 0, stream>>>(self_data,other_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
+            lightop::multidie::launch<IS_GEMMA>(fused_add_rms_kernel_opt<scalar_t,T_ACC,8,256, IS_GEMMA, APPLY_CLAMP>, grid,  256, 0, stream, self_data,other_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
         }
         else if(hidden_size<=4096){
-            fused_add_rms_kernel_opt<scalar_t,T_ACC,8,512, IS_GEMMA, APPLY_CLAMP><<<grid,  512, 0, stream>>>(self_data,other_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
+            lightop::multidie::launch<IS_GEMMA>(fused_add_rms_kernel_opt<scalar_t,T_ACC,8,512, IS_GEMMA, APPLY_CLAMP>, grid,  512, 0, stream, self_data,other_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
         }
         else if(hidden_size<=8192){
-            fused_add_rms_kernel_opt<scalar_t,T_ACC,8,1024, IS_GEMMA, APPLY_CLAMP><<<grid,  1024, 0, stream>>>(self_data,other_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
+            lightop::multidie::launch<IS_GEMMA>(fused_add_rms_kernel_opt<scalar_t,T_ACC,8,1024, IS_GEMMA, APPLY_CLAMP>, grid,  1024, 0, stream, self_data,other_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
         }
         else{
-            fused_add_rms_kernel_opt<scalar_t,T_ACC,16,1024, IS_GEMMA, APPLY_CLAMP><<<grid,  1024, 0, stream>>>(self_data,other_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
+            lightop::multidie::launch<IS_GEMMA>(fused_add_rms_kernel_opt<scalar_t,T_ACC,16,1024, IS_GEMMA, APPLY_CLAMP>, grid,  1024, 0, stream, self_data,other_data,weight_data,hidden_size,eps,num_tokens,static_cast<T_ACC>(limit));
         }
       });
   }

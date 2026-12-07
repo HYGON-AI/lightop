@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
+#include "multidie_launch.cuh"
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/all.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -255,7 +256,7 @@ __device__ __forceinline__ T gelu_tanh_kernel(const T& x) {
 }
 
 
-#define LAUNCH_ACTIVATION_GATE_KERNEL(KERNEL, ACT_FIRST)                       \
+#define LAUNCH_ACTIVATION_GATE_KERNEL(KERNEL, ACT_FIRST, MULTIDIE)                        \
   int d = input.size(-1) / 2;                                                  \
   int64_t num_tokens = input.numel() / input.size(-1);                         \
   dim3 grid(num_tokens);                                                       \
@@ -271,20 +272,20 @@ __device__ __forceinline__ T gelu_tanh_kernel(const T& x) {
       input.scalar_type(), "act_and_mul_kernel", [&] {                         \
         if (0 == d % 8 && d <= 32768) {                                        \
           if (d <= 512) {                                                      \
-            act_and_mul_kernel_opt1<scalar_t, KERNEL<scalar_t>, 2, ACT_FIRST>  \
-                <<<grid, 256, 0, stream>>>(out.data_ptr<scalar_t>(),           \
+            lightop::multidie::launch<MULTIDIE>(act_and_mul_kernel_opt1<scalar_t, KERNEL<scalar_t>, 2, ACT_FIRST>,\
+                grid, 256, 0, stream, out.data_ptr<scalar_t>(),                           \
                                            input.data_ptr<scalar_t>(), d);     \
           } else if (d <= 1024) {                                              \
-            act_and_mul_kernel_opt1<scalar_t, KERNEL<scalar_t>, 8, ACT_FIRST>  \
-                <<<grid, 128, 0, stream>>>(out.data_ptr<scalar_t>(),           \
+            lightop::multidie::launch<MULTIDIE>(act_and_mul_kernel_opt1<scalar_t, KERNEL<scalar_t>, 8, ACT_FIRST>,\
+                grid, 128, 0, stream, out.data_ptr<scalar_t>(),                           \
                                            input.data_ptr<scalar_t>(), d);     \
           } else if (d <= 2048) {                                              \
-            act_and_mul_kernel_opt1<scalar_t, KERNEL<scalar_t>, 8, ACT_FIRST>  \
-                <<<grid, 256, 0, stream>>>(out.data_ptr<scalar_t>(),           \
+            lightop::multidie::launch<MULTIDIE>(act_and_mul_kernel_opt1<scalar_t, KERNEL<scalar_t>, 8, ACT_FIRST>,\
+                grid, 256, 0, stream, out.data_ptr<scalar_t>(),                           \
                                            input.data_ptr<scalar_t>(), d);     \
           } else if (d <= 4096) {                                              \
-            act_and_mul_kernel_opt1<scalar_t, KERNEL<scalar_t>, 8, ACT_FIRST>  \
-                <<<grid, 512, 0, stream>>>(out.data_ptr<scalar_t>(),           \
+            lightop::multidie::launch<MULTIDIE>(act_and_mul_kernel_opt1<scalar_t, KERNEL<scalar_t>, 8, ACT_FIRST>,\
+                grid, 512, 0, stream, out.data_ptr<scalar_t>(),                           \
                                            input.data_ptr<scalar_t>(), d);     \
           } else {                                                             \
             if (num_tokens <= 1024){\
@@ -294,19 +295,19 @@ __device__ __forceinline__ T gelu_tanh_kernel(const T& x) {
               int64_t blocks_x = (d + elements_per_block - 1) / elements_per_block; \
               dim3 grid(blocks_x, num_tokens);                            \
               dim3 block(threads_per_block);                              \
-              act_and_mul_kernel_opt4<scalar_t, KERNEL<scalar_t>, VEC, ACT_FIRST> \
-                  <<<grid, block, 0, stream>>>(out.data_ptr<scalar_t>(),\
+              lightop::multidie::launch<MULTIDIE>(act_and_mul_kernel_opt4<scalar_t, KERNEL<scalar_t>, VEC, ACT_FIRST>,\
+                  grid, block, 0, stream, out.data_ptr<scalar_t>(),                       \
                                                          input.data_ptr<scalar_t>(),\
                                                          d);                   \
             } else {                                                           \
-              act_and_mul_kernel_opt2<scalar_t, KERNEL<scalar_t>, 8, ACT_FIRST>\
-                  <<<grid, 1024, 0, stream>>>(out.data_ptr<scalar_t>(),        \
+              lightop::multidie::launch<MULTIDIE>(act_and_mul_kernel_opt2<scalar_t, KERNEL<scalar_t>, 8, ACT_FIRST>,\
+                  grid, 1024, 0, stream, out.data_ptr<scalar_t>(),                        \
                                               input.data_ptr<scalar_t>(), d);  \
             }                                                                  \
           }                                                                    \
         } else {                                                               \
-          act_and_mul_kernel<scalar_t, KERNEL<scalar_t>, ACT_FIRST>            \
-              <<<grid, block, 0, stream>>>(out.data_ptr<scalar_t>(),           \
+          lightop::multidie::launch<MULTIDIE>(act_and_mul_kernel<scalar_t, KERNEL<scalar_t>, ACT_FIRST>,\
+              grid, block, 0, stream, out.data_ptr<scalar_t>(),                           \
                                            input.data_ptr<scalar_t>(), d);     \
         }                                                                      \
       });
@@ -314,17 +315,17 @@ __device__ __forceinline__ T gelu_tanh_kernel(const T& x) {
 void silu_and_mul_opt(torch::Tensor& out,    // [..., d]
                   torch::Tensor& input)  // [..., 2 * d]
 {
-  LAUNCH_ACTIVATION_GATE_KERNEL(silu_kernel, true);
+  LAUNCH_ACTIVATION_GATE_KERNEL(silu_kernel, true, true);
 }
 void gelu_and_mul_opt(torch::Tensor& out,   
                   torch::Tensor& input) 
 {
-  LAUNCH_ACTIVATION_GATE_KERNEL(gelu_kernel, true);
+  LAUNCH_ACTIVATION_GATE_KERNEL(gelu_kernel, true, false);
 }
 void gelu_tanh_and_mul_opt(torch::Tensor& out,  
                        torch::Tensor& input) 
 {
-  LAUNCH_ACTIVATION_GATE_KERNEL(gelu_tanh_kernel, true);
+  LAUNCH_ACTIVATION_GATE_KERNEL(gelu_tanh_kernel, true, false);
 }
 
 }  

@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
+#include "../multidie_launch.cuh"
 #include <torch/cuda.h>
 #include <torch/all.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -844,6 +845,7 @@ static void ln1p_launch_typed(
   scalar_t* z_data = HAS_Z ? Z.data_ptr<scalar_t>() : nullptr;
   float* mean_data = (!IS_RMS_NORM && Mean.defined()) ? Mean.data_ptr<float>() : nullptr;
   float* rstd_data = Rstd.data_ptr<float>();
+  constexpr bool use_multidie = HAS_Z && ACT != GateActivation::kNone;
 
   if (N < 512) {
     if (M < 16384) {
@@ -853,10 +855,10 @@ static void ln1p_launch_typed(
         constexpr int rows_per_block = small_block / threads_per_row;
         const int grid_x = ln1p_small_head_grid_x(M, rows_per_block);
         dim3 grid(grid_x, static_cast<unsigned int>(groups));
-        layer_norm_fwd_1pass_small_head_kernel<
+        lightop::multidie::launch<use_multidie>(layer_norm_fwd_1pass_small_head_kernel<
             scalar_t, T_ACC, threads_per_row, small_block, 8, HAS_BIAS, HAS_Z,
-            NORM_BEFORE_GATE, IS_RMS_NORM, ACT>
-            <<<grid, small_block, 0, stream>>>(
+            NORM_BEFORE_GATE, IS_RMS_NORM, ACT>,
+            grid, small_block, 0, stream,
                 x_data, y_data, w_data, b_data, z_data, mean_data, rstd_data,
                 stride_x_row, stride_y_row, stride_z_row, M, N, eps);
         return;
@@ -871,20 +873,20 @@ static void ln1p_launch_typed(
               ln1p_can_vectorize<scalar_t, 8>(X, Y, W, B, Z, stride_x_row,
                                               stride_y_row, stride_z_row, N,
                                               HAS_BIAS, HAS_Z)) {
-            layer_norm_fwd_1pass_small_head_vec_kernel<
+            lightop::multidie::launch<use_multidie>(layer_norm_fwd_1pass_small_head_vec_kernel<
                 scalar_t, T_ACC, 8, threads_per_row, small_block, HAS_BIAS,
-                HAS_Z, NORM_BEFORE_GATE, IS_RMS_NORM, ACT>
-                <<<grid, small_block, 0, stream>>>(
+                HAS_Z, NORM_BEFORE_GATE, IS_RMS_NORM, ACT>,
+                grid, small_block, 0, stream,
                     x_data, y_data, w_data, b_data, z_data, mean_data,
                     rstd_data, stride_x_row, stride_y_row, stride_z_row, M, N,
                     eps);
             return;
           }
         }
-        layer_norm_fwd_1pass_small_head_kernel<
+        lightop::multidie::launch<use_multidie>(layer_norm_fwd_1pass_small_head_kernel<
             scalar_t, T_ACC, threads_per_row, small_block, 8, HAS_BIAS, HAS_Z,
-            NORM_BEFORE_GATE, IS_RMS_NORM, ACT>
-            <<<grid, small_block, 0, stream>>>(
+            NORM_BEFORE_GATE, IS_RMS_NORM, ACT>,
+            grid, small_block, 0, stream,
                 x_data, y_data, w_data, b_data, z_data, mean_data, rstd_data,
                 stride_x_row, stride_y_row, stride_z_row, M, N, eps);
         return;
@@ -894,10 +896,10 @@ static void ln1p_launch_typed(
       constexpr int rows_per_block = small_block / threads_per_row;
       const int grid_x = ln1p_small_head_grid_x(M, rows_per_block);
       dim3 grid(grid_x, static_cast<unsigned int>(groups));
-      layer_norm_fwd_1pass_small_head_kernel<
+      lightop::multidie::launch<use_multidie>(layer_norm_fwd_1pass_small_head_kernel<
           scalar_t, T_ACC, threads_per_row, small_block, 16, HAS_BIAS, HAS_Z,
-          NORM_BEFORE_GATE, IS_RMS_NORM, ACT>
-          <<<grid, small_block, 0, stream>>>(
+          NORM_BEFORE_GATE, IS_RMS_NORM, ACT>,
+          grid, small_block, 0, stream,
               x_data, y_data, w_data, b_data, z_data, mean_data, rstd_data,
               stride_x_row, stride_y_row, stride_z_row, M, N, eps);
       return;
@@ -909,10 +911,10 @@ static void ln1p_launch_typed(
         constexpr int rows_per_block = small_block / threads_per_row;
         const int grid_x = ln1p_small_head_grid_x(M, rows_per_block);
         dim3 grid(grid_x, static_cast<unsigned int>(groups));
-        layer_norm_fwd_1pass_small_head_kernel<
+        lightop::multidie::launch<use_multidie>(layer_norm_fwd_1pass_small_head_kernel<
             scalar_t, T_ACC, threads_per_row, small_block, 8, HAS_BIAS, HAS_Z,
-            NORM_BEFORE_GATE, IS_RMS_NORM, ACT>
-            <<<grid, small_block, 0, stream>>>(
+            NORM_BEFORE_GATE, IS_RMS_NORM, ACT>,
+            grid, small_block, 0, stream,
                 x_data, y_data, w_data, b_data, z_data, mean_data, rstd_data,
                 stride_x_row, stride_y_row, stride_z_row, M, N, eps);
         return;
@@ -927,20 +929,20 @@ static void ln1p_launch_typed(
               ln1p_can_vectorize<scalar_t, 8>(X, Y, W, B, Z, stride_x_row,
                                               stride_y_row, stride_z_row, N,
                                               HAS_BIAS, HAS_Z)) {
-            layer_norm_fwd_1pass_small_head_vec_kernel<
+            lightop::multidie::launch<use_multidie>(layer_norm_fwd_1pass_small_head_vec_kernel<
                 scalar_t, T_ACC, 8, threads_per_row, small_block, HAS_BIAS,
-                HAS_Z, NORM_BEFORE_GATE, IS_RMS_NORM, ACT>
-                <<<grid, small_block, 0, stream>>>(
+                HAS_Z, NORM_BEFORE_GATE, IS_RMS_NORM, ACT>,
+                grid, small_block, 0, stream,
                     x_data, y_data, w_data, b_data, z_data, mean_data,
                     rstd_data, stride_x_row, stride_y_row, stride_z_row, M, N,
                     eps);
             return;
           }
         }
-        layer_norm_fwd_1pass_small_head_kernel<
+        lightop::multidie::launch<use_multidie>(layer_norm_fwd_1pass_small_head_kernel<
             scalar_t, T_ACC, threads_per_row, small_block, 8, HAS_BIAS, HAS_Z,
-            NORM_BEFORE_GATE, IS_RMS_NORM, ACT>
-            <<<grid, small_block, 0, stream>>>(
+            NORM_BEFORE_GATE, IS_RMS_NORM, ACT>,
+            grid, small_block, 0, stream,
                 x_data, y_data, w_data, b_data, z_data, mean_data, rstd_data,
                 stride_x_row, stride_y_row, stride_z_row, M, N, eps);
         return;
@@ -950,10 +952,10 @@ static void ln1p_launch_typed(
       constexpr int rows_per_block = small_block / threads_per_row;
       const int grid_x = ln1p_small_head_grid_x(M, rows_per_block);
       dim3 grid(grid_x, static_cast<unsigned int>(groups));
-      layer_norm_fwd_1pass_small_head_kernel<
+      lightop::multidie::launch<use_multidie>(layer_norm_fwd_1pass_small_head_kernel<
           scalar_t, T_ACC, threads_per_row, small_block, 16, HAS_BIAS, HAS_Z,
-          NORM_BEFORE_GATE, IS_RMS_NORM, ACT>
-          <<<grid, small_block, 0, stream>>>(
+          NORM_BEFORE_GATE, IS_RMS_NORM, ACT>,
+          grid, small_block, 0, stream,
               x_data, y_data, w_data, b_data, z_data, mean_data, rstd_data,
               stride_x_row, stride_y_row, stride_z_row, M, N, eps);
       return;
@@ -972,9 +974,9 @@ static void ln1p_launch_typed(
         ln1p_can_vectorize<scalar_t, 8>(X, Y, W, B, Z, stride_x_row,
                                         stride_y_row, stride_z_row, N,
                                         HAS_BIAS, HAS_Z)) {
-      layer_norm_fwd_1pass_vec_multi_kernel<
+      lightop::multidie::launch<use_multidie>(layer_norm_fwd_1pass_vec_multi_kernel<
           scalar_t, T_ACC, 8, 256, 2, HAS_BIAS, HAS_Z, NORM_BEFORE_GATE,
-          IS_RMS_NORM, ACT><<<grid, 256, 0, stream>>>(
+          IS_RMS_NORM, ACT>, grid, 256, 0, stream,
           x_data, y_data, w_data, b_data, z_data, mean_data, rstd_data,
           stride_x_row, stride_y_row, stride_z_row, M, N, eps);
       return;
@@ -983,9 +985,9 @@ static void ln1p_launch_typed(
         ln1p_can_vectorize<scalar_t, 8>(X, Y, W, B, Z, stride_x_row,
                                         stride_y_row, stride_z_row, N,
                                         HAS_BIAS, HAS_Z)) {
-      layer_norm_fwd_1pass_vec_multi_kernel<
+      lightop::multidie::launch<use_multidie>(layer_norm_fwd_1pass_vec_multi_kernel<
           scalar_t, T_ACC, 8, 256, 4, HAS_BIAS, HAS_Z, NORM_BEFORE_GATE,
-          IS_RMS_NORM, ACT><<<grid, 256, 0, stream>>>(
+          IS_RMS_NORM, ACT>, grid, 256, 0, stream,
           x_data, y_data, w_data, b_data, z_data, mean_data, rstd_data,
           stride_x_row, stride_y_row, stride_z_row, M, N, eps);
       return;
@@ -994,9 +996,9 @@ static void ln1p_launch_typed(
         ln1p_can_vectorize<scalar_t, 8>(X, Y, W, B, Z, stride_x_row,
                                         stride_y_row, stride_z_row, N,
                                         HAS_BIAS, HAS_Z)) {
-      layer_norm_fwd_1pass_vec_multi_kernel<
+      lightop::multidie::launch<use_multidie>(layer_norm_fwd_1pass_vec_multi_kernel<
           scalar_t, T_ACC, 8, 512, 4, HAS_BIAS, HAS_Z, NORM_BEFORE_GATE,
-          IS_RMS_NORM, ACT><<<grid, 512, 0, stream>>>(
+          IS_RMS_NORM, ACT>, grid, 512, 0, stream,
           x_data, y_data, w_data, b_data, z_data, mean_data, rstd_data,
           stride_x_row, stride_y_row, stride_z_row, M, N, eps);
       return;
@@ -1005,9 +1007,9 @@ static void ln1p_launch_typed(
         ln1p_can_vectorize<scalar_t, 8>(X, Y, W, B, Z, stride_x_row,
                                         stride_y_row, stride_z_row, N,
                                         HAS_BIAS, HAS_Z)) {
-      layer_norm_fwd_1pass_vec_kernel<scalar_t, T_ACC, 8, 128, HAS_BIAS,
+      lightop::multidie::launch<use_multidie>(layer_norm_fwd_1pass_vec_kernel<scalar_t, T_ACC, 8, 128, HAS_BIAS,
                                       HAS_Z, NORM_BEFORE_GATE, IS_RMS_NORM,
-                                      ACT><<<grid, 128, 0, stream>>>(
+                                      ACT>, grid, 128, 0, stream,
           x_data, y_data, w_data, b_data, z_data, mean_data, rstd_data,
           stride_x_row, stride_y_row, stride_z_row, M, N, eps);
       return;
@@ -1016,9 +1018,9 @@ static void ln1p_launch_typed(
         ln1p_can_vectorize<scalar_t, 8>(X, Y, W, B, Z, stride_x_row,
                                         stride_y_row, stride_z_row, N,
                                         HAS_BIAS, HAS_Z)) {
-      layer_norm_fwd_1pass_vec_kernel<scalar_t, T_ACC, 8, 256, HAS_BIAS,
+      lightop::multidie::launch<use_multidie>(layer_norm_fwd_1pass_vec_kernel<scalar_t, T_ACC, 8, 256, HAS_BIAS,
                                       HAS_Z, NORM_BEFORE_GATE, IS_RMS_NORM,
-                                      ACT><<<grid, 256, 0, stream>>>(
+                                      ACT>, grid, 256, 0, stream,
           x_data, y_data, w_data, b_data, z_data, mean_data, rstd_data,
           stride_x_row, stride_y_row, stride_z_row, M, N, eps);
       return;
@@ -1027,9 +1029,9 @@ static void ln1p_launch_typed(
         ln1p_can_vectorize<scalar_t, 8>(X, Y, W, B, Z, stride_x_row,
                                         stride_y_row, stride_z_row, N,
                                         HAS_BIAS, HAS_Z)) {
-      layer_norm_fwd_1pass_vec_kernel<scalar_t, T_ACC, 8, 512, HAS_BIAS,
+      lightop::multidie::launch<use_multidie>(layer_norm_fwd_1pass_vec_kernel<scalar_t, T_ACC, 8, 512, HAS_BIAS,
                                       HAS_Z, NORM_BEFORE_GATE, IS_RMS_NORM,
-                                      ACT><<<grid, 512, 0, stream>>>(
+                                      ACT>, grid, 512, 0, stream,
           x_data, y_data, w_data, b_data, z_data, mean_data, rstd_data,
           stride_x_row, stride_y_row, stride_z_row, M, N, eps);
       return;
@@ -1038,9 +1040,9 @@ static void ln1p_launch_typed(
         ln1p_can_vectorize<scalar_t, 8>(X, Y, W, B, Z, stride_x_row,
                                         stride_y_row, stride_z_row, N,
                                         HAS_BIAS, HAS_Z)) {
-      layer_norm_fwd_1pass_vec_kernel<scalar_t, T_ACC, 8, 1024, HAS_BIAS,
+      lightop::multidie::launch<use_multidie>(layer_norm_fwd_1pass_vec_kernel<scalar_t, T_ACC, 8, 1024, HAS_BIAS,
                                       HAS_Z, NORM_BEFORE_GATE, IS_RMS_NORM,
-                                      ACT><<<grid, 1024, 0, stream>>>(
+                                      ACT>, grid, 1024, 0, stream,
           x_data, y_data, w_data, b_data, z_data, mean_data, rstd_data,
           stride_x_row, stride_y_row, stride_z_row, M, N, eps);
       return;
@@ -1049,9 +1051,9 @@ static void ln1p_launch_typed(
         ln1p_can_vectorize<scalar_t, 16>(X, Y, W, B, Z, stride_x_row,
                                          stride_y_row, stride_z_row, N,
                                          HAS_BIAS, HAS_Z)) {
-      layer_norm_fwd_1pass_vec_kernel<scalar_t, T_ACC, 16, 1024, HAS_BIAS,
+      lightop::multidie::launch<use_multidie>(layer_norm_fwd_1pass_vec_kernel<scalar_t, T_ACC, 16, 1024, HAS_BIAS,
                                       HAS_Z, NORM_BEFORE_GATE, IS_RMS_NORM,
-                                      ACT><<<grid, 1024, 0, stream>>>(
+                                      ACT>, grid, 1024, 0, stream,
           x_data, y_data, w_data, b_data, z_data, mean_data, rstd_data,
           stride_x_row, stride_y_row, stride_z_row, M, N, eps);
       return;
@@ -1059,27 +1061,27 @@ static void ln1p_launch_typed(
   }
 
   if (N <= 1024) {
-    layer_norm_fwd_1pass_scalar_kernel<scalar_t, T_ACC, 128, HAS_BIAS, HAS_Z,
-                                       NORM_BEFORE_GATE, IS_RMS_NORM, ACT>
-        <<<grid, 128, 0, stream>>>(x_data, y_data, w_data, b_data, z_data,
+    lightop::multidie::launch<use_multidie>(layer_norm_fwd_1pass_scalar_kernel<scalar_t, T_ACC, 128, HAS_BIAS, HAS_Z,
+                                       NORM_BEFORE_GATE, IS_RMS_NORM, ACT>,
+        grid, 128, 0, stream, x_data, y_data, w_data, b_data, z_data,
                                    mean_data, rstd_data, stride_x_row,
                                    stride_y_row, stride_z_row, M, N, eps);
   } else if (N <= 2048) {
-    layer_norm_fwd_1pass_scalar_kernel<scalar_t, T_ACC, 256, HAS_BIAS, HAS_Z,
-                                       NORM_BEFORE_GATE, IS_RMS_NORM, ACT>
-        <<<grid, 256, 0, stream>>>(x_data, y_data, w_data, b_data, z_data,
+    lightop::multidie::launch<use_multidie>(layer_norm_fwd_1pass_scalar_kernel<scalar_t, T_ACC, 256, HAS_BIAS, HAS_Z,
+                                       NORM_BEFORE_GATE, IS_RMS_NORM, ACT>,
+        grid, 256, 0, stream, x_data, y_data, w_data, b_data, z_data,
                                    mean_data, rstd_data, stride_x_row,
                                    stride_y_row, stride_z_row, M, N, eps);
   } else if (N <= 4096) {
-    layer_norm_fwd_1pass_scalar_kernel<scalar_t, T_ACC, 512, HAS_BIAS, HAS_Z,
-                                       NORM_BEFORE_GATE, IS_RMS_NORM, ACT>
-        <<<grid, 512, 0, stream>>>(x_data, y_data, w_data, b_data, z_data,
+    lightop::multidie::launch<use_multidie>(layer_norm_fwd_1pass_scalar_kernel<scalar_t, T_ACC, 512, HAS_BIAS, HAS_Z,
+                                       NORM_BEFORE_GATE, IS_RMS_NORM, ACT>,
+        grid, 512, 0, stream, x_data, y_data, w_data, b_data, z_data,
                                    mean_data, rstd_data, stride_x_row,
                                    stride_y_row, stride_z_row, M, N, eps);
   } else {
-    layer_norm_fwd_1pass_scalar_kernel<scalar_t, T_ACC, 1024, HAS_BIAS, HAS_Z,
-                                       NORM_BEFORE_GATE, IS_RMS_NORM, ACT>
-        <<<grid, 1024, 0, stream>>>(x_data, y_data, w_data, b_data, z_data,
+    lightop::multidie::launch<use_multidie>(layer_norm_fwd_1pass_scalar_kernel<scalar_t, T_ACC, 1024, HAS_BIAS, HAS_Z,
+                                       NORM_BEFORE_GATE, IS_RMS_NORM, ACT>,
+        grid, 1024, 0, stream, x_data, y_data, w_data, b_data, z_data,
                                     mean_data, rstd_data, stride_x_row,
                                     stride_y_row, stride_z_row, M, N, eps);
   }

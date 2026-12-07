@@ -266,6 +266,36 @@ def test_parity(op, heads, table_block_size, length):
           table_block_size)
 
 
+@pytest.mark.parametrize("table_block_size", [8, 64])
+def test_compact_fp4_mmac_scales(op, table_block_size):
+    # Uniform within Q rows and K tokens, but different token exponents within
+    # a wave exercise the compact FP4 path's per-output scale and lane mapping.
+    case = make_case(3, 32, 77, table_block_size, seed=946)
+    case[1].view(torch.uint8).fill_(125)
+    case[1][2].view(torch.uint8).fill_(129)
+    sf = scales(case[2])
+    token_exponents = 119 + torch.arange(PAGE_SLOTS, device=sf.device) % 17
+    sf.copy_(token_exponents[None, :, None])
+    check(op, case, table_block_size)
+
+
+@pytest.mark.parametrize("table_block_size", [8, 64])
+@pytest.mark.parametrize("heads", [16, 32, 64])
+def test_scaled_fp4_mmac_group_scales(op, table_block_size, heads):
+    case = make_case(3, heads, 257, table_block_size, seed=946, strided=True)
+    # Use distinct scales for each of the four groups in both operands.
+    # Vary Q by head and K by token to expose swapped scale-buffer rows
+    # or a mix-up between columns and the two K64 fragments.
+    q_scales = case[1].view(torch.uint8).reshape(3, heads, 4)
+    groups = torch.arange(4, device=q_scales.device)
+    head_offsets = torch.arange(heads, device=q_scales.device) % 5
+    q_scales.copy_(118 + 3 * groups[None, None, :] + head_offsets[None, :, None])
+    k_scales = scales(case[2])
+    token_offsets = torch.arange(PAGE_SLOTS, device=k_scales.device) % 7
+    k_scales.copy_(122 + 2 * groups[None, None, :] + token_offsets[None, :, None])
+    check(op, case, table_block_size)
+
+
 @pytest.mark.parametrize("heads", [16, 32])
 @pytest.mark.parametrize("length", [2049, 49152])
 def test_realistic_mxfp4_pool(op, heads, length):
@@ -384,6 +414,32 @@ def test_rows_per_request_matches_unpaired(op, draft, heads, with_schedule, requ
     for b, n in enumerate(visible_lengths(case, width, 64)):
         assert torch.equal(got[b, :n].view(torch.int32), want[b, :n].view(torch.int32)), f"row {b}"
     assert_logits_close(got, case, width, 64)
+
+
+@pytest.mark.parametrize("with_schedule", [False, True])
+def test_gfx946_paired_rows_keep_unpaired_scale_path(op, with_schedule):
+    if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx946"):
+        pytest.skip("requires gfx946 scaled FP4")
+    from lightop.attention import get_paged_mqa_logits_metadata, paged_mqa_logits_route_lens
+
+    draft, heads = 2, 16
+    case = verify_case(draft, heads, 2049, seed=216, requests=8)
+    case[1].view(torch.uint8).clamp_(125, 127)
+    # A zero Q row with E8M0 scale 0 takes the BF16 path.
+    case[0][6].zero_()
+    case[1][6].zero_()
+    width = table_width(case, 64)
+    cus = torch.cuda.get_device_properties(0).multi_processor_count
+
+    def schedule(lens):
+        return get_paged_mqa_logits_metadata(lens, 64, cus) if with_schedule else None
+
+    want = run(op, case, width, schedule_meta=schedule(case[4]))
+    got = run(op, case, width, rows_per_request=draft,
+              schedule_meta=schedule(paged_mqa_logits_route_lens(case[4], draft)))
+    for row, length in enumerate(visible_lengths(case, width, 64)):
+        torch.testing.assert_close(got[row, :length].cpu(), want[row, :length].cpu(),
+                                   rtol=0, atol=0)
 
 
 def test_route_lens_follow_the_pair_gate(op):
