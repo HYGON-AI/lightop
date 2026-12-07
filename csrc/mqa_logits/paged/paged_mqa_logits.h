@@ -42,5 +42,13 @@ torch::Tensor paged_mqa_logits_grouped_int8(
     int64_t persistent_ctas, int64_t waves, int64_t tiles,
     int64_t rows_per_request);
 
+// Optional suffix initialization fused into the grouped MQA launch.
+torch::Tensor paged_mqa_logits_grouped_int8_fused_tail(
+    const torch::Tensor& q, const torch::Tensor& kv,
+    const torch::Tensor& weights, const torch::Tensor& context_lens,
+    const torch::Tensor& block_table, int64_t max_context_len,
+    int64_t persistent_ctas, int64_t waves, int64_t tiles,
+    int64_t rows_per_request);
+
 }
 }
