@@ -6,6 +6,12 @@ The CPU oracle assigns physical pages independently of the device implementation
 Long chunks, mixed requests, partial pages and 64-bit locations share the existing
 public API. Explicit --benchmark measures graph replay per call; importing this
 module or collecting pytest tests never starts a performance sweep.
+
+Compare the base and candidate LightOp wheels in separate environments on the
+same GPU. Use this same script with identical shape and timing flags:
+
+    <base-python> test/ci_tests/test_kvcache_alloc_extend.py --benchmark --shape 1:32768 --shape 64:4096 --shape 128:64 --output extend-base.json
+    <head-python> test/ci_tests/test_kvcache_alloc_extend.py --benchmark --shape 1:32768 --shape 64:4096 --shape 128:64 --baseline-json extend-base.json --output extend-head.json
 """
 
 import argparse
@@ -278,6 +284,26 @@ def test_graph_replay_rebalances_extend_rows(large_working_set):
         assert torch.all(captured["storage"][-8:] == captured["sentinel"])
 
 
+def load_baseline(path, metadata, shapes, page_size, prefix_base):
+    baseline = json.loads(path.read_text(encoding="utf-8"))
+    comparable = ("torch", "hip", "device", "gfx", "cu", "backend",
+                  "warmup", "graph_calls", "samples", "measurement")
+    mismatched = [key for key in comparable if baseline["metadata"].get(key) != metadata[key]]
+    if mismatched:
+        raise ValueError("baseline settings differ: " + ", ".join(mismatched))
+
+    timings = {
+        (row["batch"], row["extend"], row["page_size"], row["prefix_base"]): row["p50_us"]
+        for row in baseline["rows"]
+    }
+    current = {(batch, extend, page_size, prefix_base) for batch, extend in shapes}
+    if timings.keys() != current or len(timings) != len(baseline["rows"]):
+        raise ValueError("baseline must have exactly one result per benchmark shape")
+    if any(not 0 < duration < float("inf") for duration in timings.values()):
+        raise ValueError("baseline timings must be positive and finite")
+    return timings
+
+
 def benchmark(args):
     # The CPU oracle is outside the timing region; do not oversubscribe the
     # build host while preparing the larger coverage sweep.
@@ -307,6 +333,24 @@ def benchmark(args):
         shapes = [tuple(map(int, text.split(":"))) for text in args.shape]
     if any(batch <= 0 or extend <= 0 for batch, extend in shapes):
         raise ValueError("benchmark shapes must have a positive batch and Extend length")
+    if len(set(shapes)) != len(shapes):
+        raise ValueError("benchmark shapes must be unique")
+
+    import lightop
+
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    metadata = dict(
+        torch=torch.__version__, hip=torch.version.hip,
+        device=props.name, gfx=props.gcnArchName, cu=props.multi_processor_count,
+        lightop=lightop.__file__, native=lightop.op.__file__, backend=args.backend,
+        warmup=args.warmup, graph_calls=args.graph_calls, samples=args.samples,
+        measurement="synchronized CUDA graph replay / calls per graph",
+    )
+    baseline = None
+    if args.baseline_json:
+        baseline = load_baseline(
+            args.baseline_json, metadata, shapes, args.page_size, args.prefix_base,
+        )
     rows = []
     for batch, extend in shapes:
         case = make_case(
@@ -340,21 +384,19 @@ def benchmark(args):
                    p90_us=sorted(samples)[min(len(samples) - 1, int(len(samples) * 0.9))],
                    min_us=min(samples), max_us=max(samples), samples_us=samples,
                    output_write_GB_s=case["output"].numel() * 8 / median / 1000)
+        if baseline is not None:
+            base_p50 = baseline[(batch, extend, args.page_size, args.prefix_base)]
+            row["baseline_p50_us"] = base_p50
+            row["speedup_vs_baseline"] = base_p50 / median
         rows.append(row)
         print(json.dumps(row), flush=True)
         del graph, case
     if args.output:
-        import lightop
         path = Path(args.output)
         path.parent.mkdir(parents=True, exist_ok=True)
-        props = torch.cuda.get_device_properties(0)
-        result = dict(rows=rows, metadata=dict(
-            torch=torch.__version__, hip=torch.version.hip,
-            device=props.name, gfx=props.gcnArchName, lightop=lightop.__file__,
-            native=lightop.op.__file__, backend=args.backend,
-            warmup=args.warmup, graph_calls=args.graph_calls, samples=args.samples,
-            measurement="synchronized CUDA graph replay / calls per graph",
-        ))
+        result = dict(rows=rows, metadata=metadata)
+        if args.baseline_json:
+            result["baseline_json"] = str(args.baseline_json)
         path.write_text(json.dumps(result, indent=2))
 
 
@@ -369,6 +411,7 @@ if __name__ == "__main__":
     parser.add_argument("--warmup", type=int, default=20)
     parser.add_argument("--graph-calls", type=int, default=32)
     parser.add_argument("--samples", type=int, default=7)
+    parser.add_argument("--baseline-json", type=Path)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if not args.benchmark:
@@ -376,4 +419,6 @@ if __name__ == "__main__":
     if (args.page_size <= 0 or args.prefix_base < 0 or args.graph_calls <= 0
             or args.samples <= 0 or args.warmup < 0):
         parser.error("page size, graph calls and samples must be positive; prefix and warmup must be nonnegative")
+    if args.baseline_json and args.backend != "lightop":
+        parser.error("--baseline-json compares the same script run with two LightOp wheels")
     benchmark(args)
