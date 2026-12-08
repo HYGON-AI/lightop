@@ -910,6 +910,14 @@ void launch_decode_gather_and_up_convert(
             dst_stride_1);
 }
 
+#if defined(__gfx936__)
+// The no-RoPE LDS schedule was measured on gfx936 and is enabled only for
+// explicit request-local dedup. Ordinary gather keeps its existing conversion.
+constexpr bool kNoRopeDecodeUseLDS = true;
+#else
+constexpr bool kNoRopeDecodeUseLDS = false;
+#endif
+
 template <
     typename index_t,
     int kTokensPerBlock,
@@ -917,7 +925,10 @@ template <
     bool kCopyRope,
     int kPhysicalTokenStride,
     bool kDeduplicated = false>
-__launch_bounds__((sizeof(index_t) == 4 && kCopyRope && kPhysicalTokenStride == 656
+__launch_bounds__((sizeof(index_t) == 4 &&
+                   ((kCopyRope && kPhysicalTokenStride == 656) ||
+                    (kDeduplicated && kNoRopeDecodeUseLDS && !kCopyRope &&
+                     kPhysicalTokenStride == 528))
                    ? 32 : 64) * kTokensPerBlock)
 __global__ void decode_gather_and_up_convert_with_indices_kernel(
     const uint8_t* __restrict__ src_cache,
@@ -932,7 +943,13 @@ __global__ void decode_gather_and_up_convert_with_indices_kernel(
     constexpr int kHeadDim =
         kDecodeNopeDim + (kCopyRope ? kDecodeRopeDim : 0);
 
-    constexpr bool kUseLDS = sizeof(index_t) == 4 && kCopyRope && kPhysicalTokenStride == 656;
+    // Both packed layouts use the same 512 FP8 values and four FP32 scales.
+    // The 528-byte LDS optimization is opt-in with request-local dedup.
+    // Ordinary no-RoPE gather retains the original conversion path.
+    constexpr bool kUseLDS = sizeof(index_t) == 4 &&
+        ((kCopyRope && kPhysicalTokenStride == kDecodePhysicalTokenStrideWithRope) ||
+         (kDeduplicated && kNoRopeDecodeUseLDS && !kCopyRope &&
+          kPhysicalTokenStride == kDecodePhysicalTokenStrideNoRope));
     __shared__ uint32_t magnitude_table[kUseLDS ? 128 : 1];
     if constexpr (kUseLDS) {
         for (int i = threadIdx.x; i < 128; i += blockDim.x) {
@@ -1342,10 +1359,13 @@ void decode_gather_and_up_convert_impl(
                 "reuse_compact_indices requires dedup mode");
     if (dedup_table.has_value() || tokens_per_request > 1) {
         TORCH_CHECK(compact_indices.has_value(), "dedup requires compact indices");
+        const bool packed_with_rope = head_dim == kWithRopeHeadDim &&
+            physical_token_stride == kDecodePhysicalTokenStrideWithRope;
+        const bool packed_no_rope = head_dim == kNoRopeHeadDim &&
+            physical_token_stride == kDecodePhysicalTokenStrideNoRope;
         TORCH_CHECK(token_ids.scalar_type() == at::ScalarType::Int &&
-                    head_dim == kWithRopeHeadDim &&
-                    physical_token_stride == kDecodePhysicalTokenStrideWithRope,
-                    "dedup requires int32 indices and packed 656-byte KV with RoPE");
+                    (packed_with_rope || packed_no_rope),
+                    "dedup requires int32 indices and matching packed 528/656-byte KV");
         TORCH_CHECK(tokens_per_request > 0 && tokens_per_request <= batch_size,
                     "invalid tokens_per_request");
         auto* compact_ptr = compact_indices.value().data_ptr<int32_t>();
@@ -1385,13 +1405,23 @@ void decode_gather_and_up_convert_impl(
                 table_width, use_row_valid_lengths);
         }
         const auto launch = [&](auto row_lengths) {
-            launch_decode_gather_and_up_convert_with_indices<
-                int32_t, 8, decltype(row_lengths)::value, true,
-                kDecodePhysicalTokenStrideWithRope, true>(
-                src_cache.data_ptr<uint8_t>(), token_ids.data_ptr<int32_t>(),
-                valid_lengths.data_ptr<int32_t>(),
-                reinterpret_cast<__nv_bfloat16*>(dst.data_ptr()), compact_ptr,
-                batch_size, width, num_physical_tokens, stream);
+            if (packed_no_rope) {
+                launch_decode_gather_and_up_convert_with_indices<
+                    int32_t, 8, decltype(row_lengths)::value, false,
+                    kDecodePhysicalTokenStrideNoRope, true>(
+                    src_cache.data_ptr<uint8_t>(), token_ids.data_ptr<int32_t>(),
+                    valid_lengths.data_ptr<int32_t>(),
+                    reinterpret_cast<__nv_bfloat16*>(dst.data_ptr()), compact_ptr,
+                    batch_size, width, num_physical_tokens, stream);
+            } else {
+                launch_decode_gather_and_up_convert_with_indices<
+                    int32_t, 8, decltype(row_lengths)::value, true,
+                    kDecodePhysicalTokenStrideWithRope, true>(
+                    src_cache.data_ptr<uint8_t>(), token_ids.data_ptr<int32_t>(),
+                    valid_lengths.data_ptr<int32_t>(),
+                    reinterpret_cast<__nv_bfloat16*>(dst.data_ptr()), compact_ptr,
+                    batch_size, width, num_physical_tokens, stream);
+            }
         };
         if (use_row_valid_lengths) launch(std::true_type{});
         else launch(std::false_type{});

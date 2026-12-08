@@ -94,3 +94,10 @@ __all__ = [
     "RMSNormDropout",
     "RMSNormTorch",
 ]
+
+from .. import op as _native
+
+for _name in ("dsv41_pool_adjacent_rows", "index_max4_norm", "x3_index_rms"):
+    if hasattr(_native, _name):
+        globals()[_name] = getattr(_native, _name)
+        __all__.append(_name)

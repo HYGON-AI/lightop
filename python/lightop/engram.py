@@ -4,7 +4,7 @@
 
 from . import op
 
-__all__ = ["engram_hash_ids_hcu"]
+__all__ = ["engram_hash_ids_hcu", "engram_gather_owned_fp8"]
 
 
 def engram_hash_ids_hcu(
@@ -31,3 +31,13 @@ def engram_hash_ids_hcu(
         primes, offsets, num_real, pad_id,
         -1 if image_token_id is None else image_token_id, mm_pad_shift, block,
     ))
+
+
+def engram_gather_owned_fp8(ids, weight_address, scale_address, row_start, row_end):
+    return op.engram_gather_owned_fp8(ids, weight_address, scale_address, row_start, row_end)
+
+# These native helpers operate on local embeddings or preallocated tensors.
+for _name in ("engram_gated_residual", "engram_check_columns", "engram_unpack_columns"):
+    if hasattr(op, _name):
+        globals()[_name] = getattr(op, _name)
+        __all__.append(_name)
