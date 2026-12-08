@@ -68,46 +68,57 @@ private:
     static inline hipblasLtHandle_t handles_[MAX_GPU] = {nullptr};
 };
 
-class BlasltMatmulDesc {
-public:
-    static hipblasLtMatmulDesc_t get() {
-        int dev;
-        hipGetDevice(&dev);
-        hipSetDevice(dev);
-        std::call_once(init_flags_[dev], [&](){
-            hipblasLtMatmulDescCreate(&desc_[dev], HIPBLAS_COMPUTE_32I, HIP_R_32F);
-            hipblasLtMatmulDescSetAttribute(desc_[dev],
-                    HIPBLASLT_MATMUL_DESC_A_SCALE_MODE, (void*)&mode_, sizeof(void*));
-            hipblasLtMatmulDescSetAttribute(desc_[dev],
-                    HIPBLASLT_MATMUL_DESC_B_SCALE_MODE, (void*)&mode_, sizeof(void*));
-            hipblasLtMatmulDescSetAttribute(desc_[dev],
-                    HIPBLASLT_MATMUL_DESC_TRANSA, &trans_a_, sizeof(int32_t));
-            hipblasLtMatmulDescSetAttribute(desc_[dev],
-                    HIPBLASLT_MATMUL_DESC_TRANSB, &trans_b_, sizeof(int32_t));
-        });
-        return desc_[dev];
+struct ScopedMatrixLayout {
+    hipblasLtMatrixLayout_t layout = nullptr;
+    ScopedMatrixLayout() = default;
+    ~ScopedMatrixLayout() {
+        if (layout) {
+            hipblasLtMatrixLayoutDestroy(layout);
+        }
     }
-private:
-    static inline hipblasOperation_t trans_a_ = HIPBLAS_OP_T;
-    static inline hipblasOperation_t trans_b_ = HIPBLAS_OP_N;
-    static inline hipblasLtMatmulMatrixScale_t mode_ = HIPBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F;
-    static inline std::once_flag init_flags_[MAX_GPU];
-    static inline hipblasLtMatmulDesc_t desc_[MAX_GPU] = {nullptr};
+    ScopedMatrixLayout(const ScopedMatrixLayout&) = delete;
+    ScopedMatrixLayout& operator=(const ScopedMatrixLayout&) = delete;
 };
 
-void w8a8_fp16_gemm(const torch::Tensor& mat_a, const torch::Tensor& mat_b,
+struct ScopedMatmulDesc {
+    hipblasLtMatmulDesc_t desc = nullptr;
+    ScopedMatmulDesc() = default;
+    ~ScopedMatmulDesc() {
+        if (desc) {
+            hipblasLtMatmulDescDestroy(desc);
+        }
+    }
+    ScopedMatmulDesc(const ScopedMatmulDesc&) = delete;
+    ScopedMatmulDesc& operator=(const ScopedMatmulDesc&) = delete;
+};
+
+struct ScopedMatmulPreference {
+    hipblasLtMatmulPreference_t pref = nullptr;
+    ScopedMatmulPreference() = default;
+    ~ScopedMatmulPreference() {
+        if (pref) {
+            hipblasLtMatmulPreferenceDestroy(pref);
+        }
+    }
+    ScopedMatmulPreference(const ScopedMatmulPreference&) = delete;
+    ScopedMatmulPreference& operator=(const ScopedMatmulPreference&) = delete;
+};
+
+inline void w8a8_gemm_impl(const torch::Tensor& mat_a, const torch::Tensor& mat_b,
         const torch::Tensor& scale_a, const torch::Tensor& scale_b,
         torch::Tensor& output,
         const int64_t m, const int64_t n, const int64_t k, const int64_t batch,
         const std::string& transpose_flag,
         const torch::Tensor& alpha, const torch::Tensor& beta,
-        const std::optional<torch::Tensor>& bias) {
+        const std::optional<torch::Tensor>& bias,
+        hipDataType out_type) {
 
     hipblasLtHandle_t handle = BlasltHandle::get();
 
     hipblasOperation_t trans_a = get_transpose(transpose_flag[0]);
     hipblasOperation_t trans_b = get_transpose(transpose_flag[1]);
 
+    const int32_t batch_count = static_cast<int32_t>(batch);
     int64_t stride_a = n * k;
     int64_t stride_b = m * k;
     int64_t stride_c = m * n;
@@ -122,101 +133,127 @@ void w8a8_fp16_gemm(const torch::Tensor& mat_a, const torch::Tensor& mat_b,
     size_t ldc   = n;
     size_t ldd   = n;
 
-    hipblasLtMatrixLayout_t mat_a_layout, mat_b_layout, mat_c_layout, output_layout;
-    hipblasLtMatrixLayoutCreate(&mat_a_layout, HIP_R_8I, row_a, col_a, lda);
-    hipblasLtMatrixLayoutCreate(&mat_b_layout, HIP_R_8I, row_b, col_b, ldb);
-    hipblasLtMatrixLayoutCreate(&mat_c_layout, HIP_R_32I, n, m, ldc);
-    hipblasLtMatrixLayoutCreate(&output_layout, HIP_R_16F, n, m, ldd);
+    ScopedMatrixLayout mat_a_layout, mat_b_layout, mat_c_layout, output_layout;
+    hipblasLtMatrixLayoutCreate(&mat_a_layout.layout, HIP_R_8I, row_a, col_a, lda);
+    hipblasLtMatrixLayoutCreate(&mat_b_layout.layout, HIP_R_8I, row_b, col_b, ldb);
+    hipblasLtMatrixLayoutCreate(&mat_c_layout.layout, HIP_R_32I, n, m, ldc);
+    hipblasLtMatrixLayoutCreate(&output_layout.layout, out_type, n, m, ldd);
 
-    hipblasLtMatrixLayoutSetAttribute(mat_a_layout,
+    hipblasLtMatrixLayoutSetAttribute(mat_a_layout.layout,
             HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT,
-            &batch, sizeof(int32_t));
-    hipblasLtMatrixLayoutSetAttribute(mat_a_layout,
+            &batch_count, sizeof(batch_count));
+    hipblasLtMatrixLayoutSetAttribute(mat_a_layout.layout,
             HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
-            &(stride_a), sizeof(int64_t));
+            &stride_a, sizeof(stride_a));
 
-    hipblasLtMatrixLayoutSetAttribute(mat_b_layout,
+    hipblasLtMatrixLayoutSetAttribute(mat_b_layout.layout,
             HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT,
-            &batch, sizeof(int32_t));
-    hipblasLtMatrixLayoutSetAttribute(mat_b_layout,
+            &batch_count, sizeof(batch_count));
+    hipblasLtMatrixLayoutSetAttribute(mat_b_layout.layout,
             HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
-            &(stride_b), sizeof(int64_t));
+            &stride_b, sizeof(stride_b));
 
-    hipblasLtMatrixLayoutSetAttribute(mat_c_layout,
+    hipblasLtMatrixLayoutSetAttribute(mat_c_layout.layout,
             HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT,
-            &batch, sizeof(int32_t));
-    hipblasLtMatrixLayoutSetAttribute(mat_c_layout,
+            &batch_count, sizeof(batch_count));
+    hipblasLtMatrixLayoutSetAttribute(mat_c_layout.layout,
             HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
-            &(stride_c), sizeof(int64_t));
+            &stride_c, sizeof(stride_c));
 
-    hipblasLtMatrixLayoutSetAttribute(output_layout,
+    hipblasLtMatrixLayoutSetAttribute(output_layout.layout,
             HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT,
-            &batch, sizeof(int32_t));
-    hipblasLtMatrixLayoutSetAttribute(output_layout,
+            &batch_count, sizeof(batch_count));
+    hipblasLtMatrixLayoutSetAttribute(output_layout.layout,
             HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
-            &(stride_output), sizeof(int64_t));
+            &stride_output, sizeof(stride_output));
 
-    hipblasLtMatmulDesc_t matmul_desc = BlasltMatmulDesc::get();
+    // Create a fresh per-call descriptor so epilogue/bias state cannot leak
+    // across calls or race across concurrent threads.
+    ScopedMatmulDesc matmul_desc;
+    hipblasLtMatmulDescCreate(&matmul_desc.desc, HIPBLAS_COMPUTE_32I, HIP_R_32F);
+
+    hipblasLtMatmulMatrixScale_t scale_mode = HIPBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F;
+    hipblasLtMatmulDescSetAttribute(matmul_desc.desc,
+            HIPBLASLT_MATMUL_DESC_A_SCALE_MODE,
+            &scale_mode, sizeof(scale_mode));
+    hipblasLtMatmulDescSetAttribute(matmul_desc.desc,
+            HIPBLASLT_MATMUL_DESC_B_SCALE_MODE,
+            &scale_mode, sizeof(scale_mode));
+    hipblasLtMatmulDescSetAttribute(matmul_desc.desc,
+            HIPBLASLT_MATMUL_DESC_TRANSA,
+            &trans_a, sizeof(trans_a));
+    hipblasLtMatmulDescSetAttribute(matmul_desc.desc,
+            HIPBLASLT_MATMUL_DESC_TRANSB,
+            &trans_b, sizeof(trans_b));
 
     void* scale_a_ptr = reinterpret_cast<void*>(scale_a.data_ptr());
     void* scale_b_ptr = reinterpret_cast<void*>(scale_b.data_ptr());
 
-    hipblasLtMatmulDescSetAttribute(matmul_desc,
+    hipblasLtMatmulDescSetAttribute(matmul_desc.desc,
             HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER,
-            reinterpret_cast<void*>(&scale_a_ptr),
-            sizeof(void*));
-    hipblasLtMatmulDescSetAttribute(matmul_desc,
+            &scale_a_ptr, sizeof(scale_a_ptr));
+    hipblasLtMatmulDescSetAttribute(matmul_desc.desc,
             HIPBLASLT_MATMUL_DESC_B_SCALE_POINTER,
-            reinterpret_cast<void*>(&scale_b_ptr),
-            sizeof(void*));
+            &scale_b_ptr, sizeof(scale_b_ptr));
 
-    if (bias.has_value()) {
+    if (bias.has_value() && bias->defined()) {
         hipblasLtEpilogue_t epilogue = HIPBLASLT_EPILOGUE_BIAS;
-        void* bias_ptr = reinterpret_cast<void*>(bias.value().data_ptr());
-        hipDataType bias_type = HIP_R_16F;
-        hipblasLtMatmulDescSetAttribute(matmul_desc, HIPBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(int32_t));
-        hipblasLtMatmulDescSetAttribute(matmul_desc, HIPBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bias_type, sizeof(int32_t));
-        hipblasLtMatmulDescSetAttribute(matmul_desc,
+        void* bias_ptr = reinterpret_cast<void*>(bias->data_ptr());
+        hipDataType bias_type = out_type;
+        hipblasLtMatmulDescSetAttribute(matmul_desc.desc,
+                HIPBLASLT_MATMUL_DESC_EPILOGUE,
+                &epilogue, sizeof(epilogue));
+        hipblasLtMatmulDescSetAttribute(matmul_desc.desc,
+                HIPBLASLT_MATMUL_DESC_BIAS_DATA_TYPE,
+                &bias_type, sizeof(bias_type));
+        hipblasLtMatmulDescSetAttribute(matmul_desc.desc,
                 HIPBLASLT_MATMUL_DESC_BIAS_POINTER,
-                reinterpret_cast<void*>(&bias_ptr),
-                sizeof(void*));
+                &bias_ptr, sizeof(bias_ptr));
     }
 
     // 设置查询信息
     hipblasLtMatmulHeuristicResult_t heuristicResult[1];
-    hipblasLtMatmulPreference_t pref;
+    ScopedMatmulPreference pref;
     int returnedAlgoCount = 0;
-    hipblasLtMatmulPreferenceCreate(&pref);
-    int max_workspace_size=0;
+    hipblasLtMatmulPreferenceCreate(&pref.pref);
+    size_t max_workspace_size = 0;
     hipblasLtMatmulPreferenceSetAttribute(
-            pref,
+            pref.pref,
             HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
             &max_workspace_size,
             sizeof(max_workspace_size));
     // 自动寻优配置
     auto ret = hipblasLtMatmulAlgoGetHeuristic(
-            handle, matmul_desc,
-            mat_a_layout, mat_b_layout, mat_c_layout, output_layout,
-            pref, 1, heuristicResult, &returnedAlgoCount);
+            handle, matmul_desc.desc,
+            mat_a_layout.layout, mat_b_layout.layout,
+            mat_c_layout.layout, output_layout.layout,
+            pref.pref, 1, heuristicResult, &returnedAlgoCount);
     if (ret != HIPBLAS_STATUS_SUCCESS || returnedAlgoCount == 0) {
-        std::cerr << "[BLASLT] No suitable hipBLASLt algo found, m: " << m << ", n: " << n << ", k: " << k << std::endl;
+        std::cerr << "[BLASLT] No suitable hipBLASLt algo found, m: " << m
+                  << ", n: " << n << ", k: " << k << std::endl;
+        return;
     }
     void* mat_c_fake_ptr = reinterpret_cast<void*>(0x01);
     const hipStream_t stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
     hipblasLtMatmul(
-            handle, matmul_desc, alpha.data_ptr(),
-            mat_a.data_ptr(), mat_a_layout,
-            mat_b.data_ptr(), mat_b_layout,
+            handle, matmul_desc.desc, alpha.data_ptr(),
+            mat_a.data_ptr(), mat_a_layout.layout,
+            mat_b.data_ptr(), mat_b_layout.layout,
             beta.data_ptr(),
-            mat_c_fake_ptr, mat_c_layout,
-            output.data_ptr(), output_layout,
+            mat_c_fake_ptr, mat_c_layout.layout,
+            output.data_ptr(), output_layout.layout,
             &heuristicResult[0].algo, nullptr, 0, stream);
-    hipblasLtMatrixLayoutDestroy(mat_a_layout);
-    hipblasLtMatrixLayoutDestroy(mat_b_layout);
-    hipblasLtMatrixLayoutDestroy(mat_c_layout);
-    hipblasLtMatrixLayoutDestroy(output_layout);
-    hipblasLtMatmulPreferenceDestroy(pref);
-    return ;
+}
+
+void w8a8_fp16_gemm(const torch::Tensor& mat_a, const torch::Tensor& mat_b,
+        const torch::Tensor& scale_a, const torch::Tensor& scale_b,
+        torch::Tensor& output,
+        const int64_t m, const int64_t n, const int64_t k, const int64_t batch,
+        const std::string& transpose_flag,
+        const torch::Tensor& alpha, const torch::Tensor& beta,
+        const std::optional<torch::Tensor>& bias) {
+    w8a8_gemm_impl(mat_a, mat_b, scale_a, scale_b, output,
+            m, n, k, batch, transpose_flag, alpha, beta, bias, HIP_R_16F);
 }
 
 void w8a8_bf16_gemm(const torch::Tensor& mat_a, const torch::Tensor& mat_b,
@@ -226,120 +263,7 @@ void w8a8_bf16_gemm(const torch::Tensor& mat_a, const torch::Tensor& mat_b,
         const std::string& transpose_flag,
         const torch::Tensor& alpha, const torch::Tensor& beta,
         const std::optional<torch::Tensor>& bias) {
-    hipblasLtHandle_t handle = BlasltHandle::get();
-    hipblasOperation_t trans_a = get_transpose(transpose_flag[0]);
-    hipblasOperation_t trans_b = get_transpose(transpose_flag[1]);
-
-    int64_t stride_a = n * k;
-    int64_t stride_b = m * k;
-    int64_t stride_c = m * n;
-    int64_t stride_output = m * n;
-
-    size_t row_a = k;
-    size_t col_a = n;
-    size_t row_b = k;
-    size_t col_b = m;
-    size_t lda   = k;
-    size_t ldb   = k;
-    size_t ldc   = n;
-    size_t ldd   = n;
-
-    hipblasLtMatrixLayout_t mat_a_layout, mat_b_layout, mat_c_layout, output_layout;
-    hipblasLtMatrixLayoutCreate(&mat_a_layout, HIP_R_8I, row_a, col_a, lda);
-    hipblasLtMatrixLayoutCreate(&mat_b_layout, HIP_R_8I, row_b, col_b, ldb);
-    hipblasLtMatrixLayoutCreate(&mat_c_layout, HIP_R_32I, n, m, ldc);
-    hipblasLtMatrixLayoutCreate(&output_layout, HIP_R_16BF, n, m, ldd);
-
-    hipblasLtMatrixLayoutSetAttribute(mat_a_layout,
-            HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT,
-            &batch, sizeof(int32_t));
-    hipblasLtMatrixLayoutSetAttribute(mat_a_layout,
-            HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
-            &(stride_a), sizeof(int64_t));
-
-    hipblasLtMatrixLayoutSetAttribute(mat_b_layout,
-            HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT,
-            &batch, sizeof(int32_t));
-    hipblasLtMatrixLayoutSetAttribute(mat_b_layout,
-            HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
-            &(stride_b), sizeof(int64_t));
-
-    hipblasLtMatrixLayoutSetAttribute(mat_c_layout,
-            HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT,
-            &batch, sizeof(int32_t));
-    hipblasLtMatrixLayoutSetAttribute(mat_c_layout,
-            HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
-            &(stride_c), sizeof(int64_t));
-
-    hipblasLtMatrixLayoutSetAttribute(output_layout,
-            HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT,
-            &batch, sizeof(int32_t));
-    hipblasLtMatrixLayoutSetAttribute(output_layout,
-            HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
-            &(stride_output), sizeof(int64_t));
-
-    hipblasLtMatmulDesc_t matmul_desc = BlasltMatmulDesc::get();
-
-    void* scale_a_ptr = reinterpret_cast<void*>(scale_a.data_ptr());
-    void* scale_b_ptr = reinterpret_cast<void*>(scale_b.data_ptr());
-
-    hipblasLtMatmulDescSetAttribute(matmul_desc,
-            HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER,
-            reinterpret_cast<void*>(&scale_a_ptr),
-            sizeof(void*));
-    hipblasLtMatmulDescSetAttribute(matmul_desc,
-            HIPBLASLT_MATMUL_DESC_B_SCALE_POINTER,
-            reinterpret_cast<void*>(&scale_b_ptr),
-            sizeof(void*));
-
-    if (bias.has_value()) {
-        hipblasLtEpilogue_t epilogue = HIPBLASLT_EPILOGUE_BIAS;
-        void* bias_ptr = reinterpret_cast<void*>(bias.value().data_ptr());
-        hipDataType bias_type = HIP_R_16BF;
-        hipblasLtMatmulDescSetAttribute(matmul_desc, HIPBLASLT_MATMUL_DESC_EPILOGUE, &epilogue , sizeof(int32_t));
-        hipblasLtMatmulDescSetAttribute(matmul_desc, HIPBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bias_type, sizeof(int32_t));
-        hipblasLtMatmulDescSetAttribute(matmul_desc,
-                HIPBLASLT_MATMUL_DESC_BIAS_POINTER,
-                reinterpret_cast<void*>(&bias_ptr),
-                sizeof(void*));
-    }
-
-    // 设置查询信息
-    hipblasLtMatmulHeuristicResult_t heuristicResult[1];
-    hipblasLtMatmulPreference_t pref;
-    int returnedAlgoCount = 0;
-    hipblasLtMatmulPreferenceCreate(&pref);
-    int max_workspace_size=0;
-    hipblasLtMatmulPreferenceSetAttribute(
-            pref,
-            HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-            &max_workspace_size,
-            sizeof(max_workspace_size));
-    // 自动寻优配置
-    auto ret = hipblasLtMatmulAlgoGetHeuristic(
-            handle, matmul_desc,
-            mat_a_layout, mat_b_layout, mat_c_layout, output_layout,
-            pref, 1, heuristicResult, &returnedAlgoCount);
-    if (ret != HIPBLAS_STATUS_SUCCESS || returnedAlgoCount == 0) {
-        std::cerr << "[BLASLT] No suitable hipBLASLt algo found, m: " << m << ", n: " << n << ", k: " << k << std::endl;
-        return ;
-    }
-    void* mat_c_fake_ptr = reinterpret_cast<void*>(0x01);
-    const hipStream_t stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
-    hipblasLtMatmul(
-            handle, matmul_desc, alpha.data_ptr(),
-            mat_a.data_ptr(), mat_a_layout,
-            mat_b.data_ptr(), mat_b_layout,
-            beta.data_ptr(),
-            mat_c_fake_ptr, mat_c_layout,
-            output.data_ptr(), output_layout,
-            &heuristicResult[0].algo, nullptr, 0, stream);
-
-    hipblasLtMatrixLayoutDestroy(mat_a_layout);
-    hipblasLtMatrixLayoutDestroy(mat_b_layout);
-    hipblasLtMatrixLayoutDestroy(mat_c_layout);
-    hipblasLtMatrixLayoutDestroy(output_layout);
-    hipblasLtMatmulPreferenceDestroy(pref);
-    return ;
+    w8a8_gemm_impl(mat_a, mat_b, scale_a, scale_b, output,
+            m, n, k, batch, transpose_flag, alpha, beta, bias, HIP_R_16BF);
 }
 } // hipblaslt_gemm

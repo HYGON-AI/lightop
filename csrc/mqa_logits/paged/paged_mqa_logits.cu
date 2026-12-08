@@ -10,6 +10,8 @@
 #include "hip/hip_runtime.h"
 #include "hip/hip_fp16.h"
 #include "ATen/Dispatch.h"
+#include <ATen/hip/HIPContext.h>
+#include <algorithm>
 
 #include "device_runtime.h"
 #include "exception.h"
@@ -26,6 +28,130 @@ namespace lightop {
 namespace deep_gemm {
 
 #define USE_CLEAN_LOGITS 1
+
+static std::string_view indexer_architecture(const hipDeviceProp_t& properties) {
+    const std::string_view name(properties.gcnArchName);
+    return name.substr(0, name.find(':'));
+}
+
+static bool supports_native_paged_int8(std::string_view architecture) {
+    return architecture == "gfx936" || architecture == "gfx938" ||
+           architecture == "gfx928" || architecture == "gfx92a";
+}
+
+torch::Tensor indexer_logits_paged_int8(
+    const torch::Tensor& q, const torch::Tensor& cache,
+    const torch::Tensor& weights, const torch::Tensor& context_lens,
+    const torch::Tensor& block_table, int64_t max_context_len,
+    int64_t table_block_size, const std::optional<torch::Tensor>& candidate_blocks,
+    int64_t candidate_block_size, bool clean_logits) {
+    TORCH_CHECK(q.is_cuda() && q.scalar_type() == at::kChar && q.dim() == 4 &&
+                q.size(1) == 1 && q.size(3) == 128 && q.is_contiguous(),
+                "Q must be contiguous HIP INT8 [rows,1,heads,128]");
+    const int64_t rows = q.size(0), heads = q.size(2);
+    TORCH_CHECK((heads == 16 || heads == 32 || heads == 64) && rows <= 65535,
+                "supported heads=16/32/64, rows<=65535");
+    TORCH_CHECK(cache.device() == q.device() && cache.dim() == 4 &&
+                cache.size(2) == 1 && cache.size(3) == 132 && cache.is_contiguous() &&
+                (cache.scalar_type() == at::kChar || cache.scalar_type() == at::kByte),
+                "K must be page-planar INT8+FP32 scales [pages,page_size,1,132]");
+    TORCH_CHECK(cache.size(1) > 0 && cache.size(1) % 8 == 0,
+                "cache page size must be a positive multiple of eight");
+    // The kernel stages Q and K with 16-byte vector loads. Contiguity alone
+    // does not guarantee alignment for a view with a nonzero storage offset.
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0 &&
+                reinterpret_cast<uintptr_t>(cache.data_ptr()) % 16 == 0,
+                "indexed INT8 MQA requires 16-byte aligned Q and cache");
+    TORCH_CHECK(weights.device() == q.device() && weights.scalar_type() == at::kFloat &&
+                weights.dim() == 2 && weights.size(0) == rows && weights.size(1) == heads && weights.is_contiguous(),
+                "weights must be contiguous FP32 [rows,heads] including Q scales");
+    TORCH_CHECK(context_lens.device() == q.device() && context_lens.scalar_type() == at::kInt &&
+                context_lens.numel() == rows && context_lens.is_contiguous(), "invalid lengths");
+    TORCH_CHECK(block_table.device() == q.device() && block_table.scalar_type() == at::kInt &&
+                block_table.dim() == 2 && block_table.size(0) == rows && block_table.stride(1) == 1,
+                "block table must be int32 [rows,pages] with contiguous columns");
+    TORCH_CHECK(table_block_size > 0 && table_block_size <= INT_MAX && table_block_size % 8 == 0 &&
+                cache.size(1) <= INT_MAX / 132 && block_table.size(1) <= INT_MAX && max_context_len >= 0 &&
+                max_context_len <= INT_MAX - 512 && rows * heads * 128 <= INT_MAX,
+                "unsupported shape or block size");
+    if (candidate_blocks) {
+        TORCH_CHECK(candidate_blocks->device() == q.device() && candidate_blocks->scalar_type() == at::kInt &&
+                    candidate_blocks->dim() == 2 && candidate_blocks->size(0) == rows && candidate_blocks->stride(1) == 1 &&
+                    candidate_block_size == 8 && max_context_len == candidate_blocks->size(1) * candidate_block_size,
+                    "candidate blocks must be int32 [rows,M], width=M*8");
+    }
+    const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(q.device());
+    const auto& device_properties = *at::cuda::getDeviceProperties(q.get_device());
+    const auto architecture = indexer_architecture(device_properties);
+    TORCH_CHECK(supports_native_paged_int8(architecture),
+                "INT8 Indexer MMAC requires gfx936/gfx938/gfx928/gfx92a");
+    const int64_t stride = (max_context_len + 3) / 4 * 4;
+    auto output = torch::empty({rows, stride}, weights.options());
+    if (!rows || !max_context_len) return output.slice(1, 0, max_context_len);
+
+    const auto launch = [&](auto head_tag, auto candidate_tag, auto table_tag, auto storage_tag, auto clean_tag) {
+        constexpr int H = decltype(head_tag)::value;
+        constexpr bool C = decltype(candidate_tag)::value;
+        constexpr int T = decltype(table_tag)::value;
+        constexpr int S = decltype(storage_tag)::value;
+        constexpr bool Clean = decltype(clean_tag)::value;
+        // Match the kernel: dense waves reuse Q across two 64-token pages.
+        constexpr int Columns = !C && T == 64 && S == 64 ? 512 : 256;
+        int64_t blocks = (max_context_len + Columns - 1) / Columns;
+        if constexpr (!Clean && !C && T == 64 && S == 64) {
+            const int64_t cus = device_properties.multiProcessorCount;
+            // Enough independent CTAs for small batches, bounded per-row
+            // splits for larger batches. Lengths stay entirely on device.
+            blocks = std::min(blocks, std::max<int64_t>(32, (4 * cus + rows - 1) / rows));
+        }
+        const dim3 grid(blocks, rows);
+        if constexpr (H == 32 && !C && T == 64 && S == 64 && !Clean) {
+            // Adjacent Verify rows share K in cache without changing arithmetic
+            // or addressing. Keep short, independent-query Draft batches on
+            // the original traversal: interleaving those rows can lose locality.
+            // This traversal was tuned for gfx936 with 80 CUs.
+            if (rows >= 24 && architecture == "gfx936" &&
+                device_properties.multiProcessorCount == 80) {
+                const dim3 rows_first_grid(rows, blocks);
+                indexer_logits_paged_int8_kernel<H, C, T, S, Clean, true><<<rows_first_grid, 256, 0, at::hip::getCurrentHIPStream()>>>(
+                    q.data_ptr<int8_t>(), reinterpret_cast<const uint8_t*>(cache.data_ptr()), weights.data_ptr<float>(),
+                    context_lens.data_ptr<int32_t>(), block_table.data_ptr<int32_t>(), nullptr, output.data_ptr<float>(),
+                    max_context_len, stride, block_table.size(1), block_table.stride(0), 0, 0,
+                    table_block_size, candidate_block_size, cache.size(1), cache.size(0), cache.stride(0));
+                return;
+            }
+        }
+        indexer_logits_paged_int8_kernel<H, C, T, S, Clean><<<grid, 256, 0, at::hip::getCurrentHIPStream()>>>(
+            q.data_ptr<int8_t>(), reinterpret_cast<const uint8_t*>(cache.data_ptr()), weights.data_ptr<float>(),
+            context_lens.data_ptr<int32_t>(), block_table.data_ptr<int32_t>(),
+            candidate_blocks ? candidate_blocks->data_ptr<int32_t>() : nullptr, output.data_ptr<float>(),
+            max_context_len, stride, block_table.size(1), block_table.stride(0),
+            candidate_blocks ? candidate_blocks->stride(0) : 0, candidate_blocks ? candidate_blocks->size(1) : 0,
+            table_block_size, candidate_block_size, cache.size(1), cache.size(0), cache.stride(0));
+    };
+    const auto dispatch_pages = [&](auto h, auto c) {
+        if (cache.size(1) == 64 && table_block_size == 64) {
+            if constexpr (!decltype(c)::value) {
+                if (!clean_logits) {
+                    launch(h, c, std::integral_constant<int, 64>{}, std::integral_constant<int, 64>{}, std::false_type{});
+                    return;
+                }
+            }
+            launch(h, c, std::integral_constant<int, 64>{}, std::integral_constant<int, 64>{}, std::true_type{});
+        } else if (cache.size(1) == 64 && table_block_size == 8)
+            launch(h, c, std::integral_constant<int, 8>{}, std::integral_constant<int, 64>{}, std::true_type{});
+        else
+            launch(h, c, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, std::true_type{});
+    };
+    const auto dispatch = [&](auto h) {
+        if (candidate_blocks) dispatch_pages(h, std::true_type{}); else dispatch_pages(h, std::false_type{});
+    };
+    if (heads == 16) dispatch(std::integral_constant<int, 16>{});
+    else if (heads == 32) dispatch(std::integral_constant<int, 32>{});
+    else dispatch(std::integral_constant<int, 64>{});
+    TORCH_CHECK(hipGetLastError() == hipSuccess, "indexed INT8 MQA launch failed");
+    return output.slice(1, 0, max_context_len);
+}
 
 #define DISPATCH_ALIGNED_BATCH(ALIGNED_BATCH, SMS) \
     case ALIGNED_BATCH: \
@@ -258,6 +384,26 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
                                const int& max_context_len,
                                const bool& clean_logits,
                                const bool& is_prefill) {
+    // Keep dense INT8 behind the established public API. This specialization
+    // reads the same page-planar cache and reuses Q across two physical pages.
+    // Use the native path on supported MMAC architectures. Keep legacy
+    // dispatch for other architectures, layouts, next-N groups and head counts.
+    if (!is_prefill && q.is_cuda() && q.dim() == 4 && q.scalar_type() == at::kChar &&
+        q.size(1) == 1 && q.size(3) == 128 && q.size(0) <= 65535 &&
+        (q.size(2) == 16 || q.size(2) == 32 || q.size(2) == 64) &&
+        q.is_contiguous() && fused_kv_cache.dim() == 4 &&
+        fused_kv_cache.scalar_type() == at::kChar &&
+        fused_kv_cache.size(1) == 64 && fused_kv_cache.size(2) == 1 &&
+        fused_kv_cache.size(3) == 132 && fused_kv_cache.is_contiguous() &&
+        reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0 &&
+        reinterpret_cast<uintptr_t>(fused_kv_cache.data_ptr()) % 16 == 0) {
+        const auto& properties = *at::cuda::getDeviceProperties(q.get_device());
+        if (supports_native_paged_int8(indexer_architecture(properties))) {
+            return indexer_logits_paged_int8(
+                q, fused_kv_cache, weights, context_lens, block_table,
+                max_context_len, 64, std::nullopt, 8, clean_logits);
+        }
+    }
     if (is_prefill) {
         return paged_mqa_logits_prefill(q, fused_kv_cache, weights, context_lens, block_table,
                                         schedule_meta, max_context_len, clean_logits);

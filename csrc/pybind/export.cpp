@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <torch/extension.h>
+#include "../include/fuse_mhc.h"
 
 namespace at::native {
 torch::Tensor minimax_cp_fp8_pack(torch::Tensor,torch::Tensor,torch::Tensor,double,double,bool,bool);
@@ -14,11 +15,21 @@ std::vector<torch::Tensor> minimax_qk_norm_rope(torch::Tensor,torch::Tensor,torc
 
 #if (defined(LIGHTOP_MHC_REPEAT_CP_ONLY) + defined(LIGHTOP_CP_OUTPUT_ONLY) + \
      defined(LIGHTOP_TOPK_WORKSPACE_ONLY) + defined(LIGHTOP_SPARSE_MQA_ONLY) + \
-     defined(LIGHTOP_PREFILL_FUSION_ONLY)) > 1
+     defined(LIGHTOP_PREFILL_FUSION_ONLY) + defined(LIGHTOP_FP8_GEMM_ONLY)) > 1
 #error "Select only one focused LightOp extension"
 #endif
 
-#if defined(LIGHTOP_MHC_REPEAT_CP_ONLY)
+#if defined(LIGHTOP_FP8_GEMM_ONLY)
+#include "../lmslimquant_native/hipblaslt/blaslt_w8a8_gemm_v2.hpp"
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
+  module.def("_lmslimquant_hipblaslt_gemm_per_token_per_tensor",
+             &hipblaslt_gemm_v2::hipblaslt_gemm_per_token_per_tensor,
+             py::arg("a"), py::arg("weight"), py::arg("activation_scale"),
+             py::arg("weight_scale"), py::arg("bias") = py::none());
+}
+
+#elif defined(LIGHTOP_MHC_REPEAT_CP_ONLY)
 namespace at::native {
 bool supports_mhc_repeat_cp_sglang(const torch::Tensor&, int64_t, int64_t,
                                    int64_t);
@@ -155,7 +166,11 @@ void bind_prefill_sparse_fusion(pybind11::module_& m) {
 #endif
   m.attr("PREFILL_SPARSE_SORT_ABI") = 1;
   m.attr("PREFILL_SPARSE_FUSION_ABI")=1;
-  m.def("prefill_sparse_native_prepare_query", &prefill_sparse_native_prepare_query);
+  m.def("prefill_sparse_native_prepare_query", &prefill_sparse_native_prepare_query,
+        py::arg("q"), py::arg("raw"), py::arg("frequencies"), py::arg("positions"),
+        py::arg("rope"), py::arg("weight_scale"), py::arg("ratio"), py::arg("width"), py::arg("fast"),
+        py::arg("source"), py::arg("request_map"), py::arg("request_id"), py::arg("context"),
+        py::arg("page"), py::arg("flags"), py::arg("lanes"), py::arg("native_int8") = false);
   m.def("prefill_sparse_native_prepare_candidates", &prefill_sparse_native_prepare_candidates);
   m.def("prefill_sparse_native_finalize", &prefill_sparse_native_finalize);
   m.def("prefill_sparse_sort_candidates", &prefill_sparse_sort_candidates);
@@ -662,7 +677,7 @@ void destindex_copy_quantize_int8_cuda(const torch::Tensor& input, torch::Tensor
 void destindex_dequantize_int8_cuda(const torch::Tensor& input, const torch::Tensor& scale_zero, torch::Tensor& output);
 std::vector<at::Tensor> kimi_k2_moe_fused_gate(at::Tensor &input, at::Tensor &bias, int64_t topk,bool renormalize, double routed_scaling_factor,bool apply_routed_scaling_factor_on_output); 
 void fuse_rms_mrope_cuda(Tensor &q, Tensor &k, const Tensor &cos, const Tensor &sin, const std::vector<int>& mrope_section, int head_size, int rotary_dim,bool is_interleaved,Tensor weight_q,Tensor weight_k,c10::optional<Tensor> residual_q,c10::optional<Tensor> residual_k,double epsilon);
-void ep_gather(torch::Tensor& a,torch::Tensor& topk_ids,torch::Tensor& topk_weights,torch::Tensor& inv_perm,torch::optional<torch::Tensor> expert_map,torch::Tensor& output,bool specialize_k8 = false);
+void ep_gather(torch::Tensor& a,torch::Tensor& topk_ids,torch::Tensor& topk_weights,torch::Tensor& inv_perm,torch::optional<torch::Tensor> expert_map,torch::Tensor& output,bool specialize_k8 = false,bool accumulate = false);
 torch::Tensor backward_polyfill_cuda(torch::Tensor vertices,torch::Tensor output,torch::Tensor nearest_edge_map,torch::Tensor grad_output,torch::Tensor grad_vertices,int width,int height,float inv_smoothness,int mode);
 std::vector<torch::Tensor> forward_polyfill_cuda(torch::Tensor vertices,torch::Tensor output,torch::Tensor nearest_edge_map,int width,int height,float inv_smoothness,int mode);
 torch::Tensor backward_polyfill_lightop(torch::Tensor vertices,torch::Tensor output,torch::Tensor nearest_edge_map,torch::Tensor grad_output,torch::Tensor grad_vertices,int width,int height,float inv_smoothness,int mode);
@@ -705,6 +720,7 @@ void silu_and_mul_opt(torch::Tensor& out,torch::Tensor& input);
 void gelu_and_mul_opt(torch::Tensor& out,torch::Tensor& input);
 void gelu_tanh_and_mul_opt(torch::Tensor& out,torch::Tensor& input); 
 void relu2_opt(torch::Tensor& out,torch::Tensor& input); 
+std::vector<Tensor> topk_power2_opt(Tensor& value, Tensor& indice, Tensor& src, int64_t k);
 torch::Tensor reshape_to_float(torch::Tensor input, int64_t vocab_size);
 torch::Tensor add_int8(const torch::Tensor& a, const torch::Tensor& b, bool saturate=true);
 torch::Tensor sub_int8(const torch::Tensor& a, const torch::Tensor& b, bool saturate=true);
@@ -1256,6 +1272,13 @@ void topk_transform_1024(
     at::Tensor& out_page_indices,
     int64_t page_size,
     std::optional<at::Tensor> out_raw_indices_opt);
+void lightop_hcu_alloc_decode_kernel(
+    const Tensor seq_lens_ptr,
+    const Tensor last_loc_ptr,
+    const Tensor free_page_ptr,
+    Tensor out_indices,
+    int64_t bs,
+    int64_t page_size);
 void lightop_hcu_alloc_extend_kernel(
     const Tensor pre_lens_ptr,
     const Tensor seq_lens_ptr,
@@ -1339,6 +1362,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &lightop::lmslimquant_native::gptq_gemm_native);
   m.def("_lmslimquant_gptq_shuffle",
         &lightop::lmslimquant_native::gptq_shuffle_native);
+  m.def("_lmslimquant_hipblaslt_gemm_per_token_per_tensor",
+        &hipblaslt_gemm_v2::hipblaslt_gemm_per_token_per_tensor,
+        py::arg("a"), py::arg("weight"), py::arg("activation_scale"),
+        py::arg("weight_scale"), py::arg("bias") = py::none());
   m.def("_lmslimquant_hipblaslt_gemm_channelwise",
         &hipblaslt_gemm_v2::hipblaslt_gemm_channelwise);
   m.def("_lmslimquant_hipblaslt_gemm_channelwise_kme",
@@ -1708,7 +1735,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ordered_mqa_logits_bf16", &lightop::mqa_bf16::ordered_mqa_logits,
         py::arg("q"), py::arg("k"), py::arg("weights"), py::arg("lengths"), py::arg("width"),
         py::arg("slots") = std::nullopt, py::arg("blocks") = std::nullopt);
-  m.def("mqa_logits", &at::native::mqa_logits, "mqa_logits",
+  m.def("mqa_logits", [](torch::Tensor q, torch::Tensor k,
+      torch::Tensor weights, torch::Tensor ks, torch::Tensor ke,
+      int m, int n, int h, int d, const torch::optional<torch::Tensor>& kv_scale,
+      bool clean_logits, const torch::optional<torch::Tensor>& out, bool native_int8) {
+        if (native_int8) {
+          TORCH_CHECK(q.scalar_type() == torch::kInt8, "native_int8 requires INT8 Q");
+          return lightop::mqa_int8::mqa_logits_int8(
+              q, k, weights, ks, ke, m, n, h, d, kv_scale, clean_logits, out);
+        }
+        return at::native::mqa_logits(q, k, weights, ks, ke, m, n, h, d,
+                                      kv_scale, clean_logits, out);
+      }, "mqa_logits",
       py::arg("Q"),
       py::arg("K"),
       py::arg("Weights"),
@@ -1720,7 +1758,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("head_dim"),
       py::arg("KV_scale") = torch::nullopt, 
       py::arg("clean_logits") = true,
-      py::arg("D_out") = torch::nullopt);
+      py::arg("D_out") = torch::nullopt,
+      py::arg("native_int8") = false);
   m.def("mqa_logits_topk_sampled_int8", &lightop::mqa_int8::mqa_logits_topk_sampled_int8,
       py::arg("q"),
       py::arg("k"),
@@ -1748,6 +1787,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("num_k_slots"), py::arg("max_request_work"));
   m.def("dsv41_gather_index_k_fp4", &lightop::fp4_mqa::dsv41_gather_index_k_fp4,
         py::arg("cache"), py::arg("slots"), py::arg("page_size"));
+  m.def("dsv41_indexer_rope_int8", &lightop::fp4_mqa::dsv41_indexer_rope_int8,
+        py::arg("input"), py::arg("frequencies"), py::arg("positions"),
+        py::arg("raw_weights") = std::nullopt, py::arg("weight_scale") = 1.0,
+        py::arg("cache") = std::nullopt, py::arg("locations") = std::nullopt,
+        py::arg("page_size") = 64, py::arg("ratio") = 1,
+        py::arg("norm_weight") = std::nullopt, py::arg("epsilon") = 1e-6);
+  m.def("dsv41_gather_index_k_int8", &lightop::fp4_mqa::dsv41_gather_index_k_int8,
+        py::arg("cache"), py::arg("slots"), py::arg("page_size") = 64);
   m.def("fp8_fp4_mqa_logits", &lightop::fp4_mqa::fp8_fp4_mqa_logits,
         py::arg("q"), py::arg("kv"), py::arg("weights"),
         py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"),
@@ -1764,6 +1811,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("context_lens"), py::arg("block_table"),
         py::arg("max_context_len"), py::arg("persistent_ctas"),
         py::arg("waves"), py::arg("tiles"), py::arg("rows_per_request"));
+  m.def("_indexer_logits_paged_int8", &lightop::deep_gemm::indexer_logits_paged_int8,
+        py::arg("q"), py::arg("cache"), py::arg("weights"), py::arg("context_lens"),
+        py::arg("block_table"), py::arg("max_context_len"), py::arg("table_block_size") = 64,
+        py::arg("candidate_blocks") = std::nullopt, py::arg("candidate_block_size") = 8,
+        py::arg("clean_logits") = true);
+  m.attr("_indexer_logits_paged_int8_abi") = 1;
   m.def("paged_mqa_logits_persisten", &lightop::deep_gemm::paged_mqa_logits_persisten,
         "dense persistent paged MQA logits with per-request KV reuse",
         py::arg("q"), py::arg("fused_kv_cache"), py::arg("weights"),
@@ -1898,7 +1951,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ep_gather", &at::native::ep_gather, "ep_gather",
         py::arg("a"), py::arg("topk_ids"), py::arg("topk_weights"),
         py::arg("inv_perm"), py::arg("expert_map"), py::arg("output"),
-        py::arg("specialize_k8") = false);
+        py::arg("specialize_k8") = false, py::arg("accumulate") = false);
   m.def("backward_polyfill_cuda", &at::native::backward_polyfill_cuda, "backward_polyfill_cuda");
   m.def("forward_polyfill_cuda", &at::native::forward_polyfill_cuda, "forward_polyfill_cuda");
   m.def("forward_polyfill_lightop", &at::native::forward_polyfill_lightop, "forward_polyfill_lightop");
@@ -1987,6 +2040,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("gelu_and_mul_opt", &at::native::gelu_and_mul_opt, "gelu_and_mul_opt");
   m.def("gelu_tanh_and_mul_opt", &at::native::gelu_tanh_and_mul_opt, "gelu_tanh_and_mul_opt");
   m.def("relu2_opt", &at::native::relu2_opt, "relu2_opt");
+  m.def("topk_power2_opt", &at::native::topk_power2_opt, "topk_power2_opt");
   m.def("reshape_to_float", &at::native::reshape_to_float, "reshape_to_float");
   m.def("add_int8", &at::native::add_int8, "add_int8", py::arg("a"), py::arg("b"), py::arg("saturate") = true);
   m.def("sub_int8", &at::native::sub_int8, "sub_int8", py::arg("a"), py::arg("b"), py::arg("saturate") = true);
@@ -2234,6 +2288,14 @@ m.def("main_kv_loc_to_compact", &at::native::main_kv_loc_to_compact, py::arg("lo
  m.def("ep_build_m_indices", &at::native::ep_build_m_indices,"ep_build_m_indices");
  m.def("ep_fused_fp8_quant_scatter", &at::native::ep_fused_fp8_quant_scatter,"ep_fused_fp8_quant_scatter");
  m.def("quantize_nope_fp8_rope_bf16_pack_store", &at::native::quantize_nope_fp8_rope_bf16_pack_store, "quantize_nope_fp8_rope_bf16_pack_store");
+ m.def("fuse_mhc", &lightop::mhc::fuse_mhc,
+        py::arg("x"), py::arg("residual"), py::arg("pre"), py::arg("post"), py::arg("comb"),
+        py::arg("fn"), py::arg("mix_scales"), py::arg("mix_bases"), py::arg("rmsnorm_weight"),
+        py::arg("num_sinkhorn_iters") = 20,
+        py::arg("hc_norm_eps") = 1e-6, py::arg("hc_pre_eps") = 1e-6,
+        py::arg("hc_post_scale") = 2.0, py::arg("sinkhorn_eps") = 1e-6,
+        py::arg("rmsnorm_eps") = 1e-6, py::arg("rmsnorm_scale") = 1.0, py::arg("solution") = -1,
+        py::arg("combine_fma") = false);
  m.def("supports_mhc_repeat_cp_sglang", &at::native::supports_mhc_repeat_cp_sglang,
        "Metadata-only SGLang mHC repeat+CP preflight",
        py::arg("hidden_states"), py::arg("hc_mult"), py::arg("cp_size"), py::arg("cp_rank"));
@@ -2334,6 +2396,11 @@ m.def(
      py::arg("out_page_indices"),
      py::arg("page_size"),
      py::arg("out_raw_indices") = py::none());
+m.def("hcu_alloc_decode_kernel", &at::native::lightop_hcu_alloc_decode_kernel,
+       "Paged KV allocation for one new token per request",
+       py::arg("seq_lens_ptr"), py::arg("last_loc_ptr"),
+       py::arg("free_page_ptr"), py::arg("out_indices"),
+       py::arg("bs"), py::arg("page_size"));
 m.def("hcu_alloc_extend_kernel", &at::native::lightop_hcu_alloc_extend_kernel,
        "Parallel paged KV alloc-extend kernel",
        py::arg("pre_lens_ptr"),
