@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
+import gc
 import inspect
 
 import pytest
@@ -51,3 +52,55 @@ def test_hipblaslt_w8a8_gemm_matches_torch(out_dtype):
 
     assert ok
     torch.testing.assert_close(actual, expected, atol=0.125, rtol=0.02)
+
+
+@pytest.mark.parametrize(
+    ("first_dtype", "second_dtype"),
+    [
+        (torch.float16, torch.float16),
+        (torch.bfloat16, torch.float16),
+        (torch.float16, torch.bfloat16),
+        (torch.bfloat16, torch.bfloat16),
+    ],
+)
+def test_hipblaslt_w8a8_gemm_no_bias_after_bias_does_not_leak_state(
+    first_dtype, second_dtype
+):
+    if not torch.cuda.is_available():
+        pytest.skip("requires a CUDA/ROCm device")
+
+    def _run_case(m, n, k, out_dtype, use_bias):
+        a_cpu = torch.randint(-16, 17, (m, k), dtype=torch.int8)
+        b_cpu = torch.randint(-16, 17, (n, k), dtype=torch.int8)
+        bias_cpu = torch.randn(n, dtype=torch.float32) if use_bias else None
+
+        a = a_cpu.to("cuda")
+        b = b_cpu.to("cuda")
+        scale_a = torch.full((m, 1), 0.01, device="cuda", dtype=torch.float32)
+        scale_b = torch.full((n, 1), 0.01, device="cuda", dtype=torch.float32)
+        bias = (
+            bias_cpu.to(device="cuda", dtype=out_dtype)
+            if bias_cpu is not None
+            else None
+        )
+
+        ok, out = gemm_ops.hipblaslt_w8a8_gemm(
+            a, b, scale_a, scale_b, m, n, k, "NT", out_dtype, bias=bias
+        )
+        torch.cuda.synchronize()
+
+        expected = (a_cpu.float() @ b_cpu.float().T) * 0.0001
+        if bias_cpu is not None:
+            expected = expected + bias_cpu
+        expected = expected.to(out_dtype)
+
+        actual = out.cpu()
+        assert ok
+        assert torch.isfinite(actual).all()
+        torch.testing.assert_close(actual, expected, atol=0.125, rtol=0.02)
+
+    torch.manual_seed(4)
+    _run_case(m=32, n=136, k=320, out_dtype=first_dtype, use_bias=True)
+    gc.collect()
+    torch.cuda.empty_cache()
+    _run_case(m=32, n=512, k=1024, out_dtype=second_dtype, use_bias=False)
