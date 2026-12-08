@@ -1849,11 +1849,11 @@ __device__ __forceinline__ uint32_t sparse_mask_valid_bits(
       : ((uint32_t{1} << valid_count) - 1u);
 }
 
-__device__ void sparse_mask_exact_topk(
-    const float* __restrict__ values,
-    const int16_t* __restrict__ nonzero_mask,
-    int length,
-    int* __restrict__ selected_indices) {
+template <bool kOrdered = false>
+__device__ void sparse_mask_exact_topk(const float* __restrict__ values,
+                                       const int16_t* __restrict__ nonzero_mask,
+                                       int length,
+                                       int* __restrict__ selected_indices) {
   constexpr int kRadix = 256;
   constexpr uint32_t kZeroKey = 0x80000000u;
 
@@ -1874,18 +1874,24 @@ __device__ void sparse_mask_exact_topk(
   alignas(128) __shared__ int sparse_fast_positive_count;
 
   const int tid = threadIdx.x;
+  const int num_mask_tiles = (length - 1) / kSparseMaskTile + 1;
+  // Give each thread a contiguous tile range when ties prefer low token IDs.
+  const int tiles_per_thread =
+      (num_mask_tiles + kThreadsPerBlock - 1) / kThreadsPerBlock;
+  const int first_tile = kOrdered ? tid * tiles_per_thread : tid;
+  const int end_tile = first_tile + tiles_per_thread;
+  const int last_tile =
+      kOrdered && end_tile < num_mask_tiles ? end_tile : num_mask_tiles;
+  const int tile_step = kOrdered ? 1 : kThreadsPerBlock;
 
   // Production MQA logits are overwhelmingly +0.  If every strictly
   // positive value fits in TopK and +0 supplies the remaining slots, the
   // exact threshold is known without four full radix passes.  Negative values
   // cannot enter the result in this case.  All other distributions continue
   // through the generic exact selector below.
-  const int fast_num_mask_tiles =
-      (length + kSparseMaskTile - 1) / kSparseMaskTile;
   int local_positive = 0;
   int local_zero = 0;
-  for (int tile = tid; tile < fast_num_mask_tiles;
-       tile += kThreadsPerBlock) {
+  for (int tile = first_tile; tile < last_tile; tile += tile_step) {
     const int tile_start = tile * kSparseMaskTile;
     const int remaining_in_row = length - tile_start;
     const int valid_count = remaining_in_row < kSparseMaskTile
@@ -1901,6 +1907,7 @@ __device__ void sparse_mask_exact_topk(
       const uint32_t key = radix_select_8bit_convert_to_uint32(
           values[tile_start + bit]);
       local_positive += key > kZeroKey;
+      local_zero += key == kZeroKey;
     }
   }
 
@@ -1940,8 +1947,7 @@ __device__ void sparse_mask_exact_topk(
     int positive_pos = above_prefix[tid];
     int zero_pos = tie_prefix[tid];
     const int zero_needed = kTopK2048 - sparse_fast_positive_count;
-    for (int tile = tid; tile < fast_num_mask_tiles;
-         tile += kThreadsPerBlock) {
+    for (int tile = first_tile; tile < last_tile; tile += tile_step) {
       const int tile_start = tile * kSparseMaskTile;
       const int remaining_in_row = length - tile_start;
       const int valid_count = remaining_in_row < kSparseMaskTile
@@ -1960,6 +1966,9 @@ __device__ void sparse_mask_exact_topk(
             values[raw_index]);
         if (key > kZeroKey) {
           selected_indices[positive_pos++] = raw_index;
+        } else if (key == kZeroKey) {
+          // Stored and implicit +0 ties share the same logical order.
+          zero_bits |= 1u << bit;
         }
       }
       while (zero_bits != 0u) {
@@ -1992,9 +2001,6 @@ __device__ void sparse_mask_exact_topk(
     const int shift = 24 - round * 8;
     const uint32_t current_prefix = prefix;
     const uint32_t current_prefix_mask = prefix_mask;
-    const int num_mask_tiles =
-        (length + kSparseMaskTile - 1) / kSparseMaskTile;
-
     for (int tile = tid; tile < num_mask_tiles;
          tile += kThreadsPerBlock) {
       const int tile_start = tile * kSparseMaskTile;
@@ -2058,13 +2064,10 @@ __device__ void sparse_mask_exact_topk(
 
   const uint32_t threshold_key = prefix;
   const int tie_base = kTopK2048 - remaining;
-  const int num_mask_tiles =
-      (length + kSparseMaskTile - 1) / kSparseMaskTile;
 
   int local_above = 0;
   int local_ties = 0;
-  for (int tile = tid; tile < num_mask_tiles;
-       tile += kThreadsPerBlock) {
+  for (int tile = first_tile; tile < last_tile; tile += tile_step) {
     const int tile_start = tile * kSparseMaskTile;
     const int remaining_in_row = length - tile_start;
     const int valid_count = remaining_in_row < kSparseMaskTile
@@ -2118,8 +2121,7 @@ __device__ void sparse_mask_exact_topk(
 
   int above_pos = above_prefix[tid];
   int tie_pos = tie_prefix[tid];
-  for (int tile = tid; tile < num_mask_tiles;
-       tile += kThreadsPerBlock) {
+  for (int tile = first_tile; tile < last_tile; tile += tile_step) {
     const int tile_start = tile * kSparseMaskTile;
     const int remaining_in_row = length - tile_start;
     const int valid_count = remaining_in_row < kSparseMaskTile
@@ -2172,79 +2174,951 @@ __device__ void sparse_mask_exact_topk(
   __syncthreads();
 }
 
-__global__ __launch_bounds__(kThreadsPerBlock)
-void topk_transform_decode_kernel_sparse_mask(
-    const FastTopKParams params,
-    const int16_t* __restrict__ nonzero_mask,
-    int64_t mask_stride,
-    int32_t* __restrict__ dst_page_table,
-    const int32_t* __restrict__ src_page_table,
-    int64_t src_stride) {
-  const auto& [input, _1, _2, lengths, input_stride] = params;
-  const int64_t row = blockIdx.x;
-  const int length = lengths[row];
-  const float* values = input + row * input_stride;
-  const int16_t* mask = nonzero_mask + row * mask_stride;
-  int32_t* dst = dst_page_table + row * kTopK2048;
-  const int32_t* src = src_page_table + row * src_stride;
-
-  if (length <= kTopK2048) {
-    return radix_select_8bit_naive_topk_transform(
-        values, length, dst, src);
+// For ordinary decode, a query is already in its matching request's
+// interval. The upper-bound search also handles repeated offsets.
+template <typename Index>
+__device__ __forceinline__ Index request_for_row(Index row, Index rows,
+                                                 const int32_t* cu_seqlens_q,
+                                                 Index num_reqs) {
+  if (num_reqs == rows && cu_seqlens_q[row] <= row &&
+      row < cu_seqlens_q[row + 1]) {
+    return row;
   }
-
-  __shared__ int selected_indices[kTopK2048];
-  sparse_mask_exact_topk(values, mask, length, selected_indices);
-  const int tid = threadIdx.x;
-  dst[tid] = src[selected_indices[tid]];
-  dst[tid + kThreadsPerBlock] =
-      src[selected_indices[tid + kThreadsPerBlock]];
+  Index lo = 0;
+  Index hi = num_reqs;
+  while (lo < hi) {
+    const Index mid = lo + (hi - lo) / 2;
+    if (cu_seqlens_q[mid + 1] <= row) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo < num_reqs && cu_seqlens_q[lo] <= row ? lo : -1;
 }
 
-__global__ __launch_bounds__(kThreadsPerBlock)
-void topk_transform_prefill_kernel_sparse_mask(
-    const FastTopKParams params,
-    const int16_t* __restrict__ nonzero_mask,
-    int64_t mask_stride,
-    int32_t* __restrict__ dst_page_table,
-    const int32_t* __restrict__ src_page_table,
-    int64_t src_stride,
-    const int32_t* __restrict__ cu_seqlens_q,
-    int64_t prefill_bs) {
+__global__
+__launch_bounds__(kThreadsPerBlock) void topk_transform_kernel_sparse_mask(
+    const FastTopKParams params, const int16_t* __restrict__ nonzero_mask,
+    int64_t mask_stride, int32_t* __restrict__ dst_page_table,
+    const int32_t* __restrict__ src_page_table, int64_t src_stride,
+    int64_t max_length, const int32_t* __restrict__ cu_seqlens_q,
+    int64_t num_reqs) {
   const auto& [input, _1, _2, lengths, input_stride] = params;
   const int64_t row = blockIdx.x;
   const int tid = threadIdx.x;
-  const int length = lengths[row];
-  const float* values = input + row * input_stride;
-  const int16_t* mask = nonzero_mask + row * mask_stride;
+  const int raw_length = lengths[row];
+  const int length =
+      raw_length <= 0 ? 0 : (raw_length < max_length ? raw_length : max_length);
   int32_t* dst = dst_page_table + row * kTopK2048;
 
-  __shared__ const int32_t* src;
-  if (prefill_bs <= kThreadsPerBlock) {
-    if (tid < prefill_bs && row >= cu_seqlens_q[tid] &&
-        row < cu_seqlens_q[tid + 1]) {
-      src = src_page_table + tid * src_stride;
-    }
-  } else {
-    for (int64_t i = tid; i < prefill_bs; i += kThreadsPerBlock) {
-      if (row >= cu_seqlens_q[i] && row < cu_seqlens_q[i + 1]) {
-        src = src_page_table + i * src_stride;
-      }
-    }
+  __shared__ int64_t request;
+  if (tid == 0) {
+    request = request_for_row(row, static_cast<int64_t>(gridDim.x),
+                              cu_seqlens_q, num_reqs);
   }
   __syncthreads();
 
-  if (length <= kTopK2048) {
-    return radix_select_8bit_naive_topk_transform(
-        values, length, dst, src);
+  if (length == 0 || request < 0) {
+    for (int i = tid; i < kTopK2048; i += kThreadsPerBlock) dst[i] = -1;
+    return;
   }
 
+  const int32_t* src = src_page_table + request * src_stride;
+  const float* values = input + row * input_stride;
+  if (length <= kTopK2048) {
+    return radix_select_8bit_naive_topk_transform(values, length, dst, src);
+  }
+
+  const int16_t* mask = nonzero_mask + row * mask_stride;
   __shared__ int selected_indices[kTopK2048];
-  sparse_mask_exact_topk(values, mask, length, selected_indices);
+  sparse_mask_exact_topk<true>(values, mask, length, selected_indices);
   dst[tid] = src[selected_indices[tid]];
-  dst[tid + kThreadsPerBlock] =
-      src[selected_indices[tid + kThreadsPerBlock]];
+  dst[tid + kThreadsPerBlock] = src[selected_indices[tid + kThreadsPerBlock]];
 }
+
+// dst is contiguous, and input is either a contiguous vector or a matrix
+// with contiguous rows. Check the last input row starting before dst ends;
+// this detects overlap without rejecting disjoint slices of a padded row.
+void check_sparse_mask_topk_output_overlap(uintptr_t dst_begin,
+                                           uintptr_t dst_end,
+                                           const at::Tensor& input,
+                                           const char* name) {
+  if (input.numel() == 0) return;
+  const auto input_begin = reinterpret_cast<uintptr_t>(input.const_data_ptr());
+  if (dst_end <= input_begin) return;
+
+  const auto row_bytes = input.size(-1) * input.element_size();
+  auto row_begin = input_begin;
+  if (input.dim() == 2 && input.size(0) > 1 && input.stride(0) != 0) {
+    const uintptr_t row_stride = input.stride(0) * input.element_size();
+    const auto row = std::min<uintptr_t>(
+        (dst_end - 1 - input_begin) / row_stride, input.size(0) - 1);
+    row_begin += row * row_stride;
+  }
+  TORCH_CHECK(row_begin + row_bytes <= dst_begin,
+              "sparse-mask TopK dst_page_table must not overlap ", name);
+}
+
+#ifdef USE_ROCM
+namespace sparse_mask_topk {
+
+constexpr int kWave = 64;
+constexpr int kWaves = kThreadsPerBlock / kWave;
+constexpr int kChunk = kWave * 4;  // tokens per wave iteration (float4/lane)
+constexpr int kUnroll = 4;
+constexpr int kBins = 4096;
+constexpr uint32_t kZeroKey = 0x80000000u;
+
+__device__ __forceinline__ int lane_id() { return threadIdx.x & (kWave - 1); }
+
+__device__ __forceinline__ int wave_sum(int x) {
+#pragma unroll
+  for (int o = kWave / 2; o > 0; o >>= 1) x += __shfl_xor(x, o);
+  return x;
+}
+
+// Exclusive prefix (in lane order) of per-lane counts in [0, 7].
+__device__ __forceinline__ int wave_prefix_small(int c, int& total) {
+  const uint64_t b0 = __ballot(c & 1);
+  const uint64_t b1 = __ballot(c & 2);
+  const uint64_t b2 = __ballot(c & 4);
+  const int lane = lane_id();
+  const uint64_t lt = lane == 0 ? 0ull : (~0ull >> (64 - lane));
+  total = __popcll(b0) + 2 * __popcll(b1) + 4 * __popcll(b2);
+  return __popcll(b0 & lt) + 2 * __popcll(b1 & lt) + 4 * __popcll(b2 & lt);
+}
+
+// Read only scores materialized by sparse MQA. A complete four-token
+// group can use a vector load when the score rows are aligned.
+template <bool kVec>
+__device__ __forceinline__ void load_raw(const float* __restrict__ vals,
+                                         const int16_t* __restrict__ mask,
+                                         int idx0, int lim, float (&v)[4],
+                                         uint32_t& stored) {
+  stored = 0;
+  const int remaining = lim - idx0;
+  if (remaining > 0) {
+    stored = (static_cast<uint16_t>(mask[idx0 / kSparseMaskTile]) >>
+              (idx0 % kSparseMaskTile)) &
+             (remaining >= 4 ? 0xfu : (1u << remaining) - 1u);
+  }
+  if constexpr (kVec) {
+    if (stored == 0xfu) {
+      const float4 f = *reinterpret_cast<const float4*>(vals + idx0);
+      v[0] = f.x;
+      v[1] = f.y;
+      v[2] = f.z;
+      v[3] = f.w;
+      return;
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    v[j] = (stored & (1u << j)) ? vals[idx0 + j] : 0.0f;
+  }
+}
+
+// Converts raw loads to keys.  Tokens whose nonzero-mask bit is clear are
+// implicit +0 (their score storage is never written).  Returns the bitmask
+// of tokens < lim.
+__device__ __forceinline__ uint32_t to_keys(int idx0, int lim,
+                                            const float (&v)[4], uint32_t mraw,
+                                            uint32_t (&k)[4]) {
+#pragma unroll
+  for (int j = 0; j < 4; ++j)
+    k[j] = ((mraw >> j) & 1u) ? radix_select_8bit_convert_to_uint32(v[j])
+                              : kZeroKey;
+  const int rem = lim - idx0;
+  const int nv = rem <= 0 ? 0 : (rem < 4 ? rem : 4);
+  return (1u << nv) - 1u;
+}
+
+// Finds the bin t with suffix(t) >= need > suffix(t + 1); writes t and
+// suffix(t + 1).  Requires sum(hist) >= need >= 1.
+template <int NB>
+__device__ __forceinline__ void find_threshold(const int* hist, int need,
+                                               int* s_wtot, int* s_res) {
+  constexpr int BPT = NB >= kThreadsPerBlock ? NB / kThreadsPerBlock : 1;
+  constexpr int ACTIVE = NB / BPT;
+  const int tid = threadIdx.x;
+  const int lane = lane_id();
+  const int w = tid / kWave;
+  int h[BPT];
+  int s = 0;
+#pragma unroll
+  for (int j = 0; j < BPT; ++j) {
+    h[j] = tid < ACTIVE ? hist[tid * BPT + j] : 0;
+    s += h[j];
+  }
+  int x = s;
+#pragma unroll
+  for (int o = 1; o < kWave; o <<= 1) {
+    const int y = __shfl_down(x, o);
+    if (lane + o < kWave) x += y;
+  }
+  if (lane == 0) s_wtot[w] = x;
+  __syncthreads();
+  int after = 0;
+  for (int v = w + 1; v < kWaves; ++v) after += s_wtot[v];
+  const int suf = x + after;
+  const int suf_next = suf - s;
+  if (tid < ACTIVE && suf >= need && suf_next < need) {
+    int acc = suf_next;
+#pragma unroll
+    for (int j = BPT - 1; j >= 0; --j) {
+      if (acc + h[j] >= need) {
+        s_res[0] = tid * BPT + j;
+        s_res[1] = acc;
+        break;
+      }
+      acc += h[j];
+    }
+  }
+  __syncthreads();
+}
+
+template <bool kVec>
+__global__
+__launch_bounds__(kThreadsPerBlock) void sparse_mask_topk_single_kernel(
+    const float* __restrict__ score, int64_t score_stride, int width,
+    const int16_t* __restrict__ nonzero_mask, int64_t mask_stride,
+    const int32_t* __restrict__ lengths,
+    const int32_t* __restrict__ src_page_table, int64_t src_stride,
+    int32_t* __restrict__ dst_page_table, const int32_t* cu_seqlens_q,
+    int num_reqs) {
+  __shared__ int hist[kBins + kWave];  // + per-lane trash slots
+  __shared__ int whist[kWaves][256];
+  __shared__ int s_trash[kWave];
+  __shared__ int s_out[kTopK2048];
+  __shared__ int s_wtot[kWaves];
+  __shared__ int s_res[2];
+  __shared__ int s_above[kWaves];
+  __shared__ int s_ties[kWaves];
+  __shared__ int s_zero[kWaves];
+
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int lane = lane_id();
+  const int w = tid / kWave;
+  int len = lengths[row];
+  len = len < width ? len : width;
+  __shared__ int request;
+  if (tid == 0)
+    request = request_for_row(row, static_cast<int>(gridDim.x), cu_seqlens_q,
+                              num_reqs);
+  __syncthreads();
+  const int32_t* src =
+      src_page_table + (request < 0 ? 0 : request) * src_stride;
+  int32_t* dst = dst_page_table + static_cast<int64_t>(row) * kTopK2048;
+  if (request < 0) len = 0;
+
+  if (len <= kTopK2048) {
+    for (int i = tid; i < kTopK2048; i += kThreadsPerBlock)
+      dst[i] = i < len ? src[i] : -1;
+    return;
+  }
+
+  const float* vals = score + row * score_stride;
+  const int16_t* mask = nonzero_mask + row * mask_stride;
+  const int seg = (len + kWaves * kChunk - 1) / (kWaves * kChunk) * kChunk;
+  const int seg_begin = w * seg;
+  const int seg_end = seg_begin + seg < len ? seg_begin + seg : len;
+  const int trash = kBins + lane;
+
+  // Visits every token slot of this wave's segment as (`valid`, `key`, `idx`);
+  // loads of kUnroll chunks are issued before any use.
+#define FOR_EACH_GROUP(...)                                             \
+  for (int c = seg_begin; c < seg_end; c += kChunk * kUnroll) {         \
+    float rv[kUnroll][4];                                               \
+    uint32_t rm[kUnroll];                                               \
+    _Pragma("unroll") for (int u = 0; u < kUnroll; ++u) load_raw<kVec>( \
+        vals, mask, c + u * kChunk + lane * 4, seg_end, rv[u], rm[u]);  \
+    _Pragma("unroll") for (int u = 0; u < kUnroll; ++u) {               \
+      const int i0 = c + u * kChunk + lane * 4;                         \
+      uint32_t kk[4];                                                   \
+      const uint32_t vv = to_keys(i0, seg_end, rv[u], rm[u], kk);       \
+      _Pragma("unroll") for (int j = 0; j < 4; ++j) {                   \
+        const bool valid = (vv >> j) & 1u;                              \
+        const uint32_t key = kk[j];                                     \
+        __VA_ARGS__                                                     \
+      }                                                                 \
+    }                                                                   \
+  }
+
+  // ---- pass 1: key[31:20] of nonzero tokens + positive / zero counts ----
+  for (int i = tid; i < kBins + kWave; i += kThreadsPerBlock) hist[i] = 0;
+  __syncthreads();
+  {
+    int zc = 0;
+    int pc = 0;
+    FOR_EACH_GROUP({
+      const bool nz = key != kZeroKey;
+      zc += valid & !nz;
+      pc += valid & (key > kZeroKey);
+      atomicAdd(&hist[valid & nz ? static_cast<int>(key >> 20) : trash], 1);
+    })
+    zc = wave_sum(zc);
+    pc = wave_sum(pc);
+    if (lane == 0) {
+      if (zc) atomicAdd(&hist[kZeroKey >> 20], zc);
+      s_above[w] = pc;
+      s_ties[w] = zc;
+      s_zero[w] = zc;
+    }
+  }
+  __syncthreads();
+  int positives = 0;
+  int zeros = 0;
+#pragma unroll
+  for (int v = 0; v < kWaves; ++v) {
+    positives += s_above[v];
+    zeros += s_zero[v];
+  }
+
+  uint32_t thr;
+  int remaining;
+  if (positives <= kTopK2048 && positives + zeros >= kTopK2048) {
+    // Sparse fast path: every positive plus the lowest-index zeros.
+    thr = kZeroKey;
+    remaining = kTopK2048 - positives;
+  } else {
+    find_threshold<kBins>(hist, kTopK2048, s_wtot, s_res);
+    const uint32_t t1 = static_cast<uint32_t>(s_res[0]);
+    const int need1 = kTopK2048 - s_res[1];
+
+    // ---- pass 2: key[19:8] within bin t1 (zeros added from pass 1) ----
+    for (int i = tid; i < kBins + kWave; i += kThreadsPerBlock) hist[i] = 0;
+    __syncthreads();
+    if (tid == 0 && t1 == (kZeroKey >> 20))
+      atomicAdd(&hist[(kZeroKey >> 8) & 0xFFFu], zeros);
+    FOR_EACH_GROUP({
+      const bool cand = valid & ((key >> 20) == t1) & (key != kZeroKey);
+      atomicAdd(&hist[cand ? static_cast<int>((key >> 8) & 0xFFFu) : trash], 1);
+    })
+    __syncthreads();
+    find_threshold<kBins>(hist, need1, s_wtot, s_res);
+    const uint32_t prefix24 = (t1 << 12) | static_cast<uint32_t>(s_res[0]);
+    const int need2 = need1 - s_res[1];
+
+    // ---- pass 3: per-wave key[7:0] within prefix24 + per-wave above ----
+    for (int i = tid; i < kWaves * 256; i += kThreadsPerBlock)
+      (&whist[0][0])[i] = 0;
+    if (tid < kWave) s_trash[tid] = 0;
+    __syncthreads();
+    {
+      int above = 0;
+      FOR_EACH_GROUP({
+        const uint32_t hi = key >> 8;
+        above += valid & (hi > prefix24);
+        const bool cand = valid & (hi == prefix24) & (key != kZeroKey);
+        atomicAdd(cand ? &whist[w][key & 0xFFu] : &s_trash[lane], 1);
+      })
+      above = wave_sum(above);
+      if (lane == 0) {
+        if (prefix24 == (kZeroKey >> 8))
+          atomicAdd(&whist[w][kZeroKey & 0xFFu], s_zero[w]);
+        s_above[w] = above;
+      }
+    }
+    __syncthreads();
+    if (tid < 256) {
+      int s = 0;
+#pragma unroll
+      for (int v = 0; v < kWaves; ++v) s += whist[v][tid];
+      hist[tid] = s;
+    }
+    __syncthreads();
+    find_threshold<256>(hist, need2, s_wtot, s_res);
+    const uint32_t t3 = static_cast<uint32_t>(s_res[0]);
+    thr = (prefix24 << 8) | t3;
+    remaining = need2 - s_res[1];
+    {
+      int a = 0;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const uint32_t d = lane * 4 + j;
+        if (d > t3) a += whist[w][d];
+      }
+      a = wave_sum(a);
+      if (lane == 0) {
+        s_above[w] += a;
+        s_ties[w] = whist[w][t3];
+      }
+    }
+    __syncthreads();
+  }
+  const int tie_base = kTopK2048 - remaining;
+
+  // ---- pass 4: compact selected token indices into s_out ----
+  int above_pos = 0;
+  int tie_pos = 0;
+  for (int v = 0; v < w; ++v) {
+    above_pos += s_above[v];
+    tie_pos += s_ties[v];
+  }
+  for (int c = seg_begin; c < seg_end; c += kChunk * kUnroll) {
+    float rv[kUnroll][4];
+    uint32_t rm[kUnroll];
+#pragma unroll
+    for (int u = 0; u < kUnroll; ++u)
+      load_raw<kVec>(vals, mask, c + u * kChunk + lane * 4, seg_end, rv[u],
+                     rm[u]);
+#pragma unroll
+    for (int u = 0; u < kUnroll; ++u) {
+      const int i0 = c + u * kChunk + lane * 4;
+      uint32_t kk[4];
+      const uint32_t vv = to_keys(i0, seg_end, rv[u], rm[u], kk);
+      bool sa[4], st[4];
+      int na = 0, nt = 0;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const bool valid = (vv >> j) & 1u;
+        sa[j] = valid & (kk[j] > thr);
+        st[j] = valid & (kk[j] == thr);
+        na += sa[j];
+        nt += st[j];
+      }
+      int ta, tt;
+      int pa = above_pos + wave_prefix_small(na, ta);
+      int pt = tie_pos + wave_prefix_small(nt, tt);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        if (sa[j]) {
+          s_out[pa] = i0 + j;
+        } else if (st[j] && pt < remaining) {
+          s_out[tie_base + pt] = i0 + j;
+        }
+        pa += sa[j];
+        pt += st[j];
+      }
+      above_pos += ta;
+      tie_pos += tt;
+    }
+  }
+#undef FOR_EACH_GROUP
+  __syncthreads();
+  for (int i = tid; i < kTopK2048; i += kThreadsPerBlock)
+    dst[i] = src[s_out[i]];
+}
+
+// ---------------------------------------------------------------------------
+// Split variant: one row is spread over up to S CTAs (each a `slice` of
+// tokens), so small decode batches use the whole GPU instead of one CU per
+// row.  The slicing is derived on device from the row length (the score width
+// is the padded page-table capacity under CUDA graphs).
+//   K1 split_hist:    per-slice 12-bit histogram + positive/zero counts,
+//                     merged into a per-row global histogram.
+//   K2 split_compact: each CTA derives the bin threshold t1 and compacts, in
+//                     token order, the tokens certainly selected (list A) and
+//                     the threshold-bin candidates (list C, with keys); also a
+//                     global 12-bit histogram of the candidates' key[19:8].
+//   K3 split_refine:  each CTA resolves the 24-bit prefix and writes its
+//                     slice's count above it + 8-bit histogram of key[7:0].
+//   K4 split_select:  each CTA resolves the exact threshold from all slices'
+//                     histograms and writes its slice's share of A, then C
+//                     above threshold, then C ties (lowest index first)
+//                     through the page table.
+// ---------------------------------------------------------------------------
+constexpr int kBlockTok =
+    kThreadsPerBlock * 4;  // tokens per block step (float4/thread)
+constexpr int kSplitUnroll = 2;
+constexpr int kStepTok = kBlockTok * kSplitUnroll;
+constexpr int kMaxSplit = 8;
+enum RowMeta {
+  kZeroCutoff,
+  kFirstDigit,
+  kAfterFirst,
+  kPrefix,
+  kAfterSecond,
+  kOverflow,
+  kMeta
+};
+constexpr int kRefine = 1 + 256;  // per-slice: count above prefix24 + hist
+// Cap the candidate workspace independently of the padded score width.
+// A row that overflows C is handled by the native selector in split_select.
+constexpr int kCapA = kTopK2048;
+constexpr int kCapC = 2048;
+
+// A slice-major grid interleaves rows and spreads the active slices across CUs.
+// Round each slice to a whole block step so adjacent slices never share tokens.
+__device__ __forceinline__ int row_slice(int len, int S) {
+  const int per = (len + S - 1) / S;
+  return (per + kStepTok - 1) / kStepTok * kStepTok;
+}
+
+template <typename T>
+__device__ __forceinline__ T block_excl_scan(T x, T& total, T* s_w) {
+  const int lane = lane_id();
+  const int w = threadIdx.x / kWave;
+  T inc = x;
+#pragma unroll
+  for (int o = 1; o < kWave; o <<= 1) {
+    const T y = __shfl_up(inc, o);
+    if (lane >= o) inc += y;
+  }
+  if (lane == kWave - 1) s_w[w] = inc;
+  __syncthreads();
+  T before = 0;
+  T tot = 0;
+#pragma unroll
+  for (int v = 0; v < kWaves; ++v) {
+    const T t = s_w[v];
+    before += v < w ? t : T(0);
+    tot += t;
+  }
+  __syncthreads();
+  total = tot;
+  return before + inc - x;
+}
+
+// Visits this CTA's slice [begin, end) block-stride: thread tid handles
+// tokens base + u * kBlockTok + tid * 4 + j, i.e. ascending token order is
+// (base, u, tid, j).
+#define FOR_EACH_STEP(PER_STEP_PRE, PER_TOKEN, PER_STEP_POST)                \
+  for (int base = begin; base < end; base += kStepTok) {                     \
+    float rv[kSplitUnroll][4];                                               \
+    uint32_t rm[kSplitUnroll];                                               \
+    _Pragma("unroll") for (int u = 0; u < kSplitUnroll; ++u) load_raw<kVec>( \
+        vals, mask, base + u * kBlockTok + tid * 4, end, rv[u], rm[u]);      \
+    PER_STEP_PRE                                                             \
+    _Pragma("unroll") for (int u = 0; u < kSplitUnroll; ++u) {               \
+      const int i0 = base + u * kBlockTok + tid * 4;                         \
+      uint32_t kk[4];                                                        \
+      const uint32_t vv = to_keys(i0, end, rv[u], rm[u], kk);                \
+      _Pragma("unroll") for (int j = 0; j < 4; ++j) {                        \
+        const bool valid = (vv >> j) & 1u;                                   \
+        const uint32_t key = kk[j];                                          \
+        PER_TOKEN                                                            \
+      }                                                                      \
+    }                                                                        \
+    PER_STEP_POST                                                            \
+  }
+
+template <bool kVec>
+__global__ __launch_bounds__(kThreadsPerBlock) void split_hist_kernel(
+    const float* __restrict__ score, int64_t score_stride, int width,
+    const int16_t* __restrict__ nonzero_mask, int64_t mask_stride,
+    const int32_t* __restrict__ lengths, int S, int* __restrict__ ghist,
+    int* __restrict__ gcnt) {
+  __shared__ int hist[kBins + kWave];
+  const int rows = gridDim.x / S;
+  const int row = blockIdx.x % rows;
+  const int s = blockIdx.x / rows;
+  const int tid = threadIdx.x;
+  const int lane = lane_id();
+  int len = lengths[row];
+  len = len < width ? len : width;
+  if (len <= kTopK2048) return;
+  const int slice = row_slice(len, S);
+  const int begin = s * slice;
+  if (begin >= len) return;
+  const int end = begin + slice < len ? begin + slice : len;
+  const float* vals = score + row * score_stride;
+  const int16_t* mask = nonzero_mask + row * mask_stride;
+  const int trash = kBins + lane;
+
+  for (int i = tid; i < kBins + kWave; i += kThreadsPerBlock) hist[i] = 0;
+  __syncthreads();
+  int zc = 0;
+  int pc = 0;
+  FOR_EACH_STEP(
+      , {
+        const bool nz = key != kZeroKey;
+        zc += valid & !nz;
+        pc += valid & (key > kZeroKey);
+        atomicAdd(&hist[valid & nz ? static_cast<int>(key >> 20) : trash], 1);
+      }, )
+  zc = wave_sum(zc);
+  pc = wave_sum(pc);
+  if (lane == 0) {
+    if (zc) {
+      atomicAdd(&hist[kZeroKey >> 20], zc);
+      atomicAdd(&gcnt[row * 2 + 1], zc);
+    }
+    if (pc) atomicAdd(&gcnt[row * 2], pc);
+  }
+  __syncthreads();
+  int* gh = ghist + static_cast<int64_t>(row) * kBins;
+  for (int i = tid; i < kBins; i += kThreadsPerBlock) {
+    const int h = hist[i];
+    if (h) atomicAdd(&gh[i], h);
+  }
+}
+
+template <bool kVec>
+__global__ __launch_bounds__(kThreadsPerBlock) void split_compact_kernel(
+    const float* __restrict__ score, int64_t score_stride, int width,
+    const int16_t* __restrict__ nonzero_mask, int64_t mask_stride,
+    const int32_t* __restrict__ lengths, int S, const int* __restrict__ ghist1,
+    const int* __restrict__ gcnt, int* __restrict__ ghist2,
+    int* __restrict__ gmeta, int* __restrict__ gcnt_ac, int* __restrict__ ent_a,
+    int2* __restrict__ ent_c) {
+  __shared__ int hist[kBins + kWave];
+  __shared__ uint64_t s_w64[kWaves];
+  __shared__ int s_wtot[kWaves];
+  __shared__ int s_res[2];
+  const int rows = gridDim.x / S;
+  const int row = blockIdx.x % rows;
+  const int s = blockIdx.x / rows;
+  const int tid = threadIdx.x;
+  const int lane = lane_id();
+  int len = lengths[row];
+  len = len < width ? len : width;
+  if (len <= kTopK2048) return;
+  const int slice = row_slice(len, S);
+  const int begin = s * slice;
+  if (begin >= len) return;
+  int* cnt_a = gcnt_ac + (row * 2) * S;
+  int* cnt_c = gcnt_ac + (row * 2 + 1) * S;
+  const int end = begin + slice < len ? begin + slice : len;
+  const float* vals = score + row * score_stride;
+  const int16_t* mask = nonzero_mask + row * mask_stride;
+  const int trash = kBins + lane;
+
+  const int positives = gcnt[row * 2];
+  const int zeros = gcnt[row * 2 + 1];
+  // Sparse fast path: threshold is exactly +0, list C holds the zero ties.
+  const bool fast = positives <= kTopK2048 && positives + zeros >= kTopK2048;
+  uint32_t t1 = 0;
+  int need1 = 0;
+  int cap_c = len;
+  if (fast) {
+    cap_c = kTopK2048 - positives;
+  } else {
+    find_threshold<kBins>(ghist1 + static_cast<int64_t>(row) * kBins, kTopK2048,
+                          s_wtot, s_res);
+    t1 = static_cast<uint32_t>(s_res[0]);
+    need1 = kTopK2048 - s_res[1];
+    for (int i = tid; i < kBins + kWave; i += kThreadsPerBlock) hist[i] = 0;
+  }
+  if (s == 0 && tid == 0) {
+    gmeta[row * kMeta + kZeroCutoff] = fast;
+    gmeta[row * kMeta + kFirstDigit] = static_cast<int>(t1);
+    gmeta[row * kMeta + kAfterFirst] = need1;
+  }
+  __syncthreads();
+
+  // Slice s owns kCapA / kCapC list entries.
+  const int64_t slot = static_cast<int64_t>(row) * S + s;
+  int* ea = ent_a + slot * kCapA;
+  int2* ec = ent_c + slot * kCapC;
+  const int lim_c = cap_c < kCapC ? cap_c : kCapC;
+  int off_a = 0;
+  int off_c = 0;
+  // Only keys are kept across the block scan; flags are recomputed after it
+  // (storing them as lane masks spilled).
+  uint32_t ks[kSplitUnroll][4];
+  int na[kSplitUnroll], nc[kSplitUnroll];
+  FOR_EACH_STEP(
+      {
+        _Pragma("unroll") for (int u = 0; u < kSplitUnroll; ++u) na[u] = nc[u] =
+            0;
+      },
+      {
+        const uint32_t hi = key >> 20;
+        const bool a = valid & (fast ? key > kZeroKey : hi > t1);
+        const bool c = valid & (fast ? key == kZeroKey : hi == t1);
+        ks[u][j] = key;
+        na[u] += a;
+        nc[u] += c;
+        if (!fast)
+          atomicAdd(&hist[c ? static_cast<int>((key >> 8) & 0xFFFu) : trash],
+                    1);
+      },
+      {
+        const uint64_t packed = static_cast<uint64_t>(na[0]) |
+                                (static_cast<uint64_t>(nc[0]) << 16) |
+                                (static_cast<uint64_t>(na[1]) << 32) |
+                                (static_cast<uint64_t>(nc[1]) << 48);
+        uint64_t tot;
+        const uint64_t ex = block_excl_scan<uint64_t>(packed, tot, s_w64);
+        const int tot_a0 = static_cast<int>(tot & 0xFFFF);
+        const int tot_c0 = static_cast<int>((tot >> 16) & 0xFFFF);
+        const int tot_a1 = static_cast<int>((tot >> 32) & 0xFFFF);
+        const int tot_c1 = static_cast<int>(tot >> 48);
+        _Pragma("unroll") for (int u = 0; u < kSplitUnroll; ++u) {
+          int pa = off_a + (u ? tot_a0 + static_cast<int>((ex >> 32) & 0xFFFF)
+                              : static_cast<int>(ex & 0xFFFF));
+          int pc = off_c + (u ? tot_c0 + static_cast<int>(ex >> 48)
+                              : static_cast<int>((ex >> 16) & 0xFFFF));
+          const int i0 = base + u * kBlockTok + tid * 4;
+          _Pragma("unroll") for (int j = 0; j < 4; ++j) {
+            const uint32_t key = ks[u][j];
+            const bool valid = i0 + j < end;
+            const bool a = valid & (fast ? key > kZeroKey : (key >> 20) > t1);
+            const bool c = valid & (fast ? key == kZeroKey : (key >> 20) == t1);
+            if (a && pa < kCapA) ea[pa] = i0 + j;
+            if (c) {
+              if (pc < lim_c) ec[pc] = make_int2(i0 + j, static_cast<int>(key));
+              ++pc;
+            }
+            pa += a;
+          }
+        }
+        off_a += tot_a0 + tot_a1;
+        off_c += tot_c0 + tot_c1;
+      })
+  if (tid == 0) {
+    cnt_a[s] = off_a;
+    cnt_c[s] = off_c < cap_c ? off_c : cap_c;
+    if (cnt_c[s] > kCapC) atomicExch(&gmeta[row * kMeta + kOverflow], 1);
+  }
+  if (!fast) {
+    __syncthreads();
+    int* gh = ghist2 + static_cast<int64_t>(row) * kBins;
+    for (int i = tid; i < kBins; i += kThreadsPerBlock) {
+      const int h = hist[i];
+      if (h) atomicAdd(&gh[i], h);
+    }
+  }
+}
+#undef FOR_EACH_STEP
+
+__global__ __launch_bounds__(kThreadsPerBlock) void split_refine_kernel(
+    int width, const int32_t* __restrict__ lengths, int S,
+    const int* __restrict__ ghist2, int* __restrict__ gmeta,
+    const int* __restrict__ gcnt_ac, const int2* __restrict__ ent_c,
+    int* __restrict__ gref) {
+  __shared__ int hist[256 + kWave];
+  __shared__ int s_wtot[kWaves];
+  __shared__ int s_res[2];
+  __shared__ int s_gt;
+  const int rows = gridDim.x / S;
+  const int row = blockIdx.x % rows;
+  const int s = blockIdx.x / rows;
+  const int tid = threadIdx.x;
+  const int lane = lane_id();
+  int len = lengths[row];
+  len = len < width ? len : width;
+  if (len <= kTopK2048) return;
+  const int slice = row_slice(len, S);
+  const int begin = s * slice;
+  if (begin >= len || gmeta[row * kMeta + kZeroCutoff] ||
+      gmeta[row * kMeta + kOverflow])
+    return;
+
+  const uint32_t t1 = static_cast<uint32_t>(gmeta[row * kMeta + kFirstDigit]);
+  const int need1 = gmeta[row * kMeta + kAfterFirst];
+  find_threshold<kBins>(ghist2 + static_cast<int64_t>(row) * kBins, need1,
+                        s_wtot, s_res);
+  const uint32_t prefix24 = (t1 << 12) | static_cast<uint32_t>(s_res[0]);
+  if (s == 0 && tid == 0) {
+    gmeta[row * kMeta + kPrefix] = static_cast<int>(prefix24);
+    gmeta[row * kMeta + kAfterSecond] = need1 - s_res[1];
+  }
+  if (tid < 256 + kWave) hist[tid] = 0;
+  if (tid == 0) s_gt = 0;
+  __syncthreads();
+  const int n_c = gcnt_ac[(row * 2 + 1) * S + s];
+  int gt = 0;
+  const int2* ec = ent_c + (static_cast<int64_t>(row) * S + s) * kCapC;
+  for (int e = tid; e < n_c; e += kThreadsPerBlock) {
+    const uint32_t key = static_cast<uint32_t>(ec[e].y);
+    const uint32_t hi = key >> 8;
+    gt += hi > prefix24;
+    atomicAdd(
+        &hist[hi == prefix24 ? static_cast<int>(key & 0xffu) : 256 + lane], 1);
+  }
+  gt = wave_sum(gt);
+  if (lane == 0 && gt) atomicAdd(&s_gt, gt);
+  __syncthreads();
+  int* out = gref + (static_cast<int64_t>(row) * S + s) * kRefine;
+  if (tid < 256) out[1 + tid] = hist[tid];
+  if (tid == 0) out[0] = s_gt;
+}
+
+__global__ __launch_bounds__(kThreadsPerBlock) void split_select_kernel(
+    const float* __restrict__ score, int64_t score_stride, int width,
+    const int16_t* __restrict__ nonzero_mask, int64_t mask_stride,
+    const int32_t* __restrict__ lengths,
+    const int32_t* __restrict__ src_page_table, int64_t src_stride,
+    int32_t* __restrict__ dst_page_table, int S, const int32_t* cu_seqlens_q,
+    int num_reqs, const int* __restrict__ gmeta,
+    const int* __restrict__ gcnt_ac, const int* __restrict__ ent_a,
+    const int2* __restrict__ ent_c, const int* __restrict__ gref) {
+  __shared__ int hist[256];
+  __shared__ int s_wtot[kWaves];
+  __shared__ int s_res[2];
+  __shared__ int s_red[4];
+  __shared__ int s_tie_before;
+  const int rows = gridDim.x / S;
+  const int row = blockIdx.x % rows;
+  const int s = blockIdx.x / rows;
+  const int tid = threadIdx.x;
+  const int lane = lane_id();
+  int len = lengths[row];
+  len = len < width ? len : width;
+  const bool overflow = gmeta[row * kMeta + kOverflow];
+  const int slice = row_slice(len, S);
+  const int begin = s * slice;
+  if (s != 0 && (len <= kTopK2048 || overflow || begin >= len)) return;
+
+  __shared__ int request;
+  if (tid == 0) {
+    request = request_for_row(row, rows, cu_seqlens_q, num_reqs);
+  }
+  __syncthreads();
+  const int32_t* src =
+      src_page_table + (request < 0 ? 0 : request) * src_stride;
+  int32_t* dst = dst_page_table + static_cast<int64_t>(row) * kTopK2048;
+  if (request < 0) len = 0;
+  if (len <= kTopK2048) {
+    if (s == 0)
+      for (int i = tid; i < kTopK2048; i += kThreadsPerBlock)
+        dst[i] = i < len ? src[i] : -1;
+    return;
+  }
+  if (overflow) {
+    __shared__ int selected_indices[kTopK2048];
+    sparse_mask_exact_topk<true>(score + row * score_stride,
+                                 nonzero_mask + row * mask_stride, len,
+                                 selected_indices);
+    for (int i = tid; i < kTopK2048; i += kThreadsPerBlock) {
+      dst[i] = src[selected_indices[i]];
+    }
+    return;
+  }
+
+  const int n_slices = (len + slice - 1) / slice;
+
+  const int* cnt_a = gcnt_ac + (row * 2) * S;
+  const int* cnt_c = gcnt_ac + (row * 2 + 1) * S;
+  int n_a = 0;
+  int pre_a = 0;
+  int pre_c = 0;
+  for (int r = 0; r < n_slices; ++r) {
+    const int a = cnt_a[r];
+    n_a += a;
+    pre_a += r < s ? a : 0;
+    pre_c += r < s ? cnt_c[r] : 0;
+  }
+  const int my_a = cnt_a[s];
+  const int my_c = cnt_c[s];
+  const int64_t slot = static_cast<int64_t>(row) * S + s;
+  const int* ea = ent_a + slot * kCapA;
+  const int2* ec = ent_c + slot * kCapC;
+  for (int i = tid; i < my_a; i += kThreadsPerBlock)
+    dst[pre_a + i] = src[ea[i]];
+
+  if (gmeta[row * kMeta + kZeroCutoff]) {
+    // Fast path: list C is the zero ties in token order (never overflows).
+    const int take = kTopK2048 - n_a - pre_c;
+    for (int i = tid; i < my_c && i < take; i += kThreadsPerBlock)
+      dst[n_a + pre_c + i] = src[ec[i].x];
+    return;
+  }
+
+  const uint32_t prefix24 = static_cast<uint32_t>(gmeta[row * kMeta + kPrefix]);
+  const int need2 = gmeta[row * kMeta + kAfterSecond];
+  // Row-wide key[7:0] histogram + this slice's predecessors' counts per bin.
+  const int* ref = gref + static_cast<int64_t>(row) * S * kRefine;
+  int pre_bin = 0;
+  int pre_gt = 0;
+  if (tid < 256) {
+    int tot = 0;
+    for (int r = 0; r < n_slices; ++r) {
+      const int h = ref[r * kRefine + 1 + tid];
+      tot += h;
+      pre_bin += r < s ? h : 0;
+    }
+    hist[tid] = tot;
+  }
+  for (int r = 0; r < s; ++r) pre_gt += ref[r * kRefine];
+  __syncthreads();
+  find_threshold<256>(hist, need2, s_wtot, s_res);
+  const uint32_t t3 = static_cast<uint32_t>(s_res[0]);
+  const uint32_t thr = (prefix24 << 8) | t3;
+  const int remaining = need2 - s_res[1];
+  const int tie_base = kTopK2048 - remaining;
+  {
+    int above = tid < 256 && static_cast<uint32_t>(tid) > t3 ? pre_bin : 0;
+    above = wave_sum(above);
+    if (tid < 256 && lane == 0) s_red[tid / kWave] = above;
+    if (static_cast<uint32_t>(tid) == t3) s_tie_before = pre_bin;
+  }
+  __syncthreads();
+  int gt_pos = n_a + pre_gt + s_red[0] + s_red[1] + s_red[2] + s_red[3];
+  int tie_rank = s_tie_before;
+  if (gt_pos >= tie_base && tie_rank >= remaining) return;
+
+  for (int c0 = 0; c0 < my_c; c0 += kThreadsPerBlock) {
+    const int e = c0 + tid;
+    const int2 ent = e < my_c ? ec[e] : make_int2(0, 0);
+    const uint32_t key = static_cast<uint32_t>(ent.y);
+    const bool gt = e < my_c && key > thr;
+    const bool eq = e < my_c && key == thr;
+    int tot;
+    const int ex = block_excl_scan<int>(gt | (eq << 16), tot, s_wtot);
+    if (gt) dst[gt_pos + (ex & 0xFFFF)] = src[ent.x];
+    if (eq) {
+      const int rk = tie_rank + (ex >> 16);
+      if (rk < remaining) dst[tie_base + rk] = src[ent.x];
+    }
+    gt_pos += tot & 0xFFFF;
+    tie_rank += tot >> 16;
+  }
+}
+
+template <bool kVec>
+void launch(const at::Tensor& score, const at::Tensor& nonzero_mask,
+            const at::Tensor& lengths, at::Tensor& dst_page_table,
+            const at::Tensor& src_page_table, const at::Tensor& cu_seqlens_q,
+            int splits, cudaStream_t stream) {
+  const int rows = score.size(0);
+  const int width = score.size(1);
+  const int num_reqs = src_page_table.size(0);
+  const auto* scores = score.data_ptr<float>();
+  const auto* mask = nonzero_mask.data_ptr<int16_t>();
+  const auto* lens = lengths.data_ptr<int32_t>();
+  const auto* src = src_page_table.data_ptr<int32_t>();
+  const auto* cu = cu_seqlens_q.data_ptr<int32_t>();
+  auto* dst = dst_page_table.data_ptr<int32_t>();
+  const auto score_stride = score.stride(0);
+  const auto mask_stride = nonzero_mask.stride(0);
+  const auto src_stride = src_page_table.stride(0);
+  if (splits <= 1) {
+    sparse_mask_topk_single_kernel<kVec><<<rows, kThreadsPerBlock, 0, stream>>>(
+        scores, score_stride, width, mask, mask_stride, lens, src, src_stride,
+        dst, cu, num_reqs);
+    return;
+  }
+
+  const int64_t slots = static_cast<int64_t>(rows) * splits;
+  const int64_t histogram_size = static_cast<int64_t>(rows) * kBins;
+  const int64_t state_size =
+      2 * histogram_size + rows * (2 + kMeta) + slots * (2 + kRefine);
+  const int64_t entries_offset = (state_size + 1) & ~int64_t{1};
+  auto scratch = at::empty({entries_offset + slots * (kCapA + 2 * kCapC)},
+                           score.options().dtype(at::kInt));
+  int* hist1 = scratch.data_ptr<int>();
+  int* hist2 = hist1 + histogram_size;
+  int* positive_zero = hist2 + histogram_size;
+  int* meta = positive_zero + 2 * rows;
+  int* counts = meta + rows * kMeta;
+  int* refine = counts + 2 * slots;
+  int* above = hist1 + entries_offset;
+  auto* candidates = reinterpret_cast<int2*>(above + slots * kCapA);
+  // Reset every accumulator, count and flag on the current stream.
+  // HIP Graph records this operation along with the four kernels.
+  const auto result =
+      cudaMemsetAsync(hist1, 0, state_size * sizeof(int), stream);
+  TORCH_CHECK(result == cudaSuccess, "sparse-mask topk scratch reset failed");
+  split_hist_kernel<kVec><<<slots, kThreadsPerBlock, 0, stream>>>(
+      scores, score_stride, width, mask, mask_stride, lens, splits, hist1,
+      positive_zero);
+  split_compact_kernel<kVec><<<slots, kThreadsPerBlock, 0, stream>>>(
+      scores, score_stride, width, mask, mask_stride, lens, splits, hist1,
+      positive_zero, hist2, meta, counts, above, candidates);
+  split_refine_kernel<<<slots, kThreadsPerBlock, 0, stream>>>(
+      width, lens, splits, hist2, meta, counts, candidates, refine);
+  split_select_kernel<<<slots, kThreadsPerBlock, 0, stream>>>(
+      scores, score_stride, width, mask, mask_stride, lens, src, src_stride,
+      dst, splits, cu, num_reqs, meta, counts, above, candidates, refine);
+}
+
+}  // namespace sparse_mask_topk
+#endif
 
 template <int kTopK, int kFinalSortTopK, int kNumThreadsPerBlock, bool useRadixSort>
 __global__ __launch_bounds__(kNumThreadsPerBlock)
@@ -2920,7 +3794,7 @@ void fast_topk_transform_sparse_mask_interface(
       "cu_seqlens_q must be contiguous int32");
 
   const int64_t prefill_bs = cu_seqlens_q.size(0) - 1;
-  TORCH_CHECK(prefill_bs > 0 && prefill_bs <= batch_size);
+  TORCH_CHECK(prefill_bs >= 0 && prefill_bs <= batch_size);
   TORCH_CHECK(src_page_table.size(0) == prefill_bs);
   TORCH_CHECK(
       score.device() == nonzero_mask.device() &&
@@ -2931,33 +3805,63 @@ void fast_topk_transform_sparse_mask_interface(
       "all sparse-mask TopK tensors must be on the same device");
 
   if (batch_size == 0) return;
+  const auto dst_begin = reinterpret_cast<uintptr_t>(dst_page_table.data_ptr());
+  const auto dst_end = dst_begin + dst_page_table.nbytes();
+  check_sparse_mask_topk_output_overlap(dst_begin, dst_end, src_page_table,
+                                        "src_page_table");
+  check_sparse_mask_topk_output_overlap(dst_begin, dst_end, score, "score");
+  check_sparse_mask_topk_output_overlap(dst_begin, dst_end, nonzero_mask,
+                                        "nonzero_mask");
+  check_sparse_mask_topk_output_overlap(dst_begin, dst_end, lengths, "lengths");
+  check_sparse_mask_topk_output_overlap(dst_begin, dst_end, cu_seqlens_q,
+                                        "cu_seqlens_q");
+
+  const c10::cuda::CUDAGuard device_guard(score.device());
   const auto params = get_params(score, lengths);
   const auto stream = at::cuda::getCurrentCUDAStream().stream();
   const auto grid = dim3{static_cast<uint32_t>(batch_size)};
   const auto block = dim3{kThreadsPerBlock};
   const auto mask_stride = nonzero_mask.stride(0);
   const auto src_stride = src_page_table.stride(0);
-  const bool is_decode = prefill_bs == batch_size;
+  const auto width = score.size(1);
 
-  if (is_decode) {
-    topk_transform_decode_kernel_sparse_mask<<<grid, block, 0, stream>>>(
-        params,
-        nonzero_mask.data_ptr<int16_t>(),
-        mask_stride,
-        dst_page_table.data_ptr<int32_t>(),
-        src_page_table.data_ptr<int32_t>(),
-        src_stride);
-  } else {
-    topk_transform_prefill_kernel_sparse_mask<<<grid, block, 0, stream>>>(
-        params,
-        nonzero_mask.data_ptr<int16_t>(),
-        mask_stride,
-        dst_page_table.data_ptr<int32_t>(),
-        src_page_table.data_ptr<int32_t>(),
-        src_stride,
-        cu_seqlens_q.data_ptr<int32_t>(),
-        prefill_bs);
+#ifdef USE_ROCM
+  const auto* props = at::cuda::getCurrentDeviceProperties();
+  if (prefill_bs > 0 && width >= kTopK2048 && width <= (1LL << 30) &&
+      src_page_table.size(1) >= width &&
+      batch_size <= std::numeric_limits<int>::max() / 16 &&
+      props->warpSize == sparse_mask_topk::kWave &&
+      props->maxThreadsPerBlock >= kThreadsPerBlock &&
+      props->sharedMemPerBlock >= 48 * 1024) {
+    const int splits = std::min<int64_t>({
+        (width + sparse_mask_topk::kStepTok - 1) / sparse_mask_topk::kStepTok,
+        props->multiProcessorCount / batch_size,
+        sparse_mask_topk::kMaxSplit,
+    });
+    const bool vector_loads =
+        score.stride(0) % 4 == 0 &&
+        reinterpret_cast<uintptr_t>(params.input) % alignof(float4) == 0;
+    if (vector_loads) {
+      sparse_mask_topk::launch<true>(score, nonzero_mask, lengths,
+                                     dst_page_table, src_page_table,
+                                     cu_seqlens_q, splits, stream);
+    } else {
+      sparse_mask_topk::launch<false>(score, nonzero_mask, lengths,
+                                      dst_page_table, src_page_table,
+                                      cu_seqlens_q, splits, stream);
+    }
+    const auto result = cudaGetLastError();
+    TORCH_CHECK(result == cudaSuccess, "sparse-mask topk kernel failed: ",
+                ::cudaGetErrorString(result));
+    return;
   }
+#endif
+
+  topk_transform_kernel_sparse_mask<<<grid, block, 0, stream>>>(
+      params, nonzero_mask.data_ptr<int16_t>(), mask_stride,
+      dst_page_table.data_ptr<int32_t>(), src_page_table.data_ptr<int32_t>(),
+      src_stride, std::min(width, src_page_table.size(1)),
+      cu_seqlens_q.data_ptr<int32_t>(), prefill_bs);
 
   const auto result = cudaGetLastError();
   TORCH_CHECK(
