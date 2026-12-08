@@ -274,6 +274,13 @@ void fused_metadata_kernel_general_launcher(
     int64_t page_size,
     int64_t seq_len_delta,
     bool    use_swa);
+void lightop_hcu_alloc_decode_kernel(
+    const Tensor seq_lens_ptr,
+    const Tensor last_loc_ptr,
+    const Tensor free_page_ptr,
+    Tensor out_indices,
+    int64_t bs,
+    int64_t page_size);
 void lightop_hcu_alloc_extend_kernel(
     const Tensor pre_lens_ptr,
     const Tensor seq_lens_ptr,
@@ -441,6 +448,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
          py::arg("page_size"),
          py::arg("seq_len_delta"),
          py::arg("use_swa"));
+  m.def("hcu_alloc_decode_kernel", &at::native::lightop_hcu_alloc_decode_kernel,
+         "Paged KV allocation for one new token per request",
+         py::arg("seq_lens_ptr"), py::arg("last_loc_ptr"),
+         py::arg("free_page_ptr"), py::arg("out_indices"),
+         py::arg("bs"), py::arg("page_size"));
   m.def("hcu_alloc_extend_kernel", &at::native::lightop_hcu_alloc_extend_kernel,
          "Parallel paged KV alloc-extend kernel",
          py::arg("pre_lens_ptr"),
