@@ -93,6 +93,12 @@ def _is_smooth_gfx936_80cu(device):
             and properties.multi_processor_count == 80)
 
 
+@functools.lru_cache(maxsize=None)
+def _is_smooth_gfx92a(device):
+    properties = torch.cuda.get_device_properties(device)
+    return getattr(properties, "gcnArchName", "").partition(":")[0] == "gfx92a"
+
+
 def _try_tuned_w8a8_smooth(a, b, scale_a, scale_b, bias, out_dtype):
     """Return a measured result, or None to continue the existing dispatch."""
     if (a.ndim != 2 or b.ndim != 2 or not a.is_cuda
@@ -197,7 +203,8 @@ def gemm_w8a8_smooth(a, b, scale_a, scale_b, bias, out_dtype, *,
                 output = _int8_blaslt_scaled_mm(a, b, scale_a, scale_b, solution)
                 if output is not None:
                     return True, output
-            if backend == "asm" and k % 256 == 0 and not isNOt_exist_co_dir():
+            if (backend == "asm" and k % 256 == 0
+                    and not _is_smooth_gfx92a(a.device) and not isNOt_exist_co_dir()):
                 return True, op.gemm_w8a8_smooth_asm(
                     a, b, scale_a, scale_b, None, out_dtype, m, n, k, True, solution)
 
@@ -255,7 +262,8 @@ def gemm_w8a8_smooth(a, b, scale_a, scale_b, bias, out_dtype, *,
         else:
             return False, None
     else:
-        if isNOt_exist_co_dir():
+        # gfx92a only ships the MQA code object. Let callers fall back for large M.
+        if isNOt_exist_co_dir() or (a.is_cuda and _is_smooth_gfx92a(a.device)):
             return False, None
         if bias is not None:
             return False, None
