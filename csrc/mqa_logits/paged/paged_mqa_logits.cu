@@ -29,6 +29,16 @@ namespace deep_gemm {
 
 #define USE_CLEAN_LOGITS 1
 
+static std::string_view indexer_architecture(const hipDeviceProp_t& properties) {
+    const std::string_view name(properties.gcnArchName);
+    return name.substr(0, name.find(':'));
+}
+
+static bool supports_native_paged_int8(std::string_view architecture) {
+    return architecture == "gfx936" || architecture == "gfx938" ||
+           architecture == "gfx928" || architecture == "gfx92a";
+}
+
 torch::Tensor indexer_logits_paged_int8(
     const torch::Tensor& q, const torch::Tensor& cache,
     const torch::Tensor& weights, const torch::Tensor& context_lens,
@@ -71,14 +81,9 @@ torch::Tensor indexer_logits_paged_int8(
                     "candidate blocks must be int32 [rows,M], width=M*8");
     }
     const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(q.device());
-    hipDeviceProp_t device_properties;
-    TORCH_CHECK(hipGetDeviceProperties(&device_properties, q.get_device()) == hipSuccess,
-                "INT8 Indexer: failed to get HIP device properties");
-    const std::string architecture(device_properties.gcnArchName);
-    TORCH_CHECK(architecture.rfind("gfx936", 0) == 0 ||
-                architecture.rfind("gfx938", 0) == 0 ||
-                architecture.rfind("gfx928", 0) == 0 ||
-                architecture.rfind("gfx92a", 0) == 0,
+    const auto& device_properties = *at::cuda::getDeviceProperties(q.get_device());
+    const auto architecture = indexer_architecture(device_properties);
+    TORCH_CHECK(supports_native_paged_int8(architecture),
                 "INT8 Indexer MMAC requires gfx936/gfx938/gfx928/gfx92a");
     const int64_t stride = (max_context_len + 3) / 4 * 4;
     auto output = torch::empty({rows, stride}, weights.options());
@@ -94,10 +99,7 @@ torch::Tensor indexer_logits_paged_int8(
         constexpr int Columns = !C && T == 64 && S == 64 ? 512 : 256;
         int64_t blocks = (max_context_len + Columns - 1) / Columns;
         if constexpr (!Clean && !C && T == 64 && S == 64) {
-            hipDeviceProp_t properties;
-            TORCH_CHECK(hipGetDeviceProperties(&properties, q.get_device()) == hipSuccess,
-                        "indexed INT8 MQA: failed to get HIP device properties");
-            const int64_t cus = properties.multiProcessorCount;
+            const int64_t cus = device_properties.multiProcessorCount;
             // Enough independent CTAs for small batches, bounded per-row
             // splits for larger batches. Lengths stay entirely on device.
             blocks = std::min(blocks, std::max<int64_t>(32, (4 * cus + rows - 1) / rows));
@@ -107,7 +109,8 @@ torch::Tensor indexer_logits_paged_int8(
             // Adjacent Verify rows share K in cache without changing arithmetic
             // or addressing. Keep short, independent-query Draft batches on
             // the original traversal: interleaving those rows can lose locality.
-            if (rows >= 24 && architecture.rfind("gfx936", 0) == 0 &&
+            // This traversal was tuned for gfx936 with 80 CUs.
+            if (rows >= 24 && architecture == "gfx936" &&
                 device_properties.multiProcessorCount == 80) {
                 const dim3 rows_first_grid(rows, blocks);
                 indexer_logits_paged_int8_kernel<H, C, T, S, Clean, true><<<rows_first_grid, 256, 0, at::hip::getCurrentHIPStream()>>>(
@@ -383,7 +386,8 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
                                const bool& is_prefill) {
     // Keep dense INT8 behind the established public API. This specialization
     // reads the same page-planar cache and reuses Q across two physical pages.
-    // Other layouts, next-N groups and head counts retain the legacy dispatch.
+    // Use the native path on supported MMAC architectures. Keep legacy
+    // dispatch for other architectures, layouts, next-N groups and head counts.
     if (!is_prefill && q.is_cuda() && q.dim() == 4 && q.scalar_type() == at::kChar &&
         q.size(1) == 1 && q.size(3) == 128 && q.size(0) <= 65535 &&
         (q.size(2) == 16 || q.size(2) == 32 || q.size(2) == 64) &&
@@ -393,11 +397,8 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
         fused_kv_cache.size(3) == 132 && fused_kv_cache.is_contiguous() &&
         reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0 &&
         reinterpret_cast<uintptr_t>(fused_kv_cache.data_ptr()) % 16 == 0) {
-        hipDeviceProp_t properties;
-        TORCH_CHECK(hipGetDeviceProperties(&properties, q.get_device()) == hipSuccess,
-                    "paged MQA: failed to get HIP device properties");
-        if (std::string(properties.gcnArchName).rfind("gfx936", 0) == 0 &&
-            properties.multiProcessorCount == 80) {
+        const auto& properties = *at::cuda::getDeviceProperties(q.get_device());
+        if (supports_native_paged_int8(indexer_architecture(properties))) {
             return indexer_logits_paged_int8(
                 q, fused_kv_cache, weights, context_lens, block_table,
                 max_context_len, 64, std::nullopt, 8, clean_logits);
