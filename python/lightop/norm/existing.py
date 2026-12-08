@@ -19,6 +19,8 @@ from ..rmsnorm import (
     RMSNormAddDropoutBias,
     RMSNormDropout,
     RMSNormTorch,
+    add_rms_norm_dynamic_quant,
+    addrmsnormdynamicquant,
     fuse_fill_rms_x2_concat,
     fused_add_rms_norm,
     fused_rms_norm_contiguous,
@@ -44,6 +46,8 @@ rms_norm_no_weight = lightop_native.rms_norm_no_weight
 rmsnorm_forward_autograd = lightop_native.rmsnorm_forward_autograd
 
 __all__ = [
+    "add_rms_norm_dynamic_quant",
+    "addrmsnormdynamicquant",
     "rms_norm_dynamic_per_token_quant_sglang",
     "mla_qkv_a_rms_norm_dynamic_per_token_quant_sglang",
     "AddLn",
