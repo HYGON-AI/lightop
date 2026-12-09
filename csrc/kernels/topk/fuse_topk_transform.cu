@@ -3064,9 +3064,8 @@ template <bool kVec>
 void launch(const at::Tensor& score, const at::Tensor& nonzero_mask,
             const at::Tensor& lengths, at::Tensor& dst_page_table,
             const at::Tensor& src_page_table, const at::Tensor& cu_seqlens_q,
-            int splits, cudaStream_t stream) {
+            int width, int splits, cudaStream_t stream) {
   const int rows = score.size(0);
-  const int width = score.size(1);
   const int num_reqs = src_page_table.size(0);
   const auto* scores = score.data_ptr<float>();
   const auto* mask = nonzero_mask.data_ptr<int16_t>();
@@ -3824,17 +3823,18 @@ void fast_topk_transform_sparse_mask_interface(
   const auto mask_stride = nonzero_mask.stride(0);
   const auto src_stride = src_page_table.stride(0);
   const auto width = score.size(1);
+  const auto eff_width = std::min<int64_t>(width, src_page_table.size(1));
 
 #ifdef USE_ROCM
   const auto* props = at::cuda::getCurrentDeviceProperties();
-  if (prefill_bs > 0 && width >= kTopK2048 && width <= (1LL << 30) &&
-      src_page_table.size(1) >= width &&
+  if (prefill_bs > 0 && eff_width >= kTopK2048 && eff_width <= (1LL << 30) &&
       batch_size <= std::numeric_limits<int>::max() / 16 &&
       props->warpSize == sparse_mask_topk::kWave &&
       props->maxThreadsPerBlock >= kThreadsPerBlock &&
       props->sharedMemPerBlock >= 48 * 1024) {
     const int splits = std::min<int64_t>({
-        (width + sparse_mask_topk::kStepTok - 1) / sparse_mask_topk::kStepTok,
+        (eff_width + sparse_mask_topk::kStepTok - 1) /
+            sparse_mask_topk::kStepTok,
         props->multiProcessorCount / batch_size,
         sparse_mask_topk::kMaxSplit,
     });
@@ -3842,13 +3842,13 @@ void fast_topk_transform_sparse_mask_interface(
         score.stride(0) % 4 == 0 &&
         reinterpret_cast<uintptr_t>(params.input) % alignof(float4) == 0;
     if (vector_loads) {
-      sparse_mask_topk::launch<true>(score, nonzero_mask, lengths,
-                                     dst_page_table, src_page_table,
-                                     cu_seqlens_q, splits, stream);
+      sparse_mask_topk::launch<true>(
+          score, nonzero_mask, lengths, dst_page_table, src_page_table,
+          cu_seqlens_q, static_cast<int>(eff_width), splits, stream);
     } else {
-      sparse_mask_topk::launch<false>(score, nonzero_mask, lengths,
-                                      dst_page_table, src_page_table,
-                                      cu_seqlens_q, splits, stream);
+      sparse_mask_topk::launch<false>(
+          score, nonzero_mask, lengths, dst_page_table, src_page_table,
+          cu_seqlens_q, static_cast<int>(eff_width), splits, stream);
     }
     const auto result = cudaGetLastError();
     TORCH_CHECK(result == cudaSuccess, "sparse-mask topk kernel failed: ",
@@ -3860,8 +3860,7 @@ void fast_topk_transform_sparse_mask_interface(
   topk_transform_kernel_sparse_mask<<<grid, block, 0, stream>>>(
       params, nonzero_mask.data_ptr<int16_t>(), mask_stride,
       dst_page_table.data_ptr<int32_t>(), src_page_table.data_ptr<int32_t>(),
-      src_stride, std::min(width, src_page_table.size(1)),
-      cu_seqlens_q.data_ptr<int32_t>(), prefill_bs);
+      src_stride, eff_width, cu_seqlens_q.data_ptr<int32_t>(), prefill_bs);
 
   const auto result = cudaGetLastError();
   TORCH_CHECK(
