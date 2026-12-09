@@ -720,6 +720,9 @@ void silu_and_mul_opt(torch::Tensor& out,torch::Tensor& input);
 void gelu_and_mul_opt(torch::Tensor& out,torch::Tensor& input);
 void gelu_tanh_and_mul_opt(torch::Tensor& out,torch::Tensor& input); 
 void relu2_opt(torch::Tensor& out,torch::Tensor& input); 
+Tensor embedding_opt(Tensor& dst, Tensor& index, Tensor& weight);
+Tensor gather_opt(Tensor& dst, Tensor& index, Tensor& src, bool special);
+Tensor scatter_opt(Tensor& dst, Tensor& index, Tensor& src, bool special);
 // Elementwise activations: gelu/silu reuse the functors in
 // kernels/activation_kernels_opt.cu; log is a new natural-log operator.
 Tensor gelu_opt(const Tensor& input, c10::string_view approximate);
@@ -2067,6 +2070,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("gelu_and_mul_opt", &at::native::gelu_and_mul_opt, "gelu_and_mul_opt");
   m.def("gelu_tanh_and_mul_opt", &at::native::gelu_tanh_and_mul_opt, "gelu_tanh_and_mul_opt");
   m.def("relu2_opt", &at::native::relu2_opt, "relu2_opt");
+  m.def("embedding_opt", &at::native::embedding_opt, "embedding_opt");
+  m.def("gather_opt", &at::native::gather_opt, "gather_opt",
+        py::arg("dst"), py::arg("index"), py::arg("src"), py::arg("special") = false);
+  m.def("scatter_opt", &at::native::scatter_opt, "scatter_opt",
+        py::arg("dst"), py::arg("index"), py::arg("src"), py::arg("special") = false);
   m.def("gelu_opt", &at::native::gelu_opt, "gelu_opt", py::arg("input"), py::arg("approximate") = "none");
   m.def("gelu_opt_out", &at::native::gelu_opt_out, "gelu_opt_out",
         py::arg("input"), py::arg("output"), py::arg("approximate") = "none");
