@@ -157,6 +157,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("max_context_len"), py::arg("clean_logits") = true,
         py::arg("num_warps") = 4, py::arg("persistent_ctas") = 0,
         py::arg("group_size") = 1);
+  m.def("paged_mqa_logits_grouped_int8_fused_tail",
+        &lightop::deep_gemm::paged_mqa_logits_grouped_int8_fused_tail,
+        "Request-grouped INT8 MQA with fused suffix initialization",
+        py::arg("q"), py::arg("kv"), py::arg("weights"),
+        py::arg("context_lens"), py::arg("block_table"),
+        py::arg("max_context_len"), py::arg("persistent_ctas"),
+        py::arg("waves"), py::arg("tiles"), py::arg("rows_per_request"));
   m.def("paged_mqa_topk_sampled_int8", &lightop::deep_gemm::paged_mqa_topk_sampled_int8,
         py::arg("q"), py::arg("fused_kv_cache"), py::arg("weights"),
         py::arg("context_lens"), py::arg("block_table"), py::arg("page_table_1"),
