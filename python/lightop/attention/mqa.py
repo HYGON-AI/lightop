@@ -15,6 +15,8 @@ from ..gemmopt import (
     get_paged_mqa_logits_metadata,
     mqa_logits,
     paged_mqa_logits as _paged_mqa_logits_nonpersistent,
+    paged_mqa_logits_grouped_int8,
+    paged_mqa_logits_grouped_int8_fused_tail,
     page_mqa_logits_sparse_mask,
 )
 
@@ -356,6 +358,8 @@ __all__ = [
     "x3_filter_paged_top256",
     "gather_paged_index_rows",
     "paged_mqa_logits",
+    "paged_mqa_logits_grouped_int8",
+    "paged_mqa_logits_grouped_int8_fused_tail",
     "paged_mqa_logits_persisten",
     "paged_mqa_logits_fp4",
     "paged_mqa_logits_route_lens",
