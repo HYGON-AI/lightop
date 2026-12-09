@@ -7,6 +7,8 @@ from importlib import import_module
 
 from .existing import (
     AddLn,
+    add_rms_norm_dynamic_quant,
+    addrmsnormdynamicquant,
     CeluGN,
     GroupNorm,
     LayerNorm,
@@ -54,6 +56,8 @@ def __getattr__(name):
 
 
 __all__ = [
+    "add_rms_norm_dynamic_quant",
+    "addrmsnormdynamicquant",
     "rms_norm_dynamic_per_token_quant_sglang",
     "mla_qkv_a_rms_norm_dynamic_per_token_quant_sglang",
     "AddLn",
@@ -90,3 +94,10 @@ __all__ = [
     "RMSNormDropout",
     "RMSNormTorch",
 ]
+
+from .. import op as _native
+
+for _name in ("dsv41_pool_adjacent_rows", "index_max4_norm", "x3_index_rms"):
+    if hasattr(_native, _name):
+        globals()[_name] = getattr(_native, _name)
+        __all__.append(_name)

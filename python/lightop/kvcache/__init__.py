@@ -7,11 +7,12 @@ from ..minimax_cp_cache_scatter import minimax_cp_cache_scatter
 
 from ..fused_metadata import fused_metadata_kernel_general, fused_dsa_cp_prefill_metadata, dsa_cp_prefill_metadata_plan
 from ..gather_and_maybe_dequant_cache import gather_and_maybe_dequant_cache
-from ..kvcacheio import hcu_alloc_extend_kernel
+from ..kvcacheio import hcu_alloc_decode_kernel, hcu_alloc_extend_kernel
 from ..reshape_and_cache_cuda import reshape_and_cache_cuda
 from .dequantize_k_cache_paged import (
     dequantize_k_cache_paged_hcu_counted,
     dsv4_dequantize_k_cache_paged_out,
+    x3_dequantize_attention_rows,
 )
 from .topk_workspace import (
     prefill_gather_physical_kv,
@@ -20,6 +21,7 @@ from .topk_workspace import (
     dsv4_pack_sparse_topk_workspace,
 )
 from .native import (
+    dsv41_gather_index_k_int8,
     fuse_act_quant_and_store_index_k_cache,
     fuse_qk_quant_and_store_index_k_cache,
     fused_quantize_and_store_mla_kv_cache,
@@ -28,6 +30,7 @@ from .native import (
 )
 
 __all__ = [
+    "dsv41_gather_index_k_int8",
     "minimax_cp_cache_scatter",
 
     "prefill_gather_physical_kv",
@@ -35,8 +38,10 @@ __all__ = [
     "dsv4_pack_sparse_topk_workspace",
     "dsv4_dequantize_sparse_topk_out",
     "dsv4_dequantize_k_cache_paged_out",
+    "x3_dequantize_attention_rows",
     "dequantize_k_cache_paged_hcu_counted",
     "hcu_alloc_extend_kernel",
+    "hcu_alloc_decode_kernel",
     "fuse_act_quant_and_store_index_k_cache",
     "fuse_qk_quant_and_store_index_k_cache",
     "fused_metadata_kernel_general",
@@ -52,6 +57,17 @@ __all__ = [
 from . import native as _native
 
 for _name in ("fused_quantize_and_store_mla_kv_cache_dual", "main_kv_loc_to_compact", "indexer_k_norm_rope_hadamard_store", "fill_swa_ring_mapping"):
+    if hasattr(_native, _name):
+        globals()[_name] = getattr(_native, _name)
+        __all__.append(_name)
+
+from .native import dsv4_gather_upconvert_compact_k_cache_paged
+__all__.append("dsv4_gather_upconvert_compact_k_cache_paged")
+
+# Native extensions predating these optional paged-cache operators still import.
+from .. import op as _native
+
+for _name in ("compact_page_writes", "append_paged_index_history", "gather_and_update_paged_history"):
     if hasattr(_native, _name):
         globals()[_name] = getattr(_native, _name)
         __all__.append(_name)

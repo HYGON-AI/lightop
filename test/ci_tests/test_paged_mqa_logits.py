@@ -394,6 +394,126 @@ def test_paged_mqa_logits_prefill(chunk, csv_writer=None):
         torch.backends.cuda.matmul.allow_tf32 = previous_tf32
 
 
+
+
+@pytest.mark.parametrize("heads", [8, 16, 32, 64])
+@pytest.mark.parametrize("group", [1, 2, 3, 4, 5])
+def test_grouped_paged_mqa_integer_regression(heads, group):
+    from lightop.attention import paged_mqa_logits_persisten
+    if not torch.cuda.is_available():
+        pytest.skip("GPU required")
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if getattr(props, "gcnArchName", "").split(":")[0] != "gfx936":
+        pytest.skip("gfx936 required")
+    torch.manual_seed(2026111500 + heads + group)
+    rows, width, blocks = group * 2 + 1, 320, 17
+    q = torch.randint(-3, 4, (rows, 1, heads, 128), device="cuda", dtype=torch.int8)
+    kv = torch.randint(-3, 4, (blocks, 64, 1, 128), device="cuda", dtype=torch.int8)
+    scales = torch.ones((blocks, 64), device="cuda", dtype=torch.float32)
+    packed = pack_int8_fused_cache(kv, scales)
+    weights = torch.ones((rows, heads), device="cuda", dtype=torch.float32)
+    lengths = (torch.arange(rows, device="cuda", dtype=torch.int32) * 31 + 1).clamp(max=287)
+    tables = torch.randint(0, blocks, (rows, 5), device="cuda", dtype=torch.int32)
+    actual = paged_mqa_logits_persisten(q, packed, weights, lengths, tables, width, group_size=group)
+    expected = ref_paged_mqa_logits(q, kv, weights, lengths, tables, width, scales)
+    assert torch.equal(actual, expected)
+
+
+def test_sampled_paged_mqa_default_disabled():
+    from lightop.attention import paged_mqa_topk_sampled_int8
+    assert paged_mqa_topk_sampled_int8(*([None] * 7), 262400) is None
+
+
+@pytest.mark.parametrize("bs", [1, 2, 3, 4, 8, 16, 32])
+@pytest.mark.parametrize("kind", ["normal", "zero", "nonfinite", "invalid_pages", "uneven", "short"])
+def test_sampled_paged_mqa_exact_sets_and_graph(kind, bs):
+    check_sampled_paged_mqa(kind, 9 * bs, 9)
+
+
+@pytest.mark.parametrize(("rows", "rows_per_request", "kind"), [
+    (1, 1, "normal"), (2, 2, "normal"), (3, 3, "normal"), (4, 4, "zero"),
+    (6, 3, "normal"), (7, 4, "invalid_pages"), (8, 4, "normal"),
+    (8, 4, "zero"), (8, 4, "short"), (8, 4, "uneven"),
+    (10, 5, "normal"), (287, 4, "normal"),
+])
+def test_sampled_paged_mqa_query_rows(rows, rows_per_request, kind):
+    check_sampled_paged_mqa(kind, rows, rows_per_request)
+
+
+def check_sampled_paged_mqa(kind, rows, rows_per_request):
+    from lightop import op
+    from lightop.attention import paged_mqa_logits_persisten, paged_mqa_topk_sampled_int8
+    if not torch.cuda.is_available():
+        pytest.skip("GPU required")
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if getattr(props, "gcnArchName", "").split(":")[0] != "gfx936":
+        pytest.skip("gfx936 required")
+    width, blocks = 262400, 8216
+    requests = (rows + rows_per_request - 1) // rows_per_request
+    q = torch.empty((rows, 1, 32, 128), device="cuda", dtype=torch.int8)
+    packed = torch.empty((blocks, 64, 1, 132), device="cuda", dtype=torch.int8)
+    weights = torch.empty((rows, 32), device="cuda", dtype=torch.float32)
+    lengths = torch.empty(rows, device="cuda", dtype=torch.int32)
+    tables = torch.empty((rows, width // 64), device="cuda", dtype=torch.int32)
+    pages = torch.empty((rows, width), device="cuda", dtype=torch.int32)
+    cu = torch.arange(rows + 1, device="cuda", dtype=torch.int32)
+    def update(generation):
+        torch.manual_seed(2026111500 + generation)
+        q.random_(-100, 101)
+        flat = packed.view(blocks, -1)
+        flat[:, :8192].copy_(torch.randint(-100, 101, (blocks, 8192), device="cuda", dtype=torch.int8))
+        flat[:, 8192:].copy_((torch.rand((blocks, 64), device="cuda") * .01 + .001).contiguous().view(torch.int8))
+        weights.uniform_(.001, .01)
+        lengths.fill_(width - 17)
+        lengths[9:-1].fill_(1)
+        request_tables = torch.stack([
+            torch.randperm(blocks, device="cuda", dtype=torch.int32)[:width // 64]
+            for _ in range(requests)
+        ])
+        tables.copy_(request_tables.repeat_interleave(rows_per_request, 0)[:rows])
+        if kind == "zero":
+            weights.zero_()
+        elif kind == "nonfinite":
+            weights[0].fill_(float("nan"))
+            weights[1].fill_(float("inf"))
+        elif kind == "invalid_pages":
+            tables[:, ::13] = -1
+        elif kind == "uneven":
+            lengths[:3].copy_(torch.tensor([262145, 262200, 262350], device="cuda", dtype=torch.int32))
+            tables[1:3].copy_(tables[:2].clone())
+        elif kind == "short":
+            values = [0, 1, 63, 64, 65, 2047, 2048, 2049, 32768, 65536, 262144, 262145, 262207, 262208, 262272, 262273, width - 1, width]
+            lengths.copy_(torch.tensor((values * ((rows + len(values) - 1) // len(values)))[:rows], device="cuda", dtype=torch.int32))
+        pages.copy_((tables[:, :, None] * 64 + torch.arange(64, device="cuda", dtype=torch.int32)).reshape(rows, width))
+    def baseline():
+        logits = paged_mqa_logits_persisten(q, packed, weights, lengths, tables, width, group_size=3, clean_logits=rows != 18)
+        result = torch.empty((rows, 2048), device="cuda", dtype=torch.int32)
+        op.fast_topk_transform_interface(logits, lengths, result, pages, cu, None, False)
+        return result
+    def candidate():
+        return paged_mqa_topk_sampled_int8(q, packed, weights, lengths, tables, pages, cu, width, enabled=True)
+    update(0)
+    for _ in range(3):
+        baseline()
+        candidate()
+    torch.cuda.synchronize()
+    graphs, outputs = [], []
+    for fn in [baseline, candidate]:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            result = fn()
+        graphs.append(graph)
+        outputs.append(result)
+    for generation in range(3):
+        update(generation + 1)
+        a, b = baseline(), candidate()
+        assert b is not None
+        assert torch.equal(a.sort(1).values, b.sort(1).values)
+        for graph in graphs:
+            graph.replay()
+        assert torch.equal(outputs[0].sort(1).values, outputs[1].sort(1).values)
+
+
 if __name__ == '__main__':
     if not torch.cuda.is_available():
         raise RuntimeError("A CUDA/ROCm device is required")
@@ -416,3 +536,286 @@ if __name__ == '__main__':
                 print(f"SKIP: {error}")
             csv_file.flush()
     print(f"CSV saved => {csv_filename}")
+
+
+@pytest.mark.parametrize("paged,subset", [(False, False), (True, False), (False, True), (True, True)])
+def test_ordered_mqa_logits_bf16(paged, subset):
+    from lightop.attention import ordered_mqa_logits_bf16
+
+    if not torch.cuda.is_available() or getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0] != "gfx936":
+        pytest.skip("requires gfx936")
+    rows, width = 4, 512
+    generator = torch.Generator(device="cuda").manual_seed(71)
+    rand = lambda *shape: torch.randn(*shape, device="cuda", generator=generator)
+    q = rand(rows, 32, 128).bfloat16()
+    k = rand(width, 128).bfloat16()
+    weights = rand(rows, 32)
+    lengths = torch.tensor([0, 33, width - 1, width], dtype=torch.int32, device="cuda")
+    slots = torch.randint(width, (rows, width), device="cuda", dtype=torch.int32, generator=generator) if paged else None
+    blocks = torch.arange(1, width // 8, 2, device="cuda", dtype=torch.int32).expand(rows, -1) if subset else None
+    columns = torch.arange(width, device="cuda")
+    keep = (blocks.long()[:, :, None] * 8 + columns[:8]).flatten(1) if subset else columns.expand(rows, -1)
+    def score():
+        return ordered_mqa_logits_bf16(q, k, weights, lengths, keep.size(1), slots=slots, blocks=blocks)
+    score()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = score()
+    for _ in range(3):
+        q.copy_(rand(*q.shape))
+        k.copy_(rand(*k.shape))
+        weights.copy_(rand(*weights.shape))
+        if paged:
+            slots.copy_(torch.roll(slots, 1, 1))
+        lengths.copy_(lengths.roll(1))
+        keys = k[slots.long()].float() if paged else k.float().expand(rows, -1, -1)
+        scores = (torch.bmm(q.float(), keys.transpose(1, 2)).relu() * weights[:, :, None]).sum(1)
+        wanted = scores.gather(1, keep).masked_fill(keep >= lengths[:, None], -torch.inf)
+        graph.replay()
+        torch.testing.assert_close(actual, wanted, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("width", [8192, 16384])
+def test_ordered_mqa_dense_packed_matches_paged_identity(width):
+    from lightop.attention import ordered_mqa_logits_bf16
+
+    if not torch.cuda.is_available() or getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0] != "gfx936":
+        pytest.skip("requires gfx936")
+    gen = torch.Generator(device="cuda").manual_seed(4123)
+    q = torch.randn(256, 32, 128, device="cuda", dtype=torch.bfloat16, generator=gen)
+    k = torch.randn(width, 128, device="cuda", dtype=torch.bfloat16, generator=gen)
+    weights = torch.randn(256, 32, device="cuda", generator=gen)
+    lengths = torch.randint(width + 1, (256,), dtype=torch.int32, device="cuda", generator=gen)
+    lengths[:6] = torch.tensor([0, 1, 255, 256, width - 1, width], device="cuda")
+    weights[::5] = 0
+    slots = torch.arange(width, dtype=torch.int32, device="cuda").expand(256, -1)
+    expected = ordered_mqa_logits_bf16(q, k, weights, lengths, width, slots=slots)
+    actual = ordered_mqa_logits_bf16(q, k, weights, lengths, width)
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.parametrize("rows", [1, 2, 4])
+def test_ordered_mqa_slot_int8_rows(rows):
+    from lightop.attention import ordered_mqa_logits_bf16
+
+    if not torch.cuda.is_available() or getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0] != "gfx936":
+        pytest.skip("requires gfx936")
+    width = 1024
+    gen = torch.Generator(device="cuda").manual_seed(7226)
+    q = torch.randn(rows, 32, 128, device="cuda", dtype=torch.bfloat16, generator=gen)
+    weights = torch.randn(rows, 32, device="cuda", generator=gen)
+    slots = torch.randint(width, (rows, width), device="cuda", dtype=torch.int32, generator=gen)
+    limits = torch.full((rows,), width - 3, device="cuda", dtype=torch.int32)
+    values = torch.randint(-127, 128, (width, 128), device="cuda", dtype=torch.int8, generator=gen)
+    scales = torch.rand(width, 1, device="cuda", generator=gen)
+    packed = torch.cat((values, scales.view(torch.int8)), dim=-1)
+    decoded = (values.float() * scales).bfloat16()
+    before = ordered_mqa_logits_bf16(q, decoded, weights, limits, width, slots=slots)
+    after = ordered_mqa_logits_bf16(q, packed, weights, limits, width, slots=slots)
+    assert torch.equal(before.view(torch.int32), after.view(torch.int32))
+
+@pytest.mark.parametrize("width", [1024, 1152])
+def test_x3_decode_request_table_scores(width):
+    from lightop import op
+
+    if not torch.cuda.is_available() or getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0] != "gfx936":
+        pytest.skip("requires gfx936")
+    torch.manual_seed(228)
+    n = 2
+    q = torch.randn(n, 32, 128, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(n, 32, device="cuda")
+    packed = torch.randint(-127, 128, (width, 132), device="cuda", dtype=torch.int8)
+    packed[:, 128:] = torch.rand(width, 1, device="cuda").view(torch.int8)
+    table = torch.randint(width * 4, (n + 1, width * 4 + 12), device="cuda", dtype=torch.int32)
+    req = torch.tensor([1, n + 1], device="cuda")
+    pos = torch.tensor([width * 4 - 1, width * 3 - 1], device="cuda")
+    valid = torch.tensor([True, False], device="cuda")
+    scores, lengths = op.x3_decode_paged_mqa_logits(q, packed, w, pos, req, valid, table, width)
+    assert torch.equal(lengths, torch.tensor([width, 0], device="cuda", dtype=torch.int32))
+    slots = (table[req.clamp(0, n), 3 : width * 4 : 4] // 4).int().contiguous()
+    reference = op.ordered_mqa_logits_bf16(q, packed, w, lengths, width, slots, None)
+    assert torch.equal(scores.view(torch.int32), reference.view(torch.int32))
+
+@pytest.mark.parametrize("bs", [1, 2, 4, 5])
+@pytest.mark.parametrize("layout", ["views", "separate"])
+def test_x3_flat_int8_full_visible_graph(bs, layout, monkeypatch):
+    """Compare gfx936 full-range decode to the deployed INT8 P kernel and its sorted Top256."""
+    if not torch.cuda.is_available() or not torch.version.hip:
+        pytest.skip("requires gfx936")
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx936":
+        pytest.skip("requires gfx936")
+    monkeypatch.setenv("LIGHTOP_MQA_LOGITS_BETA", "1")
+    from lightop import op
+    from lightop.attention import (
+        adaptive_top256_logical_ids, x3_paged_mqa_logits_int8, x3_filter_paged_top256,
+    )
+    from lightop.gemmopt import mqa_logits
+
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(19023 + bs)
+    width, rows, pages, per_page = 517, 5, 48, 64
+    cache = torch.empty((pages * per_page, 132), dtype=torch.int8, device=device)
+    cache[:, :128].random_(-127, 128, generator=gen)
+    cache[:, 128:].view(torch.float32).uniform_(0.001, 0.03, generator=gen)
+    # Distinct maps per request, permuted physical pages, padded row stride.
+    slots = torch.stack([torch.randperm(pages, device=device, generator=gen)[:9] for _ in range(rows)])
+    slot_rows = (slots[:, :, None] * 256 + torch.arange(256, device=device)).reshape(rows, -1).int()
+    table = slot_rows[:, :width * 4]
+    q = torch.randint(-127, 128, (bs, 32, 128), device=device, dtype=torch.int8, generator=gen)
+    gates = torch.randn(bs, 32, device=device, generator=gen)
+    positions = torch.ones(bs, dtype=torch.int64, device=device)
+    requests = torch.arange(bs, device=device, dtype=torch.int32)
+    valid = torch.ones(bs, dtype=torch.bool, device=device)
+    keys, scales = cache[:, :128], cache[:, 128:].view(torch.float32)[:, 0]
+    assert keys.data_ptr() == cache.data_ptr() and keys.stride() == (132, 1)
+    assert scales.data_ptr() == cache.data_ptr() + 128 and scales.stride() == (33,)
+    if layout == "separate":
+        keys, scales = keys.contiguous(), scales.contiguous()
+    args = (q, keys, scales, gates, positions, requests, valid, table, width)
+    x3_paged_mqa_logits_int8(*args)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        scores, lengths = x3_paged_mqa_logits_int8(*args)
+        chosen = x3_filter_paged_top256(
+            adaptive_top256_logical_ids(scores, lengths, sort_indices=True), scores, lengths,
+        )
+    for cycle, length in enumerate((0, 1, 63, 65, 255, 256, 257, width, width)):
+        positions.copy_((4 * length - 1 - torch.arange(bs, device=device)).clamp_min(-1))
+        requests.copy_((torch.arange(bs, device=device) + cycle) % rows)
+        valid.fill_(True)
+        if cycle == 5:
+            valid[0] = False
+        if cycle == 6:
+            requests[0] = -1
+        if cycle == 7:
+            requests[-1] = rows
+        if cycle == 2:
+            # Negative sentinels must never alias physical slot zero. Include a
+            # positive out-of-cache slot and two fully invalid visible rows.
+            for i, bad in enumerate((-1, -2, -3, -4, (len(cache) + 1) * 4)):
+                table[:, 4 * i + 3] = bad
+            table[0, 3:4 * 65:4] = -1
+        if cycle == 8:
+            q.zero_()  # exercise P's deterministic tie resolution
+        graph.replay()
+        for row in range(bs):
+            req = int(requests[row])
+            n = min(max((int(positions[row]) + 1) // 4, 0), width) if valid[row] and 0 <= req < rows else 0
+            assert int(lengths[row]) == n
+            if n == 0:
+                assert bool((chosen[row] == -1).all())
+                continue
+            raw = table[req, 3:width * 4:4].long()
+            keep = (raw >= 0) & (raw // 4 < len(cache))
+            physical = (raw // 4).clamp(0, len(cache) - 1)
+            kv = cache.index_select(0, physical)
+            k = kv[:, :128].contiguous()
+            scales = kv[:, 128:].view(torch.float32).flatten().contiguous()
+            end = lengths[row:row+1]
+            expected = mqa_logits(q[row:row+1], k, gates[row:row+1], torch.zeros_like(end), end,
+                                  clean_logit=False, kv_scale=scales)
+            expected = expected.masked_fill(~keep[None, :], -torch.inf)
+            assert torch.equal(scores[row, :n], expected[0, :n])
+            ids = op.adaptive_top256_logical_ids(expected, end, True)[0]
+            filtered = torch.where((ids >= 0) & keep[ids.clamp_min(0)], ids, -1).sort().values
+            assert torch.equal(chosen[row], filtered)
+
+
+def test_x3_native_paged_index_scale_and_last_row():
+    """Indexed MQA consumes P's per-head scaled weights exactly once."""
+    if not torch.cuda.is_available() or getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0] != "gfx936":
+        pytest.skip("requires gfx936")
+    from lightop import op
+    from lightop.quant.int8 import per_token_dynamic_quant_int8
+
+    device = "cuda"
+    width, n = 261, 384
+    q = torch.zeros(3, 32, 128, device=device, dtype=torch.bfloat16)
+    q[:, 0, 0] = 254.0
+    q[:, 1, 0] = 63.5
+    gates = torch.zeros(3, 32, device=device)
+    gates[:, 0] = 1.25
+    gates[:, 1] = -0.5
+    quant, q_scale, scaled = per_token_dynamic_quant_int8(
+        q.view(-1, 128), torch.ones(128, device=device), weights=gates
+    )
+    assert torch.equal(scaled, gates * q_scale.view_as(gates))
+    assert torch.equal(q_scale.view_as(gates)[0, :2], torch.tensor([2.0, 0.5], device=device))
+
+    packed = torch.zeros(n, 132, device=device, dtype=torch.int8)
+    keys, k_scale = packed[:, :128], packed[:, 128:].view(torch.float32)[:, 0]
+    keys[:, 0] = torch.arange(n, device=device).remainder(7) + 1
+    k_scale.fill_(0.25)
+    k_scale[-1] = 2.0
+    table = torch.zeros(2, width * 4 + 9, device=device, dtype=torch.int32)
+    table[:, 3 : width * 4 : 4] = torch.arange(width, device=device) * 4 + 3
+    table[0, 3] = -1
+    table[0, 7] = n * 4
+    table[0, width * 4 - 1] = n * 4 - 1
+    requests = torch.tensor([0, 1, -1], device=device)
+    positions = torch.tensor([width * 4 - 1, 15, 2**62], device=device)
+    valid = torch.ones(3, dtype=torch.bool, device=device)
+    scores, lengths = op.x3_paged_mqa_logits_int8(
+        quant.view_as(q), keys, k_scale, scaled, positions, requests, valid, table, width
+    )
+    assert lengths.tolist() == [width, 4, 0]
+
+    raw = table[0, 3 : width * 4 : 4].long()
+    physical = raw.clamp(0, n * 4 - 1) // 4
+    # Both nonzero heads dot to 127 * K0. Their exact fused weight sum is 2.25.
+    reference = 127.0 * keys[physical, 0].float() * 2.25 * k_scale[physical]
+    reference.masked_fill_((raw < 0) | (raw >= n * 4), -torch.inf)
+    assert torch.equal(scores[0].view(torch.int32), reference.view(torch.int32))
+    assert scores[0, -1] == 127.0 * keys[-1, 0].float() * 2.25 * k_scale[-1]
+    selected = op.adaptive_top256_logical_ids(scores, lengths, True)
+    result = op.x3_filter_paged_top256(selected, scores, lengths)
+    live = (selected >= 0) & (selected < lengths[:, None])
+    live &= scores.gather(1, selected.clamp(0, width - 1)) != -torch.inf
+    expected = torch.where(live, selected, -1).sort(dim=1).values
+    assert torch.equal(result, expected)
+    assert (result[2] == -1).all()
+    assert result[1, -4:].tolist() == [0, 1, 2, 3]
+
+
+@pytest.mark.parametrize("width,dtype", [(32, torch.float32), (128, torch.bfloat16), (4096, torch.bfloat16)])
+def test_x3_native_index_rms(width, dtype):
+    if not torch.cuda.is_available() or getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0] != "gfx936":
+        pytest.skip("requires gfx936")
+    from lightop import op
+    generator = torch.Generator(device="cuda").manual_seed(383 + width)
+    x = torch.randn(4, width, dtype=dtype, device="cuda", generator=generator)
+    x[0].zero_()
+    x[2].mul_(1.e-10)
+    mean = x.float().square().mean(-1, keepdim=True)
+    expected = (x.float() * (1.0 / (mean + 1.e-20).double().sqrt()).float()).to(dtype)
+    assert torch.equal(op.x3_index_rms(x, 1.e-20), expected)
+
+
+@pytest.mark.parametrize("count", [0, 1, 7, 65])
+@pytest.mark.parametrize("table_dtype", [torch.int32, torch.int64])
+def test_gather_paged_index_rows(count, table_dtype):
+    from lightop.attention import gather_paged_index_rows
+
+    rows, width, first = 73, 80, 3
+    packed = torch.empty((rows, 132), device="cuda", dtype=torch.int8)
+    packed[:, :128] = torch.arange(rows * 128, device="cuda").view(rows, 128) % 127
+    scales = packed[:, 128:].view(torch.float32).flatten()
+    scales.copy_(torch.arange(1, rows + 1, device="cuda") / 128)
+    keys = packed[:, :128]
+    slots = torch.arange(width, device="cuda", dtype=table_dtype).expand(2, -1).clone()
+    slots[0, 4], slots[0, 5] = -1, -2 * rows
+    table = torch.full((2, width * 4 + 7), -3, device="cuda", dtype=table_dtype)
+    table[:, 3:4 * width:4] = slots * 4 + 3
+
+    requests = torch.tensor([-1, 1, 9], device="cuda", dtype=torch.int64)
+    lengths = torch.tensor([12, 17, 67], device="cuda", dtype=torch.int32)
+    out = gather_paged_index_rows(keys, scales, table, requests, lengths, first, count)
+    assert out.shape == (3, count, 128)
+    positions = torch.arange(first, first + count, device="cuda")
+    selected = slots[requests.clamp(0, 1), first:first + count].long()
+    selected = torch.where(positions[None, :] < lengths[:, None], selected, 0)
+    selected = torch.where(selected < 0, selected + rows, selected)
+    valid = (selected >= 0) & (selected < rows)
+    index = selected.clamp(0, rows - 1)
+    reference = (keys[index].float() * scales[index, None]).masked_fill(~valid[..., None], 0)
+    assert torch.equal(out, reference.bfloat16())

@@ -555,6 +555,7 @@ def get_extensions():
     # 不用 csrc/**/*.cu 是因为 moe_marlin_gemm/w4a8/awq_marlin_repack_w4a8.cu
     # 是被 #include 引入的实现文件，递归 glob 会把它当成独立编译单元。
     _CSRC_DIRS = [
+        ('.', '*.cu'),
         ('asm', '*.cu'),
         ('awq_w4a16_gemm', '*.cu'),
         ('common', '*.cpp'),
@@ -585,7 +586,9 @@ def get_extensions():
         ('lmslimquant_native/hipblaslt', '*.cu'),
         ('lmslimquant_native/smoothquant', '*.cpp'),
         ('lmslimquant_native/torch_bridge', '*.cu'),
+        ('minimax31/decode_lt', '*.cpp'),
         ('moe_gemm/w16a16', '*.cu'),
+        ('moe_gemm/w4a4', '*.cu'),
         ('moe_gemm/w4a8', '*.cu'),
         ('moe_gemm/w8a8', '*.cu'),
         ('moe_marlin_gemm/w4a16', '*.cu'),
@@ -604,6 +607,11 @@ def get_extensions():
     op_files = []
     for _src_dir, _src_pat in _CSRC_DIRS:
         op_files += glob.glob(f'./csrc/{_src_dir}/{_src_pat}')
+
+    # This kernel defines its own module and needs stricter FP contraction
+    # than lightop.op. Compile it exactly once, in the standalone extension.
+    indexer_prep = "./csrc/kernels/mla/dsv41_indexer_prep.cu"
+    op_files.remove(indexer_prep)
 
     extension = CUDAExtension
     # 迁移后只需要两个搜索根：csrc/ 与 csrc/include/。
@@ -629,6 +637,11 @@ def get_extensions():
         name="lightop._router_gemm",
         sources=["./csrc/router/router_gemm.cu"],
         extra_compile_args={"nvcc": ["-O3"]},
+    ))
+    extensions.append(extension(
+        name="lightop._dsv41_prep",
+        sources=[indexer_prep],
+        extra_compile_args={"cxx": ["-O3"], "nvcc": ["-O3", "-ffp-contract=off"]},
     ))
     return extensions
 

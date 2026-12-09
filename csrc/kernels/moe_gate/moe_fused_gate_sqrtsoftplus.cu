@@ -9,6 +9,11 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>
 #include <torch/all.h>
+#ifdef USE_ROCM
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <rocprim/warp/warp_sort.hpp>
+#endif
 
 #if defined(__gfx938__)
 constexpr float LOG2_E_VAL = 1.44269504089f;
@@ -375,6 +380,12 @@ std::vector<torch::Tensor> moe_fused_gate_sqrtsoftplus_v41_hcu(
       routed_scaling_factor, apply_routed_scaling_factor_on_output);
 }
 
+#ifdef USE_ROCM
+static std::vector<torch::Tensor> route_sqrtsoftplus_512(
+    torch::Tensor& input, torch::Tensor& bias, bool renormalize, double scaling_factor,
+    bool apply_scale, torch::optional<torch::Tensor> valid, bool int32_ids);
+#endif
+
 std::vector<torch::Tensor> moe_fused_gate_sqrtsoftplus_v41_hcu_fused(
     torch::Tensor& input,
     torch::Tensor& bias,
@@ -383,7 +394,18 @@ std::vector<torch::Tensor> moe_fused_gate_sqrtsoftplus_v41_hcu_fused(
     bool renormalize,
     double routed_scaling_factor,
     bool apply_routed_scaling_factor_on_output,
-    torch::optional<torch::Tensor> num_token_non_padded) {
+    torch::optional<torch::Tensor> num_token_non_padded,
+    bool int32_ids) {
+#ifdef USE_ROCM
+  if (input.dim() == 2 && input.size(1) == 512) {
+    TORCH_CHECK(topk == 6 && num_fused_shared_experts == 0,
+                "512-expert routing supports topk=6 with no fused shared experts");
+    return route_sqrtsoftplus_512(input, bias, renormalize, routed_scaling_factor,
+                                 apply_routed_scaling_factor_on_output, num_token_non_padded,
+                                 int32_ids);
+  }
+#endif
+  TORCH_CHECK(!int32_ids, "int32_ids is supported only for 512-expert routing");
   if (num_token_non_padded.has_value() &&
       num_token_non_padded.value().scalar_type() == at::kLong) {
     return moe_fused_gate_sqrtsoftplus_impl<true, int64_t, int64_t>(
@@ -424,6 +446,118 @@ std::vector<torch::Tensor> moe_fused_gate_sqrtsoftplus_v41_hcu_deepep(
 #undef LAUNCH_SQRTSOFTPLUS_GATE
 #undef LIGHTOP_SHFL_XOR_WIDTH
 #undef LIGHTOP_SHFL_BCAST_WIDTH
+
+// X3 scores experts with sqrt(softplus(logit)). Bias only changes their order.
+// The split ln(2) and the two partial sums reproduce its FP32 Triton results.
+#if defined(USE_ROCM)
+namespace {
+__device__ __forceinline__ float x3_gate_score(float x) {
+  const float t = -fabsf(x) * 0x1.715476p+0f;
+  const bool tiny = t < -126.0f;
+  const float z = __builtin_amdgcn_exp2f(t + (tiny ? 64.0f : 0.0f))
+                  * (tiny ? 0x1p-64f : 1.0f);
+  const float u = 1.0f + z;
+  const float log2_u = __builtin_amdgcn_logf(u);
+  constexpr float ln2_hi = 0x1.62e42ep-1f, ln2_lo = 0x1.efa39ep-25f;
+  const float prod = ln2_hi * log2_u;
+  const float residual = fmaf(log2_u, ln2_hi, -prod);
+  const float ln_u = fmaf(log2_u, ln2_hi, fmaf(log2_u, ln2_lo, residual));
+  const float correction = u == 1.0f ? z : (z * ln_u) / (u - 1.0f);
+  return __builtin_amdgcn_sqrtf(fmaxf(x, 0.0f) + correction);
+}
+
+template <typename Count, typename Id>
+__global__ __launch_bounds__(512) void x3_moe_fused_gate_sqrtsoftplus_top6(
+    const float* input, const float* bias, float* weights, Id* ids,
+    const Count* valid, bool normalize, float scale) {
+  const int expert = threadIdx.x;
+  const int row = blockIdx.x;
+  const int lane = expert % 64;
+  const int wave = expert / 64;
+  if (valid && row >= *valid) {
+    if (expert < 6) {
+      weights[row * 6 + expert] = 0.0f;
+      ids[row * 6 + expert] = 0;
+    }
+    return;
+  }
+  const float score = x3_gate_score(input[row * 512 + expert]);
+  float choice = score + bias[expert];
+  if (choice != choice) choice = -1e30f;
+  if (choice == 0.0f) choice = 0.0f;  // Both signs of zero tie on the lower ID.
+  const unsigned bits = __float_as_uint(choice);
+  const unsigned ordered = bits ^ (static_cast<int>(bits) < 0 ? 0xffffffffu : 0x80000000u);
+  using Key = unsigned long long;
+  using Sort = rocprim::warp_sort<Key, 64>;
+  Key key = (static_cast<Key>(ordered) << 9) | static_cast<Key>(511 - expert);
+  __shared__ float original_score[512];
+  __shared__ Key candidates[48];
+  original_score[expert] = score;
+  Sort().sort(key, rocprim::greater<Key>());
+  if (lane < 6) candidates[wave * 6 + lane] = key;
+  __syncthreads();
+  if (wave != 0) return;
+  key = lane < 48 ? candidates[lane] : 0;
+  Sort().sort(key, rocprim::greater<Key>());
+  const int winner = 511 - static_cast<int>(key & 511);
+  const float w = lane < 6 ? original_score[winner] : 0.0f;
+  const float w0 = __shfl(w, 0, 64), w1 = __shfl(w, 1, 64), w2 = __shfl(w, 2, 64);
+  const float w3 = __shfl(w, 3, 64), w4 = __shfl(w, 4, 64), w5 = __shfl(w, 5, 64);
+  if (lane < 6) {
+    const float sum = (((w0 + w1) + w2) + w3) + (w4 + w5);
+    weights[row * 6 + lane] = w / (normalize && sum > 0.0f ? sum : 1.0f) * scale;
+    ids[row * 6 + lane] = winner;
+  }
+}
+}  // namespace
+
+static std::vector<torch::Tensor> route_sqrtsoftplus_512(
+    torch::Tensor& input, torch::Tensor& bias, bool renormalize,
+    double routed_scaling_factor, bool apply_scale, torch::optional<torch::Tensor> valid,
+    bool int32_ids) {
+  TORCH_CHECK(input.is_cuda() && input.device() == bias.device() && input.dim() == 2 &&
+              input.size(1) == 512 && input.scalar_type() == at::kFloat && input.is_contiguous(),
+              "X3 routing expects contiguous FP32 logits shaped [tokens, 512] on HCU");
+  TORCH_CHECK(bias.dim() == 1 && bias.size(0) == 512 && bias.scalar_type() == at::kFloat &&
+              bias.is_contiguous(), "X3 routing expects 512 contiguous FP32 bias values");
+  if (valid) {
+    TORCH_CHECK(valid->device() == input.device() && valid->numel() == 1 &&
+                (valid->scalar_type() == at::kInt || valid->scalar_type() == at::kLong),
+                "expected one device-local int32/int64 padding count");
+  }
+  const c10::cuda::CUDAGuard guard(input.device());
+  static thread_local int checked_device = -1;
+  if (checked_device != input.get_device()) {
+    const auto* props = at::cuda::getDeviceProperties(input.get_device());
+    TORCH_CHECK(std::string(props->gcnArchName).substr(0, 6) == "gfx936" && props->warpSize == 64,
+                "X3 routing requires gfx936 wave64");
+    checked_device = input.get_device();
+  }
+  const auto rows = input.size(0);
+  TORCH_CHECK(rows <= std::numeric_limits<int>::max() / 512, "too many tokens for 512-expert routing");
+  auto weights = torch::empty({rows, 6}, input.options());
+  auto ids = torch::empty({rows, 6}, input.options().dtype(int32_ids ? at::kInt : at::kLong));
+  if (rows == 0) return {weights, ids};
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  const float scale = apply_scale ? static_cast<float>(routed_scaling_factor) : 1.0f;
+  const auto launch = [&](auto* out, const auto* count) {
+    x3_moe_fused_gate_sqrtsoftplus_top6<<<rows, 512, 0, stream>>>(
+        input.data_ptr<float>(), bias.data_ptr<float>(), weights.data_ptr<float>(), out, count,
+        renormalize, scale);
+  };
+  const auto launch_ids = [&](const auto* count) {
+    if (int32_ids) launch(ids.data_ptr<int32_t>(), count);
+    else launch(ids.data_ptr<int64_t>(), count);
+  };
+  if (valid && valid->scalar_type() == at::kLong) {
+    launch_ids(valid->data_ptr<int64_t>());
+  } else {
+    launch_ids(valid ? valid->data_ptr<int32_t>() : nullptr);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {weights, ids};
+}
+#endif
 
 }  // namespace native
 }  // namespace at

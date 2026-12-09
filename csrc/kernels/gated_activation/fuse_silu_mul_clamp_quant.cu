@@ -50,7 +50,7 @@ static inline __device__ int8_t swiglu_clamp_float_to_int8_rn(float x) {
 #endif
 }
 
-template <typename scalar_t, bool use_gelu>
+template <typename scalar_t, bool use_gelu, bool round_silu>
 __device__ __forceinline__ scalar_t swiglu_clamp_value(
     scalar_t gate, scalar_t up, float limit) {
   float gate_f = static_cast<float>(gate);
@@ -70,7 +70,7 @@ __device__ __forceinline__ scalar_t swiglu_clamp_value(
     value = value < -limit ? -limit : (value > limit ? limit : value);
     return static_cast<scalar_t>(value);
   }
-  // clamp(BF16) -> SiLU(BF16) -> multiply(BF16) -> dynamic INT8 quant.
+  // Preserve either a materialized SiLU or a single SiLU/multiply output rounding.
   gate_f = gate_f > limit ? limit : gate_f;
   up_f = up_f < -limit ? -limit : (up_f > limit ? limit : up_f);
   const scalar_t gate_clamped = static_cast<scalar_t>(gate_f);
@@ -82,9 +82,14 @@ __device__ __forceinline__ scalar_t swiglu_clamp_value(
 #else
   const float exp_value = __expf(-static_cast<float>(gate_clamped));
 #endif
-  const scalar_t activated = static_cast<scalar_t>(
-      static_cast<float>(gate_clamped) / (1.0f + exp_value));
-  return static_cast<scalar_t>(activated * up_clamped);
+  const float activated_fp32 =
+      static_cast<float>(gate_clamped) / (1.0f + exp_value);
+  if constexpr (round_silu) {
+    const scalar_t activated = static_cast<scalar_t>(activated_fp32);
+    return static_cast<scalar_t>(activated * up_clamped);
+  } else {
+    return static_cast<scalar_t>(activated_fp32 * static_cast<float>(up_clamped));
+  }
 }
 
 template <typename scalar_t, bool apply_smooth>
@@ -98,12 +103,105 @@ __device__ __forceinline__ scalar_t swiglu_apply_smooth(
   return value;
 }
 
+#ifdef USE_ROCM
+template <int kWavesPerRow>
+__global__ void swiglu_compact_rows(
+    const c10::BFloat16* __restrict__ input, int8_t* __restrict__ output,
+    float* __restrict__ scales, const int32_t* __restrict__ masked_m,
+    int experts, int capacity, float limit) {
+  using BF16 = c10::BFloat16;
+  constexpr int kHidden = 2304;
+  constexpr int kVec = 4;
+  constexpr int kWorkers = kWavesPerRow * 64;
+  constexpr int kChunks = (kHidden + kWorkers * kVec - 1) / (kWorkers * kVec);
+  struct alignas(8) InputVec {
+    BF16 v[kVec];
+  };
+  struct alignas(4) OutputVec {
+    int8_t v[kVec];
+  };
+
+  const int lane = threadIdx.x & 63;
+  const int wave = threadIdx.x / 64;
+  // Flatten the valid expert rows using one prefix sum per wave.
+  int prefix =
+      lane < experts ? ::max(0, ::min(masked_m[lane], capacity)) : 0;
+#pragma unroll
+  for (int delta = 1; delta < 64; delta *= 2) {
+    const int add = __shfl_up(prefix, delta, 64);
+    if (lane >= delta)
+      prefix += add;
+  }
+  const int total = __shfl(prefix, 63, 64);
+  const int rows_per_block = blockDim.x / kWorkers;
+  const int worker = threadIdx.x % kWorkers;
+  __shared__ float wave_max[2];
+  for (int task = blockIdx.x * rows_per_block + threadIdx.x / kWorkers;
+       task < total; task += gridDim.x * rows_per_block) {
+    const int expert = __popcll(__ballot(prefix <= task));
+    const int previous = __shfl(prefix, ::max(expert - 1, 0), 64);
+    // Keep the original expert-major layout for W2.
+    const int row = expert * capacity + task - (expert ? previous : 0);
+    const int64_t offset = static_cast<int64_t>(row) * kHidden;
+    BF16 values[kChunks][kVec];
+    float row_max = 0.0f;
+#pragma unroll
+    for (int chunk = 0; chunk < kChunks; ++chunk) {
+      const int col = (chunk * kWorkers + worker) * kVec;
+      if (col < kHidden) {
+        const auto g =
+            *reinterpret_cast<const InputVec*>(input + 2 * offset + col);
+        const auto u = *reinterpret_cast<const InputVec*>(
+            input + 2 * offset + kHidden + col);
+#pragma unroll
+        for (int j = 0; j < kVec; ++j) {
+          const auto v =
+              swiglu_clamp_value<BF16, false, true>(g.v[j], u.v[j], limit);
+          values[chunk][j] = v;
+          row_max = fmaxf(row_max, fabsf(static_cast<float>(v)));
+        }
+      }
+    }
+#pragma unroll
+    for (int delta = 32; delta > 0; delta /= 2)
+      row_max = fmaxf(row_max, __shfl_xor(row_max, delta, 64));
+    if constexpr (kWavesPerRow == 2) {
+      if (lane == 0)
+        wave_max[wave] = row_max;
+      __syncthreads();
+      row_max = fmaxf(wave_max[0], wave_max[1]);
+    }
+    row_max = fmaxf(row_max, 1.0e-10f);
+    if (worker == 0)
+      scales[row] = row_max / 127.0f;
+    const float inv_scale = 127.0f / row_max;
+#pragma unroll
+    for (int chunk = 0; chunk < kChunks; ++chunk) {
+      const int col = (chunk * kWorkers + worker) * kVec;
+      if (col < kHidden) {
+        OutputVec q;
+#pragma unroll
+        for (int j = 0; j < kVec; ++j)
+          q.v[j] = swiglu_clamp_float_to_int8_rn(
+              static_cast<float>(values[chunk][j]) * inv_scale);
+        *reinterpret_cast<OutputVec*>(output + offset + col) = q;
+      }
+    }
+    // Both waves must finish reading wave_max before either wave reuses it
+    // for the next grid-stride task. Keep this barrier inside the loop.
+    if constexpr (kWavesPerRow == 2)
+      __syncthreads();
+  }
+}
+#endif
+
 template <typename scalar_t,
           int vec,
           int block_size,
           bool ep,
           bool use_gelu,
-          bool apply_smooth>
+          bool apply_smooth,
+          bool round_silu>
 __global__ void swiglu_clamp_quant_kernel(
     const scalar_t* __restrict__ input,
     const float* __restrict__ smooth_scale,
@@ -158,7 +256,7 @@ __global__ void swiglu_clamp_quant_kernel(
 #pragma unroll
       for (int i = 0; i < vec; ++i) {
         activated[i] = swiglu_apply_smooth<scalar_t, apply_smooth>(
-            swiglu_clamp_value<scalar_t, use_gelu>(
+            swiglu_clamp_value<scalar_t, use_gelu, round_silu>(
                 gate_values[i], up_values[i], limit),
             smooth_scale,
             idx + i);
@@ -200,7 +298,8 @@ template <typename scalar_t,
           int block_size,
           bool ep,
           bool use_gelu,
-          bool apply_smooth>
+          bool apply_smooth,
+          bool round_silu>
 __global__ void swiglu_clamp_quant_scalar_kernel(
     const scalar_t* __restrict__ input,
     const float* __restrict__ smooth_scale,
@@ -241,7 +340,7 @@ __global__ void swiglu_clamp_quant_scalar_kernel(
     float row_max = 0.0f;
     for (int idx = threadIdx.x; idx < d; idx += blockDim.x) {
       const scalar_t value = swiglu_apply_smooth<scalar_t, apply_smooth>(
-          swiglu_clamp_value<scalar_t, use_gelu>(
+          swiglu_clamp_value<scalar_t, use_gelu, round_silu>(
               LIGHTOP_LDG(input + input_offset + idx),
               LIGHTOP_LDG(input + input_offset + d + idx),
               limit),
@@ -261,7 +360,7 @@ __global__ void swiglu_clamp_quant_scalar_kernel(
     const float inv_scale = 127.0f / row_absmax;
     for (int idx = threadIdx.x; idx < d; idx += blockDim.x) {
       const scalar_t value = swiglu_apply_smooth<scalar_t, apply_smooth>(
-          swiglu_clamp_value<scalar_t, use_gelu>(
+          swiglu_clamp_value<scalar_t, use_gelu, round_silu>(
               LIGHTOP_LDG(input + input_offset + idx),
               LIGHTOP_LDG(input + input_offset + d + idx),
               limit),
@@ -379,7 +478,7 @@ static bool prepare_gelu_bf16_table(cudaStream_t stream) {
 }
 #endif
 
-template <typename scalar_t, bool ep, bool use_gelu, bool apply_smooth>
+template <typename scalar_t, bool ep, bool use_gelu, bool apply_smooth, bool round_silu>
 void launch_swiglu_clamp_quant(
     const torch::Tensor& input,
     const float* smooth_scale,
@@ -407,7 +506,7 @@ void launch_swiglu_clamp_quant(
   }
 #endif
   if (d <= 512 && d % 2 == 0) {
-    swiglu_clamp_quant_kernel<scalar_t, 2, 256, ep, use_gelu, apply_smooth>
+    swiglu_clamp_quant_kernel<scalar_t, 2, 256, ep, use_gelu, apply_smooth, round_silu>
         <<<grid, 256, 0, stream>>>(
             input.data_ptr<scalar_t>(),
             smooth_scale,
@@ -418,7 +517,7 @@ void launch_swiglu_clamp_quant(
             tokens_per_expert,
             mask_m);
   } else if (d <= 1024 && d % 8 == 0) {
-    swiglu_clamp_quant_kernel<scalar_t, 8, 128, ep, use_gelu, apply_smooth>
+    swiglu_clamp_quant_kernel<scalar_t, 8, 128, ep, use_gelu, apply_smooth, round_silu>
         <<<grid, 128, 0, stream>>>(
             input.data_ptr<scalar_t>(),
             smooth_scale,
@@ -429,7 +528,7 @@ void launch_swiglu_clamp_quant(
             tokens_per_expert,
             mask_m);
   } else if (d <= 2048 && d % 8 == 0) {
-    swiglu_clamp_quant_kernel<scalar_t, 8, 256, ep, use_gelu, apply_smooth>
+    swiglu_clamp_quant_kernel<scalar_t, 8, 256, ep, use_gelu, apply_smooth, round_silu>
         <<<grid, 256, 0, stream>>>(
             input.data_ptr<scalar_t>(),
             smooth_scale,
@@ -440,7 +539,7 @@ void launch_swiglu_clamp_quant(
             tokens_per_expert,
             mask_m);
   } else if (d <= 4096 && d % 8 == 0) {
-    swiglu_clamp_quant_kernel<scalar_t, 8, 512, ep, use_gelu, apply_smooth>
+    swiglu_clamp_quant_kernel<scalar_t, 8, 512, ep, use_gelu, apply_smooth, round_silu>
         <<<grid, 512, 0, stream>>>(
             input.data_ptr<scalar_t>(),
             smooth_scale,
@@ -451,7 +550,7 @@ void launch_swiglu_clamp_quant(
             tokens_per_expert,
             mask_m);
   } else if (d <= 8192 && d % 8 == 0) {
-    swiglu_clamp_quant_kernel<scalar_t, 8, 1024, ep, use_gelu, apply_smooth>
+    swiglu_clamp_quant_kernel<scalar_t, 8, 1024, ep, use_gelu, apply_smooth, round_silu>
         <<<grid, 1024, 0, stream>>>(
             input.data_ptr<scalar_t>(),
             smooth_scale,
@@ -462,7 +561,7 @@ void launch_swiglu_clamp_quant(
             tokens_per_expert,
             mask_m);
   } else if (d <= 16384 && d % 16 == 0) {
-    swiglu_clamp_quant_kernel<scalar_t, 16, 1024, ep, use_gelu, apply_smooth>
+    swiglu_clamp_quant_kernel<scalar_t, 16, 1024, ep, use_gelu, apply_smooth, round_silu>
         <<<grid, 1024, 0, stream>>>(
             input.data_ptr<scalar_t>(),
             smooth_scale,
@@ -474,7 +573,7 @@ void launch_swiglu_clamp_quant(
             mask_m);
   } else {
     swiglu_clamp_quant_scalar_kernel<
-        scalar_t, 1024, ep, use_gelu, apply_smooth>
+        scalar_t, 1024, ep, use_gelu, apply_smooth, round_silu>
         <<<grid, 1024, 0, stream>>>(
             input.data_ptr<scalar_t>(),
             smooth_scale,
@@ -487,6 +586,7 @@ void launch_swiglu_clamp_quant(
   }
 }
 
+template <bool round_silu>
 static void fuse_silu_mul_clamp_quant_impl(
     torch::Tensor& input,
     torch::Tensor& output,
@@ -566,13 +666,53 @@ static void fuse_silu_mul_clamp_quant_impl(
       int64_t expected_blocks =
           expect_m >= 0 ? int64_t(expect_m) : tokens_per_expert;
 #ifdef USE_ROCM
-      // Provide parallel expert rows for routing imbalance while retaining
-      // the existing INT8 kernel and all row arithmetic.
+      // Local experts for 384-expert Verify and 128-expert Draft at
+      // EP8/EP16/EP32. All fit the compact kernel's 64-lane expert scan.
+      const bool verify_layout =
+          num_experts == 48 || num_experts == 24 || num_experts == 12;
+      const bool draft_layout =
+          num_experts == 16 || num_experts == 8 || num_experts == 4;
       if (input.scalar_type() == at::ScalarType::BFloat16 && d == 2304 &&
           !use_gelu && smooth_scale_ptr == nullptr &&
-          (num_experts == 16 || num_experts == 48) &&
-          std::strncmp(at::cuda::getDeviceProperties(input.get_device())->gcnArchName, "gfx936", 6) == 0) {
-        expected_blocks = std::max<int64_t>(expected_blocks, 16);
+          (verify_layout || draft_layout) &&
+          std::strncmp(
+              at::cuda::getDeviceProperties(input.get_device())->gcnArchName,
+              "gfx936", 6) == 0) {
+        // Bound the fast path by operator dimensions, not a single batch.
+        // Cover Decode through C256 and capacities produced by 128/256-row
+        // DeepEP buffers across EP8/EP16/EP32. Expected expert load is global;
+        // do not multiply its limit by EP size. Draft retains rounding headroom.
+        const int max_compact_expect_m = verify_layout ? 25 : 33;
+        const bool compact_shape =
+            (tokens_per_expert == 1024 || tokens_per_expert == 2048 ||
+             tokens_per_expert == 4096 || tokens_per_expert == 8192) &&
+            expect_m >= 1 && expect_m <= max_compact_expect_m;
+        if constexpr (round_silu) {
+          if (compact_shape) {
+            const at::cuda::OptionalCUDAGuard guard(device_of(input));
+            const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+            const bool two_waves = expect_m <= (verify_layout ? 3 : 6);
+            constexpr int blocks = 480;
+            const auto* in = input.data_ptr<c10::BFloat16>();
+            auto* out = output.data_ptr<int8_t>();
+            auto* scale = scales.data_ptr<float>();
+            const float limit_f = static_cast<float>(limit);
+            if (two_waves) {
+              swiglu_compact_rows<2><<<blocks, 128, 0, stream>>>(
+                  in, out, scale, mask_ptr, num_experts, tokens_per_expert,
+                  limit_f);
+            } else {
+              swiglu_compact_rows<1><<<blocks, 256, 0, stream>>>(
+                  in, out, scale, mask_ptr, num_experts, tokens_per_expert,
+                  limit_f);
+            }
+            return;
+          }
+        }
+        // Preserve the pre-compact launch grid for every non-target signature.
+        if (num_experts == 16 || num_experts == 48) {
+          expected_blocks = std::max<int64_t>(expected_blocks, 16);
+        }
       }
 #endif
       const int grid_y = static_cast<int>(std::max<int64_t>(
@@ -627,7 +767,7 @@ static void fuse_silu_mul_clamp_quant_impl(
   LIGHTOP_DISPATCH_FLOATING_TYPES(
       input.scalar_type(), "fuse_silu_mul_clamp_quant", [&] {
         if (use_ep && use_gelu && smooth_scale_ptr != nullptr) {
-          launch_swiglu_clamp_quant<scalar_t, true, true, true>(
+          launch_swiglu_clamp_quant<scalar_t, true, true, true, round_silu>(
               input,
               smooth_scale_ptr,
               output,
@@ -639,7 +779,7 @@ static void fuse_silu_mul_clamp_quant_impl(
               grid,
               stream);
         } else if (use_ep && use_gelu) {
-          launch_swiglu_clamp_quant<scalar_t, true, true, false>(
+          launch_swiglu_clamp_quant<scalar_t, true, true, false, round_silu>(
               input,
               smooth_scale_ptr,
               output,
@@ -651,7 +791,7 @@ static void fuse_silu_mul_clamp_quant_impl(
               grid,
               stream);
         } else if (use_ep && smooth_scale_ptr != nullptr) {
-          launch_swiglu_clamp_quant<scalar_t, true, false, true>(
+          launch_swiglu_clamp_quant<scalar_t, true, false, true, round_silu>(
               input,
               smooth_scale_ptr,
               output,
@@ -663,7 +803,7 @@ static void fuse_silu_mul_clamp_quant_impl(
               grid,
               stream);
         } else if (use_ep) {
-          launch_swiglu_clamp_quant<scalar_t, true, false, false>(
+          launch_swiglu_clamp_quant<scalar_t, true, false, false, round_silu>(
               input,
               smooth_scale_ptr,
               output,
@@ -675,7 +815,7 @@ static void fuse_silu_mul_clamp_quant_impl(
               grid,
               stream);
         } else if (use_gelu && smooth_scale_ptr != nullptr) {
-          launch_swiglu_clamp_quant<scalar_t, false, true, true>(
+          launch_swiglu_clamp_quant<scalar_t, false, true, true, round_silu>(
               input,
               smooth_scale_ptr,
               output,
@@ -687,7 +827,7 @@ static void fuse_silu_mul_clamp_quant_impl(
               grid,
               stream);
         } else if (use_gelu) {
-          launch_swiglu_clamp_quant<scalar_t, false, true, false>(
+          launch_swiglu_clamp_quant<scalar_t, false, true, false, round_silu>(
               input,
               smooth_scale_ptr,
               output,
@@ -699,7 +839,7 @@ static void fuse_silu_mul_clamp_quant_impl(
               grid,
               stream);
         } else if (smooth_scale_ptr != nullptr) {
-          launch_swiglu_clamp_quant<scalar_t, false, false, true>(
+          launch_swiglu_clamp_quant<scalar_t, false, false, true, round_silu>(
               input,
               smooth_scale_ptr,
               output,
@@ -711,7 +851,7 @@ static void fuse_silu_mul_clamp_quant_impl(
               grid,
               stream);
         } else {
-          launch_swiglu_clamp_quant<scalar_t, false, false, false>(
+          launch_swiglu_clamp_quant<scalar_t, false, false, false, round_silu>(
               input,
               smooth_scale_ptr,
               output,
@@ -733,12 +873,18 @@ void fuse_silu_mul_clamp_quant(torch::Tensor& input,
                                bool use_gelu,
                                const c10::optional<torch::Tensor>& smooth_scale,
                                const c10::optional<torch::Tensor>& num_local_tokens_tensor,
-                               int expect_m) {
+                               int expect_m,
+                               bool round_silu) {
   const torch::Tensor* mask = num_local_tokens_tensor.has_value()
                                   ? &num_local_tokens_tensor.value()
                                   : nullptr;
-  fuse_silu_mul_clamp_quant_impl(
-      input, output, scales, limit, mask, expect_m, false, use_gelu, smooth_scale);
+  if (round_silu) {
+    fuse_silu_mul_clamp_quant_impl<true>(
+        input, output, scales, limit, mask, expect_m, false, use_gelu, smooth_scale);
+  } else {
+    fuse_silu_mul_clamp_quant_impl<false>(
+        input, output, scales, limit, mask, expect_m, false, use_gelu, smooth_scale);
+  }
 }
 
 void fuse_silu_mul_clamp_quant_ep(torch::Tensor& input,
@@ -748,17 +894,15 @@ void fuse_silu_mul_clamp_quant_ep(torch::Tensor& input,
                                   const torch::Tensor& mask_m,
                                   int expect_m,
                                   bool use_gelu,
-                                  const c10::optional<torch::Tensor>& smooth_scale) {
-  fuse_silu_mul_clamp_quant_impl(
-      input,
-      output,
-      scales,
-      limit,
-      &mask_m,
-      expect_m,
-      true,
-      use_gelu,
-      smooth_scale);
+                                  const c10::optional<torch::Tensor>& smooth_scale,
+                                  bool round_silu) {
+  if (round_silu) {
+    fuse_silu_mul_clamp_quant_impl<true>(
+        input, output, scales, limit, &mask_m, expect_m, true, use_gelu, smooth_scale);
+  } else {
+    fuse_silu_mul_clamp_quant_impl<false>(
+        input, output, scales, limit, &mask_m, expect_m, true, use_gelu, smooth_scale);
+  }
 }
 
 }  // namespace native

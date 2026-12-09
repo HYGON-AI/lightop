@@ -67,6 +67,7 @@ def fast_topk_transform_fused(
     topk: int,
     row_starts: Optional[torch.Tensor] = None,
     parallel_candidates: bool = False,
+    long_parallel_candidates: bool = False,
 ) -> torch.Tensor:
     """
     Get the topk indices of the score tensor and then transform the topk indices
@@ -92,6 +93,10 @@ def fast_topk_transform_fused(
         parallel_candidates: Use bounded parallel candidate compaction for supported
             paged geometry. Underfilled or overflowing candidates fall back to exact
             full-row selection; unsupported geometry retains the original path.
+        long_parallel_candidates: Opt into parallel Top2048 selection for 18-row
+            paged graph buffers with long context. Score pitch may include speculative
+            headroom; unsupported geometry uses the original path. Full FP32 scans
+            certify candidates and underfill/overflow use exact selection.
     Returns:
         The topk indices tensor of shape (B, topk)
     """
@@ -101,9 +106,10 @@ def fast_topk_transform_fused(
     assert score.dim() == 2
     src_page_table = page_table_size_1
     dst_page_table = score.new_empty((score.shape[0], topk), dtype=torch.int32)
+    extra_args = {"long_parallel_candidates": True} if long_parallel_candidates else {}
     op.fast_topk_transform_interface(
         score, lengths, dst_page_table, src_page_table, cu_seqlens_q, row_starts,
-        parallel_candidates
+        parallel_candidates, **extra_args
     )
     return dst_page_table
 
@@ -152,7 +158,7 @@ def topk_transform_ragged_v2(
     out_indices: torch.Tensor,
     row_starts: Optional[torch.Tensor] = None,
 ) -> None:
-    """Fuse exact wave64 HIP ragged Top512/1024/2048 and index remapping.
+    """Fuse exact wave64 HIP ragged Top256/512/1024/2048 and index remapping.
 
     Select from each row's ``[start:start + seq_lens[row]]`` window, then
     write window-local indices plus ``out_offsets[row]`` into the preallocated
@@ -223,7 +229,20 @@ def fast_kpool_topk_transform_fused(
     out_rows: Optional[int] = None,
     page_table_row_index: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Fuse pooled TopK, token expansion, index mapping, and tail append."""
+    """Fuse deterministic pooled TopK, token expansion, mapping, and tail append.
+
+    History groups are ordered by descending ordered-FP32 score key, then by
+    ascending window-local group ID for equal keys. Boundary ties also choose
+    the smaller group IDs. Each selected group expands in token order; tail
+    tokens follow the history and unused output slots remain -1. The ordering
+    is fixed before page-table/offset mapping, so physical allocation does not
+    affect it. Selection and ordering stay in the same current-stream kernel
+    for pool sizes 4 and 16, including short rows and Graph replay.
+
+    Signed zeros and NaN payloads retain the selector's ordered-FP32-bit
+    semantics. This defines a stable tie rule; it does not promise the same
+    tie order as torch.topk, whose tied indices are not generally stable.
+    """
     if pool_size not in (4, 16) or topk != 2048:
         raise ValueError(
             "fast_kpool_topk_transform_fused requires pool_size=4 or 16 "

@@ -330,3 +330,124 @@ def test_grouped_mqa_valid_prefix_compact_topk():
             q, kv, weights, lengths, table, width, group_size=3)
         assert torch.equal(actual[:, :n].contiguous().view(torch.uint8),
                            expected[:, :n].contiguous().view(torch.uint8))
+
+
+@pytest.mark.parametrize("kind", ["dense", "zero", "special", "overflow", "underfill"])
+def test_long_paged_top2048_exact_candidates(kind):
+    width, page_width, n = 1048704, 1048657, 870500
+    scores = values("special" if kind == "special" else "dense", width).cuda()
+    scores = scores.unsqueeze(0).expand(18, -1).contiguous()
+    lengths = torch.tensor([n+i % 9 for i in range(9)] +
+                           [0, 1, 2047, 2048, 2049, 32767, 131072, 131073, 262273],
+                           dtype=torch.int32, device="cuda")
+    if kind == "zero":
+        scores.zero_()
+    elif kind in ("overflow", "underfill"):
+        scores.fill_(1 if kind == "overflow" else 0)
+        for row in range(9):
+            ids = torch.arange(32768, device="cuda", dtype=torch.int64)
+            ids = ids * (n+row) // 32768
+            scores[row, ids] = 0 if kind == "overflow" else 100
+    pages = (torch.arange(page_width, device="cuda", dtype=torch.int32) * 3 + 17)
+    pages = pages.unsqueeze(0).expand(18, -1).contiguous()
+    cu = torch.arange(19, device="cuda", dtype=torch.int32)
+    expected = reference(scores.cpu(), lengths.cpu(), pages.cpu(), cu.cpu())
+    default = fast_topk_transform_fused(scores, lengths, pages, cu, K)
+    actual = fast_topk_transform_fused(
+        scores, lengths, pages, cu, K, long_parallel_candidates=True)
+    assert_unordered(default, expected)
+    assert_unordered(actual, expected)
+
+
+def test_long_paged_top2048_graph_updates():
+    width, page_width = 1048704, 1048657
+    scores = torch.randn((18, width), device="cuda")
+    lengths = torch.full((18,), 870500, device="cuda", dtype=torch.int32)
+    page_ids = torch.arange(page_width, device="cuda", dtype=torch.int32)
+    pages = page_ids.unsqueeze(0).expand(18, -1).contiguous()
+    cu = torch.arange(19, device="cuda", dtype=torch.int32)
+    fast_topk_transform_fused(scores, lengths, pages, cu, K,
+                              long_parallel_candidates=True)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = fast_topk_transform_fused(
+            scores, lengths, pages, cu, K, long_parallel_candidates=True)
+    for update, n in enumerate((65536, 262144, 870500, 1048576, 1048584)):
+        scores.normal_()
+        lengths[:9].fill_(n)
+        lengths[9:].zero_()
+        pages.copy_((page_ids * 7 + update).unsqueeze(0).expand(18, -1))
+        graph.replay()
+        expected = fast_topk_transform_fused(scores, lengths, pages, cu, K)
+        assert_unordered(actual, expected)
+
+
+def test_long_paged_top2048_unsupported_geometry_retains_default():
+    args, expected = inputs("special", 8192, rows=6)
+    scores, lengths, pages, cu, starts = args
+    actual = fast_topk_transform_fused(scores, lengths, pages, cu, K, starts,
+                                      long_parallel_candidates=True)
+    assert_unordered(actual, expected)
+
+
+@pytest.mark.parametrize("k", [256, 512])
+def test_ragged_v2_lengths_offsets_and_ties(k):
+    from lightop.fuse_topk_transform import topk_transform_ragged_v2
+
+    rows, width = 5, 2048
+    scores = torch.randint(-8, 9, (rows, width + 32), device="cuda").float()[:, :width]
+    lengths = torch.tensor([0, 1, k - 1, k + 1, 1537], dtype=torch.int32, device="cuda")
+    starts = torch.tensor([1, 2, 5, 0, 17], dtype=torch.int32, device="cuda")
+    offsets = torch.arange(rows, dtype=torch.int32, device="cuda") * width
+    output = torch.empty((rows, k), dtype=torch.int32, device="cuda")
+    topk_transform_ragged_v2(scores, lengths, out_offsets=offsets, out_indices=output, row_starts=starts)
+    for row, (start, length) in enumerate(zip(starts.tolist(), lengths.tolist())):
+        ids = scores[row, start:start + length].argsort(descending=True, stable=True)[:k].int()
+        expected = torch.full_like(output[row], -1)
+        expected[:ids.numel()] = ids + offsets[row]
+        assert torch.equal(output[row].sort().values, expected.sort().values)
+
+
+@pytest.mark.parametrize("width", [0, 193, 8192, 16384])
+@pytest.mark.parametrize("sort_indices", [False, True])
+def test_adaptive_top256_logical_ids(width, sort_indices):
+    from lightop.attention import adaptive_top256_logical_ids
+    from lightop.fuse_topk_transform import topk_transform_ragged_v2
+
+    torch.manual_seed(2911)
+    rows = 32
+    backing = torch.empty(rows, width + 8, device="cuda", dtype=torch.float32)
+    scores = backing[:, :width]
+    lengths = torch.randint(width + 1, (rows,), device="cuda", dtype=torch.int32)
+    lengths[:5] = torch.tensor([0, 1, 255, 256, 257], device="cuda").clamp_max(width)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = adaptive_top256_logical_ids(scores, lengths, sort_indices=sort_indices)
+    assert actual.dtype == torch.int64
+    for update in range(4):
+        scores.normal_()
+        if update == 1:
+            scores.round_()
+            scores[:, ::5] = -0.0
+        if update == 2:
+            scores.fill_(-torch.inf)
+            scores[:, ::11] = torch.inf
+            scores[:, 1::13] = torch.nan
+        if update == 3:
+            scores.zero_()
+        padded = torch.nn.functional.pad(torch.where(scores == 0, 0., scores),
+                                         (256, 0), value=-torch.inf)
+        picked = lengths.new_empty((rows, 256))
+        topk_transform_ragged_v2(padded, lengths + 256, out_offsets=torch.zeros_like(lengths),
+                                 out_indices=picked)
+        expected = (picked.long() - 256).clamp_min_(-1)
+        graph.replay()
+        if sort_indices:
+            assert torch.equal(actual, expected.sort(dim=1).values)
+        else:
+            assert_unordered(actual, expected)
+    if width:
+        lengths.fill_(width + 1)
+        graph.replay()
+        assert torch.all(actual == -1)
