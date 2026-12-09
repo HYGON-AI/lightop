@@ -37,7 +37,15 @@ def engram_gather_owned_fp8(ids, weight_address, scale_address, row_start, row_e
     return op.engram_gather_owned_fp8(ids, weight_address, scale_address, row_start, row_end)
 
 # These native helpers operate on local embeddings or preallocated tensors.
-for _name in ("engram_gated_residual", "engram_check_columns", "engram_unpack_columns"):
+for _name in ("engram_gated_residual", "engram_gated_residual_combine", "engram_check_columns", "engram_unpack_columns"):
     if hasattr(op, _name):
         globals()[_name] = getattr(op, _name)
         __all__.append(_name)
+
+if "engram_gated_residual_combine" not in globals():
+    try:
+        from ._x3_engram_mhc import engram_gated_residual_combine
+    except ImportError:
+        pass
+    else:
+        __all__.append("engram_gated_residual_combine")
