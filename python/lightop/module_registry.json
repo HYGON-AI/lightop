@@ -158,6 +158,7 @@
             "./csrc/kernels/gated_activation/*.cu",
             "./csrc/kernels/activation_elementwise.cu",
             "./csrc/kernels/activation_kernels_opt.cu",
+            "./csrc/kernels/log_opt.cu",
             "./csrc/kernels/relu2.cu",
             "./csrc/kernels/bias_swiglu.cu",
             "./csrc/kernels/fuse_bias_gelu.cu",

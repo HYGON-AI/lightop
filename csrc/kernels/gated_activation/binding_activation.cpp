@@ -39,6 +39,14 @@ void silu_and_mul_opt(torch::Tensor& out, torch::Tensor& input);
 void gelu_and_mul_opt(torch::Tensor& out, torch::Tensor& input);
 void gelu_tanh_and_mul_opt(torch::Tensor& out, torch::Tensor& input);
 void relu2_opt(torch::Tensor& out, torch::Tensor& input);
+// Elementwise activations: gelu/silu reuse the functors in
+// kernels/activation_kernels_opt.cu; log is a natural-log operator.
+Tensor gelu_opt(const Tensor& input, c10::string_view approximate);
+Tensor gelu_opt_out(const Tensor& input, Tensor& output, c10::string_view approximate);
+Tensor silu_opt(const Tensor& input);
+Tensor silu_opt_out(const Tensor& input, Tensor& output);
+Tensor log_opt(const Tensor& input);
+Tensor log_opt_out(const Tensor& input, Tensor& output);
 Tensor activation_silu(const Tensor& input, const std::optional<Tensor>& out);
 Tensor activation_gelu(const Tensor& input, c10::string_view approximate, const std::optional<Tensor>& out);
 
@@ -135,6 +143,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("gelu_and_mul_opt", &at::native::gelu_and_mul_opt, "gelu_and_mul_opt");
   m.def("gelu_tanh_and_mul_opt", &at::native::gelu_tanh_and_mul_opt, "gelu_tanh_and_mul_opt");
   m.def("relu2_opt", &at::native::relu2_opt, "relu2_opt");
+  m.def("gelu_opt", &at::native::gelu_opt, "gelu_opt", py::arg("input"), py::arg("approximate") = "none");
+  m.def("gelu_opt_out", &at::native::gelu_opt_out, "gelu_opt_out",
+        py::arg("input"), py::arg("output"), py::arg("approximate") = "none");
+  m.def("silu_opt", &at::native::silu_opt, "silu_opt");
+  m.def("silu_opt_out", &at::native::silu_opt_out, "silu_opt_out");
+  m.def("log_opt", &at::native::log_opt, "log_opt");
+  m.def("log_opt_out", &at::native::log_opt_out, "log_opt_out");
   m.def("activation_silu", &at::native::activation_silu, "Elementwise SiLU");
   m.def("activation_gelu", &at::native::activation_gelu, "Elementwise GELU");
 

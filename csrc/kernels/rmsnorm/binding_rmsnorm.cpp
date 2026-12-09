@@ -226,6 +226,18 @@ std::vector<torch::Tensor> minimax_qk_norm_rope_fp8_cache(
 Tensor x3_kv_norm_rope(const Tensor& kv, const Tensor& weight, const Tensor& freqs,
                        const Tensor& positions, double epsilon);
 
+std::vector<torch::Tensor> add_rms_norm_dynamic_quant(
+    torch::Tensor& hidden_states,
+    torch::Tensor& norm_weight,
+    torch::Tensor& smooth_scale,
+    torch::Tensor& residual,
+    torch::Tensor& quant_tokens,
+    torch::Tensor& per_token_scale,
+    torch::Tensor& after_res,
+    torch::Tensor& after_norm,
+    int64_t output_mode,
+    double eps);
+
 }  // namespace at::native
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -236,6 +248,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("rmsnorm_forward_autograd", &at::native::rmsnorm_forward_autograd, "rmsnorm forward autograd");
 
   m.def("rmsnorm_forward", &at::native::rmsnorm_forward, "rmsnorm forward");
+
+  m.def("add_rms_norm_dynamic_quant", &at::native::add_rms_norm_dynamic_quant, "add_rms_norm_dynamic_quant",
+        py::arg("hidden_states"),
+        py::arg("norm_weight"),
+        py::arg("smooth_scale"),
+        py::arg("residual"),
+        py::arg("quant_tokens"),
+        py::arg("per_token_scale"),
+        py::arg("after_res"),
+        py::arg("after_norm"),
+        py::arg("output_mode") = 0,
+        py::arg("eps") = 1e-5);
 
   m.def("rmsnorm_backward", &at::native::rmsnorm_backward, "rmsnorm backward");
 
