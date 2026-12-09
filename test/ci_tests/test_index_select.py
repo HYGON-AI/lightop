@@ -2,6 +2,7 @@
 """Accuracy: lightop.index_select vs torch.index_select."""
 from __future__ import annotations
 
+import pytest
 import torch
 from lightop import index_select, index_select_out
 
@@ -57,5 +58,4 @@ def test_index_select_invalid_row_does_not_skip_valid_rows() -> None:
 
 
 if __name__ == "__main__":
-    test_index_select()
-    print("All index_select checks passed.")
+    raise SystemExit(pytest.main([__file__, "-q"]))

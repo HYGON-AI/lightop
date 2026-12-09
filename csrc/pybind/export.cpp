@@ -728,6 +728,9 @@ Tensor index_select_opt(const Tensor& src, int64_t dim, const Tensor& index);
 Tensor index_select_opt_out(const Tensor& src, int64_t dim, const Tensor& index, Tensor& out);
 Tensor index_add_opt(const Tensor& dst, int64_t dim, const Tensor& index, const Tensor& src, bool assume_unique);
 Tensor index_add_opt_out(Tensor& dst, int64_t dim, const Tensor& index, const Tensor& src, bool assume_unique);
+Tensor embedding_opt(Tensor& dst, Tensor& index, Tensor& weight);
+Tensor gather_opt(Tensor& dst, Tensor& index, Tensor& src, bool special);
+Tensor scatter_opt(Tensor& dst, Tensor& index, Tensor& src, bool special);
 // Elementwise activations: gelu/silu reuse the functors in
 // kernels/activation_kernels_opt.cu; log is a new natural-log operator.
 Tensor gelu_opt(const Tensor& input, c10::string_view approximate);
@@ -1839,6 +1842,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("context_lens"), py::arg("block_table"),
         py::arg("max_context_len"), py::arg("persistent_ctas"),
         py::arg("waves"), py::arg("tiles"), py::arg("rows_per_request"));
+  m.def("paged_mqa_logits_grouped_int8_fused_tail",
+        &lightop::deep_gemm::paged_mqa_logits_grouped_int8_fused_tail,
+        "Request-grouped INT8 MQA with fused suffix initialization",
+        py::arg("q"), py::arg("kv"), py::arg("weights"),
+        py::arg("context_lens"), py::arg("block_table"),
+        py::arg("max_context_len"), py::arg("persistent_ctas"),
+        py::arg("waves"), py::arg("tiles"), py::arg("rows_per_request"));
   m.def("_indexer_logits_paged_int8", &lightop::deep_gemm::indexer_logits_paged_int8,
         py::arg("q"), py::arg("cache"), py::arg("weights"), py::arg("context_lens"),
         py::arg("block_table"), py::arg("max_context_len"), py::arg("table_block_size") = 64,
@@ -2080,6 +2090,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("index_add_opt_out", &at::native::index_add_opt_out, "index_add_opt_out",
         py::arg("dst"), py::arg("dim"), py::arg("index"), py::arg("src"),
         py::arg("assume_unique") = false);
+  m.def("embedding_opt", &at::native::embedding_opt, "embedding_opt");
+  m.def("gather_opt", &at::native::gather_opt, "gather_opt",
+        py::arg("dst"), py::arg("index"), py::arg("src"), py::arg("special") = false);
+  m.def("scatter_opt", &at::native::scatter_opt, "scatter_opt",
+        py::arg("dst"), py::arg("index"), py::arg("src"), py::arg("special") = false);
   m.def("gelu_opt", &at::native::gelu_opt, "gelu_opt", py::arg("input"), py::arg("approximate") = "none");
   m.def("gelu_opt_out", &at::native::gelu_opt_out, "gelu_opt_out",
         py::arg("input"), py::arg("output"), py::arg("approximate") = "none");

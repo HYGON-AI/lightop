@@ -2,6 +2,7 @@
 """Accuracy: lightop.reduce_min vs torch.min(dim=-1)."""
 from __future__ import annotations
 
+import pytest
 import torch
 from lightop import reduce_min
 
@@ -55,5 +56,4 @@ def test_reduce_min_nan_propagation() -> None:
 
 
 if __name__ == "__main__":
-    test_reduce_min()
-    print("All reduce_min checks passed.")
+    raise SystemExit(pytest.main([__file__, "-q"]))

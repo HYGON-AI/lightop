@@ -2,6 +2,7 @@
 """Accuracy: lightop.reduce_max vs torch.max(dim=-1)."""
 from __future__ import annotations
 
+import pytest
 import torch
 from lightop import reduce_max
 
@@ -56,5 +57,4 @@ def test_reduce_max_nan_propagation() -> None:
 
 
 if __name__ == "__main__":
-    test_reduce_max()
-    print("All reduce_max checks passed.")
+    raise SystemExit(pytest.main([__file__, "-q"]))

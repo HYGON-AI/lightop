@@ -91,5 +91,4 @@ def test_index_add_probe_rejects_oob_index() -> None:
 
 
 if __name__ == "__main__":
-    test_index_add()
-    print("All index_add checks passed.")
+    raise SystemExit(pytest.main([__file__, "-q"]))

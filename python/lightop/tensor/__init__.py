@@ -7,11 +7,13 @@ from ..batch_linear_assignment import batch_linear_assignment
 from ..ds_cat import ds_cat
 from ..fill_zeros import fill_zeros
 from ..reduce import mean, sum
-from .row_read import embedding, gather_rows
+from .row_read import gather_rows
 from .index_add import index_add_
 from .indexing import scatter_rows
 from .elementwise import log
 from ..ops_basic import (
+    embedding,
+    gather,
     index_add,
     index_add_out,
     index_select,
@@ -20,6 +22,7 @@ from ..ops_basic import (
     reduce_max_out,
     reduce_min,
     reduce_min_out,
+    scatter,
 )
 from .. import op as lightop_native
 
@@ -30,6 +33,7 @@ __all__ = [
     "ds_cat",
     "embedding",
     "fill_zeros",
+    "gather",
     "gather_rows",
     "index_add",
     "index_add_",
@@ -43,6 +47,7 @@ __all__ = [
     "reduce_min",
     "reduce_min_out",
     "reshape_to_float",
+    "scatter",
     "scatter_rows",
     "sum",
 ]
