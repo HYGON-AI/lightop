@@ -721,8 +721,3 @@ void adaptive_topk_kernel(const float* scores, int64_t score_stride, int width,
 }
 } // namespace native
 } // namespace at
-
-namespace at::native {
-void launch_paged_sample_proposal(const float*, const int*, int, uint32_t*, int*, int*, uint32_t*, int*, int, hipStream_t);
-void launch_paged_candidate_topk(const float*, int64_t, int, const int*, const float*, const int*, const int*, const int*, const int*, int64_t, int, const int*, int*, int*, int*, int, hipStream_t);
-}

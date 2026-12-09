@@ -130,8 +130,18 @@ int initGemmbias(void) {
   if (initState) return 0;
   
   Dl_info dl_info;
-  dladdr((void*)initGemmbias, &dl_info);
-  char * modulePath = dirname((char*)dl_info.dli_fname);
+  if (!dladdr((void*)initGemmbias, &dl_info) || !dl_info.dli_fname) {
+    printf("ERROR, dladdr failed for initGemmbias\n");
+    return -1;
+  }
+  std::string so_path(dl_info.dli_fname);
+  size_t slash = so_path.find_last_of('/');
+  std::string pkg_root = (slash == std::string::npos) ? "." : so_path.substr(0, slash);
+  if (pkg_root.size() >= 5 && pkg_root.compare(pkg_root.size() - 5, 5, "/_ext") == 0) {
+    pkg_root.erase(pkg_root.size() - 5);
+  } else if (pkg_root == "_ext") {
+    pkg_root = ".";
+  }
 
   void* tmp;
   void** cast;
@@ -147,7 +157,7 @@ int initGemmbias(void) {
 
   char dllpath[1024];
   memset(dllpath, 0x0, sizeof dllpath);
-  sprintf(dllpath, "%s/lib/libhytsf.so", modulePath);
+  snprintf(dllpath, sizeof(dllpath), "%s/lib/libhytsf.so", pkg_root.c_str());
   void * fHandle = dlopen(dllpath, RTLD_LAZY);
   if(!fHandle){
     printf("ERROR, Message(%s).", dlerror());
@@ -163,7 +173,7 @@ int initGemmbias(void) {
 
   
   memset(dllpath, 0x0, sizeof dllpath);
-  sprintf(dllpath, "%s/lib/libhytsb.so", modulePath);
+  snprintf(dllpath, sizeof(dllpath), "%s/lib/libhytsb.so", pkg_root.c_str());
   void * bHandle = dlopen(dllpath, RTLD_LAZY);
   if(!bHandle){
     printf("ERROR, Message(%s).", dlerror());

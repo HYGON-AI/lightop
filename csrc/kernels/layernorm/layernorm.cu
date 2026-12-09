@@ -15,15 +15,8 @@
   #include <hipcub/hipcub.hpp>
 #endif
 
-int get_layernorm_blocksize(int cols)
-{
-  int blocksize;
-  if(cols>256)blocksize=512;
-  else if(cols>128)blocksize=256;
-  else if(cols>64)blocksize=128;
-  else blocksize=64;
-  return blocksize;
-}
+// get_layernorm_blocksize() lives in layernorm.h as an inline definition so the
+// layernorm, rmsnorm and fused-activation kernels share one copy.
 
 namespace at{
 namespace native{

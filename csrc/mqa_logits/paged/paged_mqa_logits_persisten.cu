@@ -12,6 +12,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
@@ -1314,6 +1315,161 @@ torch::Tensor paged_mqa_logits_persisten(
         group_size);
 }
 
+namespace {
+
+__global__ __launch_bounds__(1024) void paged_mqa_sample_proposal(
+    const float* samples, const int* lengths, int width, uint32_t* pivots,
+    int* counts, int* flags, uint32_t* candidate_keys, int* candidate_ids) {
+    using namespace at::native::adaptive_topk_detail;
+    const int row = blockIdx.x, tid = threadIdx.x, n = lengths[row];
+    if (tid == 0) {
+        counts[row] = 0;
+        pivots[row] = UINT_MAX;
+        flags[row] = n <= 262144 || n > 1048576 || n > width ? 2 : 0;
+    }
+    if (n <= 262144 || n > 1048576 || n > width) return;
+    constexpr int sampled = 8192, valid_samples = 8192;
+    uint32_t keys[8];
+    for (int j = 0; j < 8; ++j) {
+        keys[j] = tid * 8 + j < sampled ? key(samples[row * 8192 + tid * 8 + j]) : key(-INFINITY);
+    }
+    __shared__ Shared<2048> shared;
+    const int rank = ::min(sampled, ::max(1, int((int64_t(4096) * valid_samples + n - 1) / n)));
+    sample_select(keys, rank, shared);
+    if (tid == 0) pivots[row] = shared.pivot;
+}
+
+__device__ void paged_repair_candidate_ties(
+    const float* scores, const int* ids, int n,
+    at::native::adaptive_topk_detail::Shared<2048>& s) {
+    namespace topk = at::native::adaptive_topk_detail;
+    using U32Reduce = hipcub::BlockReduce<uint32_t, 1024>;
+    __shared__ U32Reduce::TempStorage temporary;
+    const int tid = threadIdx.x;
+    uint32_t minimum = 0xffffffffu;
+    for (int j = 0; j < 2; ++j) minimum = ::min(minimum, topk::key(scores[s.selected[tid * 2 + j]]));
+    const uint32_t boundary = U32Reduce(temporary).Reduce(minimum, hipcub::Min());
+    if (tid == 0) s.pivot = boundary;
+    __syncthreads();
+    const uint32_t pivot = s.pivot;
+    topk::Counts local{0, 0, 0};
+    for (int at = tid; at < n; at += 1024) {
+        const uint32_t key = topk::key(scores[at]);
+        local.positive += key > pivot;
+        local.zero += key == pivot;
+    }
+    const auto all = topk::CountReduce(s.temp.counts).Reduce(local, topk::AddCounts{});
+    if (tid == 0) {
+        s.rank = 2048 - all.positive;
+        s.active = all.zero;
+        s.prefix = 0;
+        s.mask = 0;
+    }
+    __syncthreads();
+    if (s.active <= s.rank) return;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (tid < 256) s.hist[tid] = 0;
+        __syncthreads();
+        const uint32_t prefix = s.prefix, mask = s.mask;
+        for (int base = 0; base < n; base += 1024) {
+            const int at = base + tid;
+            const uint32_t key = at < n ? ~uint32_t(ids[at]) : 0;
+            const bool valid = at < n && topk::key(scores[at]) == pivot && (key & mask) == prefix;
+            topk::histogram_add(s.hist, valid, (key >> shift) & 255);
+        }
+        __syncthreads();
+        int cumulative = 0, total = 0;
+        const int count = tid < 256 ? s.hist[tid] : 0;
+        topk::Scan(s.temp.scan).InclusiveSum(count, cumulative, total);
+        __syncthreads();
+        const int above = total - cumulative;
+        if (tid < 256 && above < s.rank && above + count >= s.rank) {
+            s.active = count;
+            s.hist[0] = s.rank - above;
+            s.hist[1] = tid;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            s.rank = s.hist[0];
+            s.prefix |= uint32_t(s.hist[1]) << shift;
+            s.mask |= 0xffu << shift;
+        }
+        __syncthreads();
+        if (s.active == s.rank) break;
+    }
+    const uint32_t min_id_key = s.prefix;
+    __syncthreads();
+    if (tid == 0) s.emitted = 0;
+    __syncthreads();
+    for (int base = 0; base < n; base += 1024) {
+        const int at = base + tid;
+        const uint32_t key = at < n ? topk::key(scores[at]) : 0;
+        const bool keep = at < n && (key > pivot || (key == pivot && ~uint32_t(ids[at]) >= min_id_key));
+        const int dest = topk::reserve_wave(keep, &s.emitted);
+        if (keep && dest < 2048) s.selected[dest] = at;
+    }
+    __syncthreads();
+}
+
+__global__ __launch_bounds__(1024) void paged_wide_candidate_topk(
+    const float* scores, int64_t stride, int width, const int* lengths,
+    const float* candidates, const int* ids, const int* counts, const int* flags,
+    const int* pages, int64_t page_stride, int page_width, const int* cu, int batches,
+    int* raw, int* mapped, int* stats) {
+    using namespace at::native::adaptive_topk_detail;
+    const int row = blockIdx.x, tid = threadIdx.x, n = lengths[row], count = counts[row];
+    __shared__ Shared<2048> s;
+    if (n < 0 || n > width) {
+        for (int i = tid; i < 2048; i += 1024) {
+            raw[row * 2048 + i] = -1;
+            mapped[row * 2048 + i] = -1;
+        }
+        if (tid == 0) stats[row * 4] = -1;
+        return;
+    }
+    const bool candidate = n > 262144 && n <= 1048576 && flags[row] == 0 && count >= 2048 && count <= 16384;
+    const float* input = candidate ? candidates + int64_t(row) * 16384 : scores + int64_t(row) * stride;
+    if (candidate) {
+        coarse_select(input, count, s);
+        paged_repair_candidate_ties(input, ids + int64_t(row) * 16384, count, s);
+    } else if (n > 2048) {
+        coarse_select(input, n, s);
+    } else {
+        for (int i = tid; i < 2048; i += 1024) s.selected[i] = i < n ? i : INT_MAX;
+        __syncthreads();
+    }
+    if (tid == 0) {
+        int low = 0, high = batches;
+        while (low < high) {
+            const int mid = (low + high) / 2;
+            if (cu[mid + 1] <= row) low = mid + 1;
+            else high = mid;
+        }
+        s.eq_used = low;
+        if (stats) {
+            stats[row * 4] = candidate ? 3 : n <= 2048 ? 1 : 6;
+            stats[row * 4 + 1] = count;
+            stats[row * 4 + 2] = 0;
+            stats[row * 4 + 3] = n;
+        }
+    }
+    __syncthreads();
+    const int batch = s.eq_used;
+    for (int i = tid; i < 2048; i += 1024) {
+        const int selected = s.selected[i];
+        const int id = candidate ? ids[int64_t(row) * 16384 + selected] : selected;
+        const bool valid = id >= 0 && id < n;
+        raw[row * 2048 + i] = valid ? id : -1;
+        int result = -1;
+        if (valid && batch < batches && uint32_t(id) < uint32_t(page_width)) {
+            result = pages[int64_t(batch) * page_stride + id];
+        }
+        mapped[row * 2048 + i] = result;
+    }
+}
+
+}  // namespace
+
 torch::Tensor paged_mqa_topk_sampled_int8(
     const torch::Tensor& q, const torch::Tensor& kv,
     const torch::Tensor& weights, const torch::Tensor& lengths,
@@ -1355,9 +1511,9 @@ torch::Tensor paged_mqa_topk_sampled_int8(
         paged_mqa_sample_group3<FullGroups><<<dim3(32, groups), 256, 0, stream>>>(
             query, cache, kv.stride(0), weights.data_ptr<float>(), lengths.data_ptr<int>(),
             table.data_ptr<int>(), table.stride(0), width, rows, samples.data_ptr<float>());
-        at::native::launch_paged_sample_proposal(
+        paged_mqa_sample_proposal<<<rows, 1024, 0, stream>>>(
             samples.data_ptr<float>(), lengths.data_ptr<int>(), width, pp, counts.data_ptr<int>(),
-            flags.data_ptr<int>(), kp, ids.data_ptr<int>(), rows, stream);
+            flags.data_ptr<int>(), kp, ids.data_ptr<int>());
         auto launch = [&](auto mode_tag) {
             constexpr int mode = decltype(mode_tag)::value;
             paged_mqa_logits_persisten_grouped<32, false, 3, false, false, false, mode, FullGroups>
@@ -1375,7 +1531,11 @@ torch::Tensor paged_mqa_topk_sampled_int8(
     } else {
         sample_and_score(std::false_type{});
     }
-    at::native::launch_paged_candidate_topk(dense.data_ptr<float>(), dense.stride(0), width, lengths.data_ptr<int>(), keys.data_ptr<float>(), ids.data_ptr<int>(), counts.data_ptr<int>(), flags.data_ptr<int>(), pages.data_ptr<int>(), pages.stride(0), pages.size(1), cu.data_ptr<int>(), raw.data_ptr<int>(), mapped.data_ptr<int>(), stats.data_ptr<int>(), rows, stream);
+    paged_wide_candidate_topk<<<rows, 1024, 0, stream>>>(
+        dense.data_ptr<float>(), dense.stride(0), width, lengths.data_ptr<int>(),
+        keys.data_ptr<float>(), ids.data_ptr<int>(), counts.data_ptr<int>(), flags.data_ptr<int>(),
+        pages.data_ptr<int>(), pages.stride(0), pages.size(1), cu.data_ptr<int>(), rows,
+        raw.data_ptr<int>(), mapped.data_ptr<int>(), stats.data_ptr<int>());
     auto error = hipGetLastError();
     TORCH_CHECK(error == hipSuccess, hipGetErrorString(error));
     return mapped;
