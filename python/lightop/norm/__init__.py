@@ -46,6 +46,12 @@ from .existing import (
 
 _NATIVE_APIS = {"lm_faster_rmsquant"}
 
+from .glm_xt_ihc import (
+    glm_xt_ihc_pre,
+    glm_xt_ihc_post,
+    prepare_glm_xt_ihc_weight,
+)
+
 
 def __getattr__(name):
     if name not in _NATIVE_APIS:
@@ -56,6 +62,9 @@ def __getattr__(name):
 
 
 __all__ = [
+    "glm_xt_ihc_pre",
+    "glm_xt_ihc_post",
+    "prepare_glm_xt_ihc_weight",
     "add_rms_norm_dynamic_quant",
     "addrmsnormdynamicquant",
     "rms_norm_dynamic_per_token_quant_sglang",

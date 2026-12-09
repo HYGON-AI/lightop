@@ -3,6 +3,12 @@
 
 #include <torch/extension.h>
 #include "../include/fuse_mhc.h"
+#include "../include/glm_xt_ihc.h"
+#include "../include/glm_xt_csa.h"
+#include "../include/glm_xt_topk.h"
+#include "../include/glm_xt_mqa.h"
+#include "../include/glm_xt_kda.h"
+#include "../include/glm_xt_sparse.h"
 
 namespace at::native {
 torch::Tensor minimax_cp_fp8_pack(torch::Tensor,torch::Tensor,torch::Tensor,double,double,bool,bool);
@@ -15,11 +21,56 @@ std::vector<torch::Tensor> minimax_qk_norm_rope(torch::Tensor,torch::Tensor,torc
 
 #if (defined(LIGHTOP_MHC_REPEAT_CP_ONLY) + defined(LIGHTOP_CP_OUTPUT_ONLY) + \
      defined(LIGHTOP_TOPK_WORKSPACE_ONLY) + defined(LIGHTOP_SPARSE_MQA_ONLY) + \
-     defined(LIGHTOP_PREFILL_FUSION_ONLY) + defined(LIGHTOP_FP8_GEMM_ONLY)) > 1
+     defined(LIGHTOP_PREFILL_FUSION_ONLY) + defined(LIGHTOP_FP8_GEMM_ONLY) + \
+     defined(LIGHTOP_GLM_XT_IHC_ONLY) + defined(LIGHTOP_GLM_XT_CSA_ONLY) + \
+     defined(LIGHTOP_GLM_XT_TOPK_ONLY) + defined(LIGHTOP_GLM_XT_MQA_ONLY) + \
+     defined(LIGHTOP_GLM_XT_KDA_ONLY) + defined(LIGHTOP_GLM_XT_SPARSE_ONLY)) > 1
 #error "Select only one focused LightOp extension"
 #endif
 
-#if defined(LIGHTOP_FP8_GEMM_ONLY)
+#if defined(LIGHTOP_GLM_XT_IHC_ONLY)
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("glm_xt_ihc_pre", &lightop::glm_xt_ihc::pre,
+        py::arg("residual"), py::arg("packed_weight"), py::arg("scale"),
+        py::arg("bias"), py::arg("rms_eps") = 1e-5,
+        py::arg("hc_eps") = 1e-6, py::arg("post_mult") = 2.0);
+  m.def("glm_xt_ihc_post", &lightop::glm_xt_ihc::post,
+        py::arg("hidden"), py::arg("residual"), py::arg("gates"),
+        py::arg("limit") = 0.0);
+}
+
+#elif defined(LIGHTOP_GLM_XT_CSA_ONLY)
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("glm_xt_csa_prefix_cache_", &lightop::glm_xt_csa::prefix_cache);
+  m.def("glm_xt_csa_compress", &lightop::glm_xt_csa::compress,
+        py::arg("kv"), py::arg("gate"), py::arg("ape"), py::arg("weight"),
+        py::arg("eps"), py::arg("origin"), py::arg("first_block"), py::arg("blocks"));
+}
+
+#elif defined(LIGHTOP_GLM_XT_TOPK_ONLY)
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("glm_xt_top1024", &lightop::glm_xt_topk::select,
+        py::arg("scores"), py::arg("lengths"));
+}
+
+#elif defined(LIGHTOP_GLM_XT_MQA_ONLY)
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("glm_xt_mqa_prefill_logits", &lightop::glm_xt_mqa::logits,
+        py::arg("q"), py::arg("keys"), py::arg("weights"), py::arg("key_scale"),
+        py::arg("prefix"), py::arg("tail"));
+}
+
+#elif defined(LIGHTOP_GLM_XT_KDA_ONLY)
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("glm_xt_kda", &lightop::glm_xt_kda::forward);
+}
+
+#elif defined(LIGHTOP_GLM_XT_SPARSE_ONLY)
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("glm_xt_sparse_mla", &lightop::glm_xt_sparse::forward);
+}
+
+#elif defined(LIGHTOP_FP8_GEMM_ONLY)
 #include "../lmslimquant_native/hipblaslt/blaslt_w8a8_gemm_v2.hpp"
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
@@ -2591,8 +2642,24 @@ m.def("mimo_v2_split_rope_vscale_kv_store", &at::native::mimo_v2_split_rope_vsca
   m.def("minimax_cp_fp8_pack", &at::native::minimax_cp_fp8_pack);
   m.def("minimax_cp_cache_scatter", &at::native::minimax_cp_cache_scatter);
   bind_prefill_sparse_fusion(m);
-
-
+  m.def("glm_xt_sparse_mla", &lightop::glm_xt_sparse::forward);
+  m.def("glm_xt_kda", &lightop::glm_xt_kda::forward);
+  m.def("glm_xt_mqa_prefill_logits", &lightop::glm_xt_mqa::logits,
+        py::arg("q"), py::arg("keys"), py::arg("weights"), py::arg("key_scale"),
+        py::arg("prefix"), py::arg("tail"));
+  m.def("glm_xt_csa_prefix_cache_", &lightop::glm_xt_csa::prefix_cache);
+  m.def("glm_xt_csa_compress", &lightop::glm_xt_csa::compress,
+        py::arg("kv"), py::arg("gate"), py::arg("ape"), py::arg("weight"),
+        py::arg("eps"), py::arg("origin"), py::arg("first_block"), py::arg("blocks"));
+  m.def("glm_xt_top1024", &lightop::glm_xt_topk::select,
+        py::arg("scores"), py::arg("lengths"));
+  m.def("glm_xt_ihc_pre", &lightop::glm_xt_ihc::pre,
+        py::arg("residual"), py::arg("packed_weight"), py::arg("scale"),
+        py::arg("bias"), py::arg("rms_eps") = 1e-5,
+        py::arg("hc_eps") = 1e-6, py::arg("post_mult") = 2.0);
+  m.def("glm_xt_ihc_post", &lightop::glm_xt_ihc::post,
+        py::arg("hidden"), py::arg("residual"), py::arg("gates"),
+        py::arg("limit") = 0.0);
 }
 
 #endif  // focused extension or complete lightop.op

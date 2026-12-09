@@ -1,5 +1,14 @@
 # Third-Party Notices
 
+## FlashKDA (GLM-XT dense KDA kernel port)
+
+The FlashKDA K1/K2 templates under `csrc/kernels/glm_xt_kda/` are derived from
+the GLM-XT supplied `upstream/flashkda/csrc/gfx936/` source snapshot.
+Copyright (c) 2026 MoonshotAI. These files retain the MIT license; see
+`third_party/licenses/LICENSE-flashkda`. Each adapted file records its original
+source SHA256. The LightOp adapter currently selects dense BF16 K1 and BV64 K2
+with FP32 state and RNE writeback.
+
 Lightop 的根许可证是 Apache License 2.0，完整文本见 [LICENSE](LICENSE)。本文件登记仓库中已确认的第三方源码、版权和许可证义务。
 
 ## 记录方法

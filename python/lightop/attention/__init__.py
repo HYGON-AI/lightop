@@ -3,6 +3,12 @@
 
 """Attention APIs."""
 
+from .glm_xt_csa import glm_xt_csa_compress, glm_xt_csa_prefix_cache_
+from .glm_xt_topk import glm_xt_top1024
+from .glm_xt_mqa import glm_xt_mqa_prefill_logits
+from .glm_xt_kda import glm_xt_kda
+from .glm_xt_sparse import glm_xt_sparse_mla
+
 # Bumped when the paged_mqa_logits_fp4 signature changes; consumers feature-detect
 # on it because an installed extension may predate the current ABI.
 PAGED_MQA_LOGITS_FP4_ABI = 3
@@ -100,6 +106,12 @@ from .rope import (
 )
 
 __all__ = [
+    "glm_xt_csa_compress",
+    "glm_xt_csa_prefix_cache_",
+    "glm_xt_top1024",
+    "glm_xt_mqa_prefill_logits",
+    "glm_xt_kda",
+    "glm_xt_sparse_mla",
     "fused_infer_attention",
     "dsv41_gather_index_k_int8",
     "dsv41_indexer_rope_int8",

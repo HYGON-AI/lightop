@@ -191,10 +191,45 @@ def _write_ninja_file(path, cflags, post_cflags, cuda_cflags, cuda_post_cflags, 
         cuda_compile_rule.append(
             f'  command = $nvcc {nvcc_gendeps} $cuda_cflags -c $in -o $out $cuda_post_cflags')
         cuda_compile_rule.append('  description = Compiling $in')
+    # These GLM-XT sources use AICC-only builtins/instruction scheduling.
+    # In particular FlashKDA cannot compile with the DTK Clang 17 hipcc, and
+    # the FP8 MQA assembly failed numerical checks under that compiler.
+    aicc_sources = {f'glm_xt_{name}{suffix}' for name in ('kda', 'mqa', 'sparse')
+                    for suffix in ('.cu', '.hip')}
+    use_aicc = with_cuda and any(os.path.basename(s) in aicc_sources for s in sources)
+    aicc_compile_rule = []
+    if use_aicc:
+        aicc_bin = _join_rocm_home('bin', 'aicc')
+        if not os.path.isfile(aicc_bin) or not os.access(aicc_bin, os.X_OK):
+            raise RuntimeError('GLM-XT native kernels require AICC at ' + aicc_bin)
+        config.append(f'aicc = {aicc_bin}')
+        aicc_flags = ('-x hip -mcode-object-version=5 '
+                      '-mllvm=-disable-machine-sink -mllvm=-disable-code-sink '
+                      '-mllvm=-amdgpu-enable-rewrite-partial-reg-uses=false '
+                      '-mllvm=-disallow-uniform-vmed3-combine=true '
+                      '-mllvm=-hcu-pre-emit-load-store-opt=false')
+        # hipcc accepts the existing combined LLVM option as one argv entry;
+        # AICC requires -mllvm and its value as separate entries. Keep ordinary
+        # quoted flags (including paths with spaces) unchanged.
+        aicc_post_flags = []
+        for flag in cuda_post_cflags:
+            parsed = shlex.split(flag)
+            if len(parsed) == 1 and parsed[0].startswith('-mllvm '):
+                aicc_post_flags.extend(shlex.quote(part) for part in shlex.split(parsed[0]))
+            else:
+                aicc_post_flags.append(flag)
+        flags.append(f'aicc_post_cflags = {" ".join(aicc_post_flags)}')
+        aicc_compile_rule = [
+            'rule cuda_compile_aicc',
+            f'  command = $aicc $cuda_cflags {aicc_flags} -c $in -o $out $aicc_post_cflags',
+            '  description = Compiling GLM-XT with AICC $in',
+        ]
     build = []
     for source_file, object_file in zip(sources, objects):
         is_cuda_source = _is_cuda_file(source_file) and with_cuda
         rule = 'cuda_compile' if is_cuda_source else 'compile'
+        if is_cuda_source and os.path.basename(source_file) in aicc_sources:
+            rule = 'cuda_compile_aicc'
         source_file = source_file.replace(" ", "$ ")
         object_file = object_file.replace(" ", "$ ")
         build.append(f'build {object_file}: {rule} {source_file}')
@@ -209,6 +244,8 @@ def _write_ninja_file(path, cflags, post_cflags, cuda_cflags, cuda_post_cflags, 
     blocks = [config, flags, compile_rule]
     if with_cuda:
         blocks.append(cuda_compile_rule)
+    if use_aicc:
+        blocks.append(aicc_compile_rule)
     blocks += [link_rule, build, link, default]
     with open(path, 'w') as build_file:
         for block in blocks:
@@ -714,6 +751,7 @@ setup(
         'LICENSE',
         'THIRD_PARTY_NOTICES.md',
         'third_party/licenses/LICENSE-aiter',
+        'third_party/licenses/LICENSE-flashkda',
         'third_party/librarygemmbiasf/LICENSE-half-2.1.0',
     ],
     packages=find_packages(where="python"),
