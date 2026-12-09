@@ -884,15 +884,45 @@ std::vector<torch::Tensor> page_mqa_logits_sparse_mask_grouped_impl(
     auto logits_storage = torch::empty(
         {batch_size, aligned_context_len}, q.options().dtype(torch::kFloat));
     auto logits = logits_storage.slice(-1, 0, max_context_len);
-    auto nonzero_mask = torch::zeros(
-        {batch_size, (max_context_len + kTokenTile - 1) / kTokenTile},
-        q.options().dtype(torch::kInt16));
+    const bool use_native_tail_clear =
+        native_fp8_path && !(use_v1 && group_size != 1);
+    const int64_t mask_cols = (max_context_len + kTokenTile - 1) / kTokenTile;
+    auto nonzero_mask = use_native_tail_clear
+        ? torch::empty({batch_size, mask_cols}, q.options().dtype(torch::kInt16))
+        : torch::zeros({batch_size, mask_cols}, q.options().dtype(torch::kInt16));
 
     const auto max_chunks =
         (static_cast<int64_t>(max_context_len) + kTokensPerCta - 1) /
         kTokensPerCta;
+    int auto_persistent_ctas = 32;
+    if (use_native_tail_clear) {
+        int rows_per_cta = 2;
+        if (group_size == 1) {
+            rows_per_cta = 1;
+        } else if (group_size == 6) {
+            const char* env_rows =
+                std::getenv("LIGHTOP_SPARSE_MQA_GROUP6_ROWS_PER_CTA");
+            if (env_rows != nullptr && std::strcmp(env_rows, "3") == 0) {
+                rows_per_cta = 3;
+            } else if (env_rows != nullptr && std::strcmp(env_rows, "6") == 0) {
+                rows_per_cta = 6;
+            }
+        }
+        const int64_t requests = batch_size / group_size;
+        const int64_t pairs_per_request =
+            (group_size + rows_per_cta - 1) / rows_per_cta;
+        const int64_t total_groups = requests * pairs_per_request;
+        if (total_groups <= 1) {
+            auto_persistent_ctas = 256;
+        } else if (total_groups <= 15) {
+            auto_persistent_ctas = 128;
+        } else {
+            auto_persistent_ctas = static_cast<int>(
+                std::max<int64_t>(32, std::min<int64_t>(128, 1024 / total_groups)));
+        }
+    }
     const int resolved = persistent_ctas == 0
-        ? static_cast<int>(std::min<int64_t>(max_chunks, 32))
+        ? static_cast<int>(std::min<int64_t>(max_chunks, auto_persistent_ctas))
         : static_cast<int>(std::min<int64_t>(persistent_ctas, max_chunks));
     auto stream = at::cuda::getCurrentCUDAStream(q.get_device());
     if (native_fp8_path && use_v1 && group_size != 1) {

@@ -577,6 +577,8 @@ __global__ void moe_fused_gate_kernel_gourp1(
   double routed_scaling_factor,
   bool apply_routed_scaling_factor_on_output,
   bool output_indices_int64,
+  const int32_t* num_token_non_padded_i32,
+  const int64_t* num_token_non_padded_i64,
   Params params) 
 {
   constexpr float Negative_inf = -FLT_MAX;
@@ -694,17 +696,28 @@ __global__ void moe_fused_gate_kernel_gourp1(
 
   if (thread_group_idx < TOPK) { 
     int const out_idx = TOPK * thread_row + thread_group_idx;
+    bool is_padded = false;
+    if (num_token_non_padded_i32 != nullptr) {
+      is_padded =
+          thread_row >= static_cast<int64_t>(*num_token_non_padded_i32);
+    } else if (num_token_non_padded_i64 != nullptr) {
+      is_padded = thread_row >= *num_token_non_padded_i64;
+    }
     // Scaling is an API option, not a property of the expert count.  In
     // particular, HY V4 uses 256 experts with routed_scaling_factor=2.827.
     float route_scale = apply_routed_scaling_factor_on_output &&
             routed_scaling_factor > 0.0
         ? static_cast<float>(routed_scaling_factor)
         : 1.0f;
-    output_ptr[out_idx] = (my_stored_prob / output_sum) * route_scale;
+    output_ptr[out_idx] =
+        is_padded ? 0.0f : (my_stored_prob / output_sum) * route_scale;
+    int64_t const final_idx =
+        is_padded ? -1LL : static_cast<int64_t>(my_stored_idx);
     if (output_indices_int64) {
-      static_cast<int64_t*>(indices_ptr)[out_idx] = static_cast<int64_t>(my_stored_idx);
+      static_cast<int64_t*>(indices_ptr)[out_idx] = final_idx;
     } else {
-      static_cast<int32_t*>(indices_ptr)[out_idx] = static_cast<int32_t>(my_stored_idx);
+      static_cast<int32_t*>(indices_ptr)[out_idx] =
+          static_cast<int32_t>(final_idx);
     }
   }
 }
@@ -1225,6 +1238,8 @@ __global__ void moe_fused_gate_kernel(
             routed_scaling_factor, \
             apply_routed_scaling_factor_on_output, \
             output_indices_int64, \
+            num_token_non_padded_i32, \
+            num_token_non_padded_i64, \
             params_spec);        \
     } else if (topk == 8) { \
         moe_fused_gate_kernel_gourp1<T, T_bias, decltype(params_spec), VPT, EXPERTS, 8> \
@@ -1238,6 +1253,8 @@ __global__ void moe_fused_gate_kernel(
             routed_scaling_factor, \
             apply_routed_scaling_factor_on_output, \
             output_indices_int64, \
+            num_token_non_padded_i32, \
+            num_token_non_padded_i64, \
             params_spec);        \
     } else if (topk == 14) { \
         moe_fused_gate_kernel_gourp1<T, T_bias, decltype(params_spec), VPT, EXPERTS, 14> \
@@ -1251,6 +1268,8 @@ __global__ void moe_fused_gate_kernel(
             routed_scaling_factor, \
             apply_routed_scaling_factor_on_output, \
             output_indices_int64, \
+            num_token_non_padded_i32, \
+            num_token_non_padded_i64, \
             params_spec);        \
     } else if (topk == 22) { \
         moe_fused_gate_kernel_gourp1<T, T_bias, decltype(params_spec), VPT, EXPERTS, 22> \
@@ -1264,6 +1283,8 @@ __global__ void moe_fused_gate_kernel(
            routed_scaling_factor, \
            apply_routed_scaling_factor_on_output, \
            output_indices_int64, \
+           num_token_non_padded_i32, \
+           num_token_non_padded_i64, \
            params_spec);        \
    } \
     dispatched = true; \
@@ -1337,7 +1358,8 @@ std::vector<torch::Tensor> moe_fused_gate(
    int64_t n_share_experts_fusion,
    double routed_scaling_factor,
    bool apply_routed_scaling_factor_on_output,
-   bool output_indices_int64) {
+   bool output_indices_int64,
+   torch::optional<torch::Tensor> num_token_non_padded = torch::nullopt) {
  TORCH_CHECK(input.dim() == 2,
              "moe_fused_gate: input must have shape [tokens, experts], got ",
              input.sizes());
@@ -1407,6 +1429,30 @@ std::vector<torch::Tensor> moe_fused_gate(
              "only for group=1 specialized kernels; got experts=", num_experts,
              ", groups=", num_expert_group, ", topk_group=", topk_group,
              ", topk=", topk, ", shared=", n_share_experts_fusion);
+
+ const int32_t* num_token_non_padded_i32 = nullptr;
+ const int64_t* num_token_non_padded_i64 = nullptr;
+ if (num_token_non_padded.has_value()) {
+   TORCH_CHECK(supported_group1,
+               "moe_fused_gate: num_token_non_padded is currently supported "
+               "only for group=1 specialized kernels; got experts=", num_experts,
+               ", groups=", num_expert_group, ", topk_group=", topk_group,
+               ", topk=", topk, ", shared=", n_share_experts_fusion);
+   const auto& count = num_token_non_padded.value();
+   TORCH_CHECK(count.is_cuda() && count.device() == input.device(),
+               "moe_fused_gate: num_token_non_padded must be on the input CUDA/ROCm device");
+   TORCH_CHECK(count.is_contiguous() && count.numel() == 1,
+               "moe_fused_gate: num_token_non_padded must be contiguous with one element");
+   if (count.scalar_type() == at::kInt) {
+     num_token_non_padded_i32 = count.data_ptr<int32_t>();
+   } else if (count.scalar_type() == at::kLong) {
+     num_token_non_padded_i64 = count.data_ptr<int64_t>();
+   } else {
+     TORCH_CHECK(false,
+                 "moe_fused_gate: num_token_non_padded must be int32 or int64, got ",
+                 count.scalar_type());
+   }
+ }
 
  const auto input_type = input.scalar_type();
  const auto bias_type = bias.scalar_type();

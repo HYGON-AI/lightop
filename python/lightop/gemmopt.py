@@ -1378,11 +1378,10 @@ def page_mqa_logits_sparse_mask_grouped(
         if _int8_kv
         else op.page_mqa_logits_sparse_mask_grouped
     )
-    if (native_fp8_path and group_size == 6 and expected_batch == 30
-            and persistent_ctas == 0):
-        # BS5 verify uses 128 persistent CTAs per request-row tile. Explicit
-        # caller choices and other shapes retain their existing policy.
-        persistent_ctas = 128
+    # When persistent_ctas == 0 on native_fp8_path, the C++ launcher selects an
+    # adaptive CTA count based on group count and context capacity so small
+    # decode/verify batches saturate all 64 CUs too. Explicit caller choices
+    # keep their requested grid.
     return native_op(
         q,
         fused_kv_cache,

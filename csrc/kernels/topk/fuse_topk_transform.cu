@@ -2716,9 +2716,7 @@ __global__ __launch_bounds__(kThreadsPerBlock) void split_hist_kernel(
   const int end = begin + slice < len ? begin + slice : len;
   const float* vals = score + row * score_stride;
   const int16_t* mask = nonzero_mask + row * mask_stride;
-  const int trash = kBins + lane;
-
-  for (int i = tid; i < kBins + kWave; i += kThreadsPerBlock) hist[i] = 0;
+  for (int i = tid; i < kBins; i += kThreadsPerBlock) hist[i] = 0;
   __syncthreads();
   int zc = 0;
   int pc = 0;
@@ -2727,7 +2725,9 @@ __global__ __launch_bounds__(kThreadsPerBlock) void split_hist_kernel(
         const bool nz = key != kZeroKey;
         zc += valid & !nz;
         pc += valid & (key > kZeroKey);
-        atomicAdd(&hist[valid & nz ? static_cast<int>(key >> 20) : trash], 1);
+        if (valid && nz) {
+          atomicAdd(&hist[static_cast<int>(key >> 20)], 1);
+        }
       }, )
   zc = wave_sum(zc);
   pc = wave_sum(pc);
@@ -2774,7 +2774,6 @@ __global__ __launch_bounds__(kThreadsPerBlock) void split_compact_kernel(
   const int end = begin + slice < len ? begin + slice : len;
   const float* vals = score + row * score_stride;
   const int16_t* mask = nonzero_mask + row * mask_stride;
-  const int trash = kBins + lane;
 
   const int positives = gcnt[row * 2];
   const int zeros = gcnt[row * 2 + 1];
@@ -2790,7 +2789,7 @@ __global__ __launch_bounds__(kThreadsPerBlock) void split_compact_kernel(
                           s_wtot, s_res);
     t1 = static_cast<uint32_t>(s_res[0]);
     need1 = kTopK2048 - s_res[1];
-    for (int i = tid; i < kBins + kWave; i += kThreadsPerBlock) hist[i] = 0;
+    for (int i = tid; i < kBins; i += kThreadsPerBlock) hist[i] = 0;
   }
   if (s == 0 && tid == 0) {
     gmeta[row * kMeta + kZeroCutoff] = fast;
@@ -2822,9 +2821,8 @@ __global__ __launch_bounds__(kThreadsPerBlock) void split_compact_kernel(
         ks[u][j] = key;
         na[u] += a;
         nc[u] += c;
-        if (!fast)
-          atomicAdd(&hist[c ? static_cast<int>((key >> 8) & 0xFFFu) : trash],
-                    1);
+        if (!fast && c)
+          atomicAdd(&hist[static_cast<int>((key >> 8) & 0xFFFu)], 1);
       },
       {
         const uint64_t packed = static_cast<uint64_t>(na[0]) |

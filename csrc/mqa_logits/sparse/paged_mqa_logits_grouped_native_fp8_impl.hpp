@@ -32,6 +32,7 @@ __global__ void paged_mqa_logits_grouped_native_fp8_kernel(
     const uint64_t kv_cache_stride_bytes,
     const float* weights,
     const uint64_t logits_stride,
+    const uint64_t mask_stride,
     const uint64_t block_table_stride,
     const int* context_lens,
     float* logits,
@@ -52,6 +53,7 @@ __global__ void paged_mqa_logits_grouped_native_fp8_kernel(
     constexpr int kQElements = kHeads * kHeadDim;
     constexpr int kGroupQBytes = kRowsPerCta * kQElements;
     constexpr int kGroupWeightElements = kRowsPerCta * kHeads;
+    constexpr int kKvStages = kPageSize / kTokenTile;
     constexpr int kKvStageBytes = kTokenWarps * kTokenTile * kHeadDim;
 
     const int tid = threadIdx.x;
@@ -80,6 +82,47 @@ __global__ void paged_mqa_logits_grouped_native_fp8_kernel(
         row_lengths[row] = length;
         pair_max_length = length > pair_max_length ? length : pair_max_length;
     }
+
+    // Active waves write sparse_mask for every tile in [0, written_tiles_end).
+    // Clear [written_tiles_end, mask_stride) in-kernel across all CTAs so
+    // torch::empty never leaks stale CUDA Graph or dirty bits on length shrink.
+    const uint64_t written_pages = pair_max_length > 0
+        ? (static_cast<uint64_t>(pair_max_length) + kPageSize - 1) / kPageSize
+        : 0ULL;
+    const uint64_t written_tiles_raw = written_pages * kKvStages;
+    const uint64_t written_tiles_end =
+        written_tiles_raw < mask_stride ? written_tiles_raw : mask_stride;
+    if (written_tiles_end < mask_stride) {
+        const uint64_t global_tid =
+            static_cast<uint64_t>(cta_seed) * blockDim.x + tid;
+        const uint64_t stride =
+            static_cast<uint64_t>(persistent_ctas_per_request) * blockDim.x;
+        #pragma unroll
+        for (int row = 0; row < kRowsPerCta; ++row) {
+            if (pair * kRowsPerCta + row < kGroupedRows) {
+                int16_t* row_mask = sparse_mask +
+                    static_cast<uint64_t>(pair_first_row + row) * mask_stride;
+                const uint64_t t = written_tiles_end;
+                const uintptr_t addr = reinterpret_cast<uintptr_t>(row_mask + t);
+                const uint64_t peel = ((8u - (addr & 7u)) & 7u) >> 1;
+                const uint64_t vec_start =
+                    t + peel < mask_stride ? t + peel : mask_stride;
+                for (uint64_t i = global_tid; i < vec_start - t; i += stride) {
+                    row_mask[t + i] = 0;
+                }
+                const uint64_t vec_count = (mask_stride - vec_start) >> 2;
+                auto* row_vec = reinterpret_cast<uint64_t*>(row_mask + vec_start);
+                for (uint64_t v = global_tid; v < vec_count; v += stride) {
+                    row_vec[v] = 0ULL;
+                }
+                const uint64_t rem_start = vec_start + (vec_count << 2);
+                for (uint64_t i = global_tid; rem_start + i < mask_stride; i += stride) {
+                    row_mask[rem_start + i] = 0;
+                }
+            }
+        }
+    }
+
     // Uniform across the CTA, before any staging/barriers. Empty requests and
     // graph-padding rows do not read Q, weights or unused block-table entries.
     if (cta_seed * kTokensPerCta >= pair_max_length) {
@@ -134,48 +177,64 @@ __global__ void paged_mqa_logits_grouped_native_fp8_kernel(
     __syncthreads();
 
     // After the last CTA barrier, each wave exclusively owns its LDS slices.
-    // Q/weight staging can now be reused for double-buffered FP8 KV tiles.
-    const int num_compute_ctas = ceil_div(pair_max_length, kTokensPerCta);
-    for (int chunk = cta_seed; chunk < num_compute_ctas;
+    // Q/weight staging can now be reused as a 4-stage ring for FP8 KV tiles.
+    const int first_wave_token_offset =
+        cta_seed * kTokensPerCta + token_warp * kPageSize;
+    if (first_wave_token_offset >= pair_max_length) {
+        return;
+    }
+    auto* smem_kv = smem_bytes;
+    const uint64_t shared_block_table_offset =
+        group_first_row * block_table_stride;
+
+    const int first_physical_page = block_table[
+        shared_block_table_offset + first_wave_token_offset / kPageSize];
+    const auto* first_page = kv_block +
+        static_cast<int64_t>(first_physical_page) * kv_cache_stride_bytes;
+    const auto* first_page_scales =
+        reinterpret_cast<const float*>(first_page + kPageSize * kHeadDim);
+    #pragma unroll
+    for (int stage = 0; stage < kKvStages; ++stage) {
+        auto* smem_warp_stage = smem_kv + stage * kKvStageBytes +
+            token_warp * kTokenTile * kHeadDim;
+        buffer_load_page_tile_lds<uint8_t, kHeadDim, kTokenTile>(
+            first_page, stage * kTokenTile, lane, smem_warp_stage);
+    }
+    float kv_scales[kKvStages];
+    #pragma unroll
+    for (int stage = 0; stage < kKvStages; ++stage) {
+        kv_scales[stage] =
+            first_page_scales[stage * kTokenTile + lane % kTokenTile];
+    }
+
+    for (int chunk = cta_seed;
+         chunk * kTokensPerCta + token_warp * kPageSize < pair_max_length;
          chunk += persistent_ctas_per_request) {
         const int cta_token_offset = chunk * kTokensPerCta;
         const int wave_token_offset = cta_token_offset + token_warp * kPageSize;
-        if (wave_token_offset >= pair_max_length) {
-            return;
-        }
-        auto* smem_kv = smem_bytes;
-        const uint64_t shared_block_table_offset =
-            group_first_row * block_table_stride;
-        const uint64_t mask_stride = (logits_stride + kTokenTile - 1) / kTokenTile;
-        const int physical_page = block_table[
-            shared_block_table_offset + wave_token_offset / kPageSize];
-        const auto* page = kv_block +
-            static_cast<int64_t>(physical_page) * kv_cache_stride_bytes;
-        const auto* page_scales =
-            reinterpret_cast<const float*>(page + kPageSize * kHeadDim);
-        float kv_scales[kPageSize / kTokenTile];
-        #pragma unroll
-        for (int kv_iter = 0; kv_iter < kPageSize / kTokenTile; ++kv_iter) {
-            kv_scales[kv_iter] =
-                page_scales[kv_iter * kTokenTile + lane % kTokenTile];
-        }
-        #pragma unroll
-        for (int stage = 0; stage < 2; ++stage) {
-            auto* smem_warp_stage = smem_kv + stage * kKvStageBytes +
-                token_warp * kTokenTile * kHeadDim;
-            buffer_load_page_tile_lds<uint8_t, kHeadDim, kTokenTile>(
-                page, stage * kTokenTile, lane, smem_warp_stage);
+        const int next_chunk = chunk + persistent_ctas_per_request;
+        const int next_wave_token_offset =
+            next_chunk * kTokensPerCta + token_warp * kPageSize;
+        const bool has_next = next_wave_token_offset < pair_max_length;
+        const uint8_t* next_page = nullptr;
+        const float* next_page_scales = nullptr;
+        if (has_next) {
+            const int next_physical_page = block_table[
+                shared_block_table_offset + next_wave_token_offset / kPageSize];
+            next_page = kv_block +
+                static_cast<int64_t>(next_physical_page) * kv_cache_stride_bytes;
+            next_page_scales =
+                reinterpret_cast<const float*>(next_page + kPageSize * kHeadDim);
         }
 
-        #pragma unroll
-        for (int kv_iter = 0; kv_iter < kPageSize / kTokenTile; ++kv_iter) {
-            const int stage = kv_iter & 1;
-            auto* smem_warp_stage = smem_kv + stage * kKvStageBytes +
-                token_warp * kTokenTile * kHeadDim;
-            __builtin_amdgcn_sched_barrier(0);
-            asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
-            __builtin_amdgcn_sched_barrier(0);
+        __builtin_amdgcn_sched_barrier(0);
+        asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
+        __builtin_amdgcn_sched_barrier(0);
 
+        #pragma unroll
+        for (int kv_iter = 0; kv_iter < kKvStages; ++kv_iter) {
+            auto* smem_warp_stage = smem_kv + kv_iter * kKvStageBytes +
+                token_warp * kTokenTile * kHeadDim;
             f8x16_t reg_kv[kKBlocks];
             #pragma unroll
             for (int k_block = 0; k_block < kKBlocks; ++k_block) {
@@ -186,11 +245,9 @@ __global__ void paged_mqa_logits_grouped_native_fp8_kernel(
             asm volatile("s_waitcnt lgkmcnt(0)\n\t" ::: "memory");
             __builtin_amdgcn_sched_barrier(0);
 
-            // Refill the consumed LDS stage while the resident fragments are used
-            // by both rows. Q and KV remain FP8 through the MMAC instructions.
-            if (kv_iter + 2 < kPageSize / kTokenTile) {
+            if (has_next) {
                 buffer_load_page_tile_lds<uint8_t, kHeadDim, kTokenTile>(
-                    page, (kv_iter + 2) * kTokenTile, lane, smem_warp_stage);
+                    next_page, kv_iter * kTokenTile, lane, smem_warp_stage);
             }
             fp32x4 accumulators[kRowsPerCta][kQIterations];
             #pragma unroll
@@ -234,8 +291,14 @@ __global__ void paged_mqa_logits_grouped_native_fp8_kernel(
                 }
                 sums[row] *= kv_scales[kv_iter];
             }
+            if (has_next) {
+                kv_scales[kv_iter] =
+                    next_page_scales[kv_iter * kTokenTile + lane % kTokenTile];
+            }
 
             const int tile_token_offset = wave_token_offset + kv_iter * kTokenTile;
+            const uint64_t mask_tile =
+                static_cast<uint64_t>(tile_token_offset) / kTokenTile;
             #pragma unroll
             for (int row = 0; row < kRowsPerCta; ++row) {
                 const bool row_active = pair * kRowsPerCta + row < kGroupedRows;
@@ -246,8 +309,9 @@ __global__ void paged_mqa_logits_grouped_native_fp8_kernel(
                 const uint64_t nonzero_bits = __ballot(
                     in_range && __float_as_uint(sums[row]) != 0u);
                 const int q_idx = pair_first_row + row;
-                if (row_active && lane == 0 && tile_token_offset < logits_limit) {
-                    sparse_mask[q_idx * mask_stride + tile_token_offset / kTokenTile] =
+                if (row_active && lane == 0 && tile_token_offset < logits_limit &&
+                    mask_tile < mask_stride) {
+                    sparse_mask[q_idx * mask_stride + mask_tile] =
                         static_cast<int16_t>(nonzero_bits & 0xffffu);
                 }
                 if (in_range && __float_as_uint(sums[row]) != 0u) {
@@ -275,10 +339,12 @@ void launch_grouped_kernel(
         (kGroupedRows + kRowsPerCta - 1) / kRowsPerCta;
     constexpr int kThreads = kTokenWarps * WARP_SIZE_GPU;
     constexpr int kQStagingBytes = kRowsPerCta * kHeads * (kHeadDim + sizeof(float));
-    constexpr int kKvStagingBytes = 2 * kTokenWarps * kTokenTile * kHeadDim;
+    constexpr int kKvStagingBytes =
+        (kPageSize / kTokenTile) * kTokenWarps * kTokenTile * kHeadDim;
     constexpr int kSmemBytes =
         kQStagingBytes > kKvStagingBytes ? kQStagingBytes : kKvStagingBytes;
     const auto logits_stride = static_cast<uint64_t>(logits.stride(0));
+    const auto mask_stride = static_cast<uint64_t>(nonzero_mask.stride(0));
     const auto kv_cache_stride_bytes = static_cast<uint64_t>(
         kv_cache.stride(0) * kv_cache.element_size());
     const auto block_table_stride = static_cast<uint64_t>(block_table.stride(0));
@@ -295,6 +361,7 @@ void launch_grouped_kernel(
         kv_cache_stride_bytes,
         weights.data_ptr<float>(),
         logits_stride,
+        mask_stride,
         block_table_stride,
         context_lens.data_ptr<int>(),
         logits.data_ptr<float>(),
