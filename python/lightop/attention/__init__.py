@@ -192,3 +192,10 @@ for _name in ('spark_mla_rope_cat_store', 'indexer_q_rope_hadamard_quant', 'mla_
     if hasattr(_qkv, _name):
         globals()[_name] = getattr(_qkv, _name)
         __all__.append(_name)
+
+from .csa2 import (
+    csa2_fused_candidate_logits_int8,
+    csa2_gather_logical_ids,
+    csa2_store_token_index_int8,
+)
+__all__.extend(["csa2_store_token_index_int8", "csa2_fused_candidate_logits_int8", "csa2_gather_logical_ids"])
