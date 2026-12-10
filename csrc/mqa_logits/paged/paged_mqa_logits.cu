@@ -21,7 +21,9 @@
 #include <string_view>
 #include <limits>
 #include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/core/DeviceGuard.h>
+#include <hipcub/hipcub.hpp>
 #include <unordered_map>
 
 namespace lightop {
@@ -155,7 +157,7 @@ torch::Tensor indexer_logits_paged_int8(
 
 #define DISPATCH_ALIGNED_BATCH(ALIGNED_BATCH, SMS) \
     case ALIGNED_BATCH: \
-        paged_mqa_logits_metadata<ALIGNED_BATCH, split_kv, SMS><<<grid, block, smem_size, stream>>>( \
+        paged_mqa_logits_metadata<ALIGNED_BATCH, split_kv, SMS><<<grid, block, 0, stream>>>( \
             batch_size, context_lens.data_ptr<int>(), schedule_metadata.data_ptr<int>()); \
         break;
 
@@ -177,9 +179,6 @@ torch::Tensor indexer_logits_paged_int8(
         DISPATCH_ALIGNED_BATCH(896, SMS_VAL) \
         DISPATCH_ALIGNED_BATCH(960, SMS_VAL) \
         DISPATCH_ALIGNED_BATCH(1024, SMS_VAL) \
-        DISPATCH_ALIGNED_BATCH(2048, SMS_VAL) \
-        DISPATCH_ALIGNED_BATCH(4096, SMS_VAL) \
-        DISPATCH_ALIGNED_BATCH(8192, SMS_VAL) \
         default: LIGHTOP_HOST_UNREACHABLE("unsupported aligned batch size\n"); \
     }
 
@@ -341,25 +340,103 @@ int get_sms_info() {
     return sms;
 }
 
+__global__ void paged_mqa_logits_metadata_segments(const int batch_size, const int split_kv,
+                                                  const int* context_lens, uint64_t* segments) {
+    const int64_t row = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row < batch_size) {
+        segments[row] = (uint64_t(context_lens[row]) + split_kv - 1) / split_kv;
+    }
+}
+
+__global__ void paged_mqa_logits_metadata_boundaries(const int batch_size, const int num_sms,
+                                                    const uint64_t* prefix_sum, int* schedule_metadata) {
+    const int sm_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (sm_idx > num_sms) return;
+    const uint64_t total = prefix_sum[batch_size - 1];
+    const uint64_t remainder = total % num_sms;
+    const uint64_t boundary = uint64_t(sm_idx) * (total / num_sms) +
+                             (uint64_t(sm_idx) < remainder ? uint64_t(sm_idx) : remainder);
+    // upper_bound skips empty rows and maps exact row ends to the next live
+    // row. In particular, boundary == total yields the (batch_size, 0) sentinel.
+    int lo = 0, hi = batch_size;
+    while (lo < hi) {
+        const int mid = lo + (hi - lo) / 2;
+        if (prefix_sum[mid] <= boundary) lo = mid + 1;
+        else hi = mid;
+    }
+    const uint64_t previous = lo == 0 ? 0 : prefix_sum[lo - 1];
+    // For nonnegative int32 lengths and split_kv >= 16, every row has at most
+    // 2^27 splits. Q <= INT_MAX and the row-local split therefore fit int32,
+    // while a uint64 prefix safely holds the total (< 2^58).
+    schedule_metadata[sm_idx * 2] = lo;
+    schedule_metadata[sm_idx * 2 + 1] = lo == batch_size ? 0 :
+        static_cast<int>(boundary - previous);
+}
+
 torch::Tensor get_paged_mqa_logits_metadata(const torch::Tensor& context_lens, int block_kv, int num_sms) {
-    const auto& [batch_size] = get_shape<1>(context_lens);
-    LIGHTOP_HOST_ASSERT(context_lens.scalar_type() == torch::kInt32);
-    LIGHTOP_HOST_ASSERT(context_lens.is_contiguous());
+    TORCH_CHECK(context_lens.is_cuda() && context_lens.dim() == 1 &&
+                context_lens.scalar_type() == torch::kInt32 && context_lens.is_contiguous(),
+                "paged MQA metadata requires a contiguous GPU int32 vector");
+    TORCH_CHECK(context_lens.numel() <= std::numeric_limits<int>::max(),
+                "paged MQA metadata batch size exceeds int32 row indices");
+    TORCH_CHECK(block_kv == 4 || block_kv == 8 || block_kv == 16 ||
+                block_kv == 32 || block_kv == 64, "unsupported metadata block_kv size");
+    const c10::DeviceGuard guard(context_lens.device());
     LIGHTOP_HOST_ASSERT(device_runtime->get_num_sms() == num_sms);
+    const int batch_size = static_cast<int>(context_lens.numel());
 
     constexpr int num_math_warpgroups = 4;
-    const int aligned_batch_size = align(batch_size, 64);
-
-    int sms = get_sms_info();
+    const int sms = get_sms_info();
     auto schedule_metadata = torch::empty({sms + 1, 2}, context_lens.options());
+    const auto current_stream = at::cuda::getCurrentCUDAStream();
+    const hipStream_t stream = current_stream;
+    c10::cuda::CUDACachingAllocator::recordStream(context_lens.storage().data_ptr(), current_stream);
+    if (batch_size == 0) {
+        schedule_metadata.zero_();
+        return schedule_metadata;
+    }
 
-    // Calculate shared memory size
-    const int smem_size = aligned_batch_size * static_cast<int>(sizeof(int));
+    if (batch_size > 1024) {
+        // Runtime-sized global prefixes remove the template/LDS batch limit.
+        // Counts are uint64 throughout; the public plan still stores a row and
+        // a row-local split in int32, rather than the potentially large total.
+        const int64_t prefix_bytes = int64_t(batch_size) * sizeof(uint64_t);
+        auto segments_storage = torch::empty({prefix_bytes}, context_lens.options().dtype(torch::kUInt8));
+        auto prefix_storage = torch::empty({prefix_bytes}, context_lens.options().dtype(torch::kUInt8));
+        auto* segments = reinterpret_cast<uint64_t*>(segments_storage.data_ptr<uint8_t>());
+        auto* prefix = reinterpret_cast<uint64_t*>(prefix_storage.data_ptr<uint8_t>());
+        size_t temporary_bytes = 0;
+        auto status = hipcub::DeviceScan::InclusiveSum(
+            nullptr, temporary_bytes, segments, prefix, batch_size, stream);
+        TORCH_CHECK(status == hipSuccess, "paged MQA metadata scan sizing failed: ", hipGetErrorString(status));
+        auto temporary = torch::empty(
+            {static_cast<int64_t>(std::max<size_t>(temporary_bytes, 1))},
+            context_lens.options().dtype(torch::kUInt8));
+        constexpr int threads = 256;
+        const dim3 segment_grid((int64_t(batch_size) + threads - 1) / threads);
+        paged_mqa_logits_metadata_segments<<<segment_grid, threads, 0, stream>>>(
+            batch_size, block_kv * num_math_warpgroups, context_lens.data_ptr<int32_t>(), segments);
+        status = hipGetLastError();
+        TORCH_CHECK(status == hipSuccess, "paged MQA metadata segment launch failed: ", hipGetErrorString(status));
+        status = hipcub::DeviceScan::InclusiveSum(
+            temporary.data_ptr<uint8_t>(), temporary_bytes, segments, prefix, batch_size, stream);
+        TORCH_CHECK(status == hipSuccess, "paged MQA metadata scan failed: ", hipGetErrorString(status));
+        const dim3 boundary_grid((sms + 1 + threads - 1) / threads);
+        paged_mqa_logits_metadata_boundaries<<<boundary_grid, threads, 0, stream>>>(
+            batch_size, sms, prefix, schedule_metadata.data_ptr<int32_t>());
+        status = hipGetLastError();
+        TORCH_CHECK(status == hipSuccess, "paged MQA metadata boundary launch failed: ", hipGetErrorString(status));
+        // Scratch was allocated and used only on current_stream, so the Torch
+        // allocator also preserves its lifetime during asynchronous execution
+        // and graph capture. No host read of lengths or scan totals is needed.
+        return schedule_metadata;
+    }
 
-    // Dispatch implementation
+    // Preserve the single-wave small-batch path. Its prefix is static LDS;
+    // requesting dynamic LDS as well would reserve the same capacity twice.
+    const int aligned_batch_size = align(batch_size, 64);
     dim3 grid = {1, 1, 1};
     dim3 block = {WARP_SIZE_GPU, 1, 1};
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
     DISPATCH_BLOCK_KV(block_kv, BLOCK_KV, [&] {
         constexpr int split_kv = BLOCK_KV * num_math_warpgroups;
@@ -371,6 +448,8 @@ torch::Tensor get_paged_mqa_logits_metadata(const torch::Tensor& context_lens, i
             default: LIGHTOP_HOST_UNREACHABLE("unsupported SMS value\n");
         }
     });
+    const auto status = hipGetLastError();
+    TORCH_CHECK(status == hipSuccess, "paged MQA metadata launch failed: ", hipGetErrorString(status));
 
     return schedule_metadata;
 }
