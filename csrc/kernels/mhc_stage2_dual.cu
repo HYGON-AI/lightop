@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Dual-CTA mHC Stage-2 kernel for gfx938 (H=5120):
-// - task == 0: exact hipcub::BlockReduce<float, 1024> RMSNorm + BF16 + symmetric INT8
+// - task == 0: exact hipcub::BlockReduce<float, Threads> RMSNorm + BF16 + symmetric INT8
 // - task == 1: parallel partial-slice reduction + pure-register DPP4 / wave64 __shfl Sinkhorn
 
 #include "../include/mhc_stage2_dual.h"
@@ -42,6 +42,14 @@ __device__ __forceinline__ float fast_rcp_nr(float x) {
   return r;
 }
 
+__device__ __forceinline__ float fast_sigmoid(float v) {
+  if (v >= 0.0f) {
+    return fast_rcp_nr(1.0f + expf(-v));
+  }
+  const float e = expf(v);
+  return e * fast_rcp_nr(1.0f + e);
+}
+
 __device__ __forceinline__ float dpp_xor1(float v) {
   return __int_as_float(
       __builtin_amdgcn_mov_dpp(__float_as_int(v), 0xB1, 0xf, 0xf, true));
@@ -66,7 +74,7 @@ __device__ __forceinline__ float dpp_max4(float v) {
 #endif
 
 template <int Threads, int SLICES, bool HAS_NORM, bool EMIT_INT8>
-__global__ __launch_bounds__(1024) void mhc_stage2_dual_kernel(
+__global__ __launch_bounds__(Threads) void mhc_stage2_dual_kernel(
     const float* __restrict__ part_mix,   // [SLICES, M, 24]
     const float* __restrict__ part_sq,    // [SLICES, M]
     const float* __restrict__ scale_ptr,  // [3]
@@ -87,7 +95,7 @@ __global__ __launch_bounds__(1024) void mhc_stage2_dual_kernel(
   const int tid = static_cast<int>(threadIdx.x);
 
   if (task == 0) {
-    // Exact match to exact_rms_int8_kernel<Threads> (hipcub::BlockReduce<float, 1024>).
+    // Exact match to exact_rms_int8_kernel<Threads> (hipcub::BlockReduce<float, Threads>).
     const int64_t offset = static_cast<int64_t>(row) * kHiddenSize;
     constexpr int Chunks = (kHiddenSize / 8 + Threads - 1) / Threads;
     BF16x8 src[Chunks], weight[Chunks], rounded[Chunks];
@@ -105,7 +113,7 @@ __global__ __launch_bounds__(1024) void mhc_stage2_dual_kernel(
         }
       }
     }
-    using Reduce = hipcub::BlockReduce<float, 1024>;
+    using Reduce = hipcub::BlockReduce<float, Threads>;
     __shared__ typename Reduce::TempStorage sum_temp;
     __shared__ typename Reduce::TempStorage max_temp;
     __shared__ float inverse_rms;
@@ -201,9 +209,9 @@ __global__ __launch_bounds__(1024) void mhc_stage2_dual_kernel(
 
     if (tid < 4) {
       const float v_pre = s_mix[tid] * rsqrt_v * s0 + base_ptr[tid];
-      pre_out[row * 4 + tid] = fast_rcp_nr(1.0f + expf(-v_pre)) + hc_eps;
+      pre_out[row * 4 + tid] = fast_sigmoid(v_pre) + hc_eps;
       const float v_post = s_mix[4 + tid] * rsqrt_v * s1 + base_ptr[4 + tid];
-      post_out[row * 4 + tid] = post_mult * fast_rcp_nr(1.0f + expf(-v_post));
+      post_out[row * 4 + tid] = post_mult * fast_sigmoid(v_post);
     }
 
     const int r = tid >> 2;
@@ -444,9 +452,10 @@ mhc_stage2_dual(
              std::integral_constant<int, 80>{});
     }
   }
-  TORCH_CHECK(hipGetLastError() == hipSuccess,
+  const hipError_t err = hipGetLastError();
+  TORCH_CHECK(err == hipSuccess,
               "mhc_stage2_dual: kernel launch failed: ",
-              hipGetErrorString(hipGetLastError()));
+              hipGetErrorString(err));
   return {pre, post, comb, y_out, q_out, q_scales};
 #endif
 }

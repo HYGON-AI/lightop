@@ -85,11 +85,7 @@ def _stage2_dual_native():
 
     if hasattr(native_op, "mhc_stage2_dual"):
         return native_op
-    try:
-        from .. import _mhc_stage2_dual as focused
-        return focused
-    except ImportError:
-        return None
+    return None
 
 
 def _resolve_hip_device_index(device):
