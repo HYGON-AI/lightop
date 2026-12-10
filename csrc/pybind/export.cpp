@@ -720,6 +720,14 @@ void silu_and_mul_opt(torch::Tensor& out,torch::Tensor& input);
 void gelu_and_mul_opt(torch::Tensor& out,torch::Tensor& input);
 void gelu_tanh_and_mul_opt(torch::Tensor& out,torch::Tensor& input); 
 void relu2_opt(torch::Tensor& out,torch::Tensor& input); 
+std::tuple<Tensor, Tensor> reduce_max_opt(const Tensor& input);
+std::tuple<Tensor, Tensor> reduce_max_opt_out(const Tensor& input, Tensor& values, Tensor& indices);
+std::tuple<Tensor, Tensor> reduce_min_opt(const Tensor& input);
+std::tuple<Tensor, Tensor> reduce_min_opt_out(const Tensor& input, Tensor& values, Tensor& indices);
+Tensor index_select_opt(const Tensor& src, int64_t dim, const Tensor& index);
+Tensor index_select_opt_out(const Tensor& src, int64_t dim, const Tensor& index, Tensor& out);
+Tensor index_add_opt(const Tensor& dst, int64_t dim, const Tensor& index, const Tensor& src, bool assume_unique);
+Tensor index_add_opt_out(Tensor& dst, int64_t dim, const Tensor& index, const Tensor& src, bool assume_unique);
 Tensor embedding_opt(Tensor& dst, Tensor& index, Tensor& weight);
 Tensor gather_opt(Tensor& dst, Tensor& index, Tensor& src, bool special);
 Tensor scatter_opt(Tensor& dst, Tensor& index, Tensor& src, bool special);
@@ -2070,6 +2078,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("gelu_and_mul_opt", &at::native::gelu_and_mul_opt, "gelu_and_mul_opt");
   m.def("gelu_tanh_and_mul_opt", &at::native::gelu_tanh_and_mul_opt, "gelu_tanh_and_mul_opt");
   m.def("relu2_opt", &at::native::relu2_opt, "relu2_opt");
+  m.def("reduce_max_opt", &at::native::reduce_max_opt, "reduce_max_opt");
+  m.def("reduce_max_opt_out", &at::native::reduce_max_opt_out, "reduce_max_opt_out");
+  m.def("reduce_min_opt", &at::native::reduce_min_opt, "reduce_min_opt");
+  m.def("reduce_min_opt_out", &at::native::reduce_min_opt_out, "reduce_min_opt_out");
+  m.def("index_select_opt", &at::native::index_select_opt, "index_select_opt");
+  m.def("index_select_opt_out", &at::native::index_select_opt_out, "index_select_opt_out");
+  m.def("index_add_opt", &at::native::index_add_opt, "index_add_opt",
+        py::arg("dst"), py::arg("dim"), py::arg("index"), py::arg("src"),
+        py::arg("assume_unique") = false);
+  m.def("index_add_opt_out", &at::native::index_add_opt_out, "index_add_opt_out",
+        py::arg("dst"), py::arg("dim"), py::arg("index"), py::arg("src"),
+        py::arg("assume_unique") = false);
   m.def("embedding_opt", &at::native::embedding_opt, "embedding_opt");
   m.def("gather_opt", &at::native::gather_opt, "gather_opt",
         py::arg("dst"), py::arg("index"), py::arg("src"), py::arg("special") = false);
