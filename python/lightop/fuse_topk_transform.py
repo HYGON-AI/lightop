@@ -203,7 +203,7 @@ def topk_transform_ragged_v2(
     out_indices: torch.Tensor,
     row_starts: Optional[torch.Tensor] = None,
 ) -> None:
-    """Fuse exact wave64 HIP ragged Top512/1024/2048 and index remapping.
+    """Fuse exact wave64 HIP ragged Top256/512/1024/2048 and index remapping.
 
     Select from each row's ``[start:start + seq_lens[row]]`` window, then
     write window-local indices plus ``out_offsets[row]`` into the preallocated

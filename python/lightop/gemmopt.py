@@ -10,10 +10,13 @@ import os
 import math
 from .config_smooth_gemm import (
     _W8A8_SMOOTH_GFX936_CACHED_ALGOS,
+    _W8A8_SMOOTH_GFX936_TUNED,
     gemm_w8a8_smooth_config,
 )
 from .config_deepgemm import gemm_w8a8_deepgemm_masked_config
 from .config import get_awq_w4a16_gemm_marlin_config
+from .tuning import scaled_w8a8_solution
+from .config_paged_mqa import select_grouped_int8_paged_mqa_schedule
 
 
 _int8_blaslt_scaled_mm = getattr(
@@ -83,6 +86,53 @@ def isNOt_exist_co_dir():
         return True
     return False
 
+@functools.lru_cache(maxsize=None)
+def _is_smooth_gfx936_80cu(device):
+    properties = torch.cuda.get_device_properties(device)
+    return (getattr(properties, "gcnArchName", "").split(":")[0] == "gfx936"
+            and properties.multi_processor_count == 80)
+
+
+@functools.lru_cache(maxsize=None)
+def _is_smooth_gfx92a(device):
+    properties = torch.cuda.get_device_properties(device)
+    return getattr(properties, "gcnArchName", "").partition(":")[0] == "gfx92a"
+
+
+def _try_tuned_w8a8_smooth(a, b, scale_a, scale_b, bias, out_dtype):
+    """Return a measured result, or None to continue the existing dispatch."""
+    if (a.ndim != 2 or b.ndim != 2 or not a.is_cuda
+            or a.dtype != torch.int8 or b.dtype != torch.int8
+            or out_dtype != torch.bfloat16 or bias is not None):
+        return None
+    m, k = a.shape
+    n = b.shape[1]
+    selected = _W8A8_SMOOTH_GFX936_TUNED.get((m, k, n))
+    if (selected is None or b.shape[0] != k or not a.is_contiguous()
+            or b.stride() != (1, k)
+            or scale_a.shape != (m, 1) or scale_b.shape != (n, 1)
+            or scale_a.dtype != torch.float32 or scale_b.dtype != torch.float32
+            or not scale_a.is_contiguous() or not scale_b.is_contiguous()
+            or any(t.device != a.device or t.storage_offset() != 0
+                   or t.data_ptr() % 16 for t in (a, b, scale_a, scale_b))
+            or not _is_smooth_gfx936_80cu(a.device)):
+        return None
+    kind, setting = selected
+    if kind == "blaslt":
+        if _int8_blaslt_scaled_mm is None:
+            return None
+        return _int8_blaslt_scaled_mm(a, b, scale_a, scale_b, setting)
+    if kind == "asm":
+        if isNOt_exist_co_dir():
+            return None
+        return op.gemm_w8a8_smooth_asm(
+            a, b, scale_a, scale_b, bias, out_dtype, m, n, k, True, setting)
+    if kind == "small":
+        return op.gemm_w8_a8_smooth_colmajor(
+            a, b, scale_a, scale_b, bias, out_dtype, *setting)
+    raise ValueError("Unknown measured Smooth GEMM backend: " + kind)
+
+
 def gemm_w8a8_smooth(a, b, scale_a, scale_b, bias, out_dtype, *,
                      input_scale_first=False):
     """Channel INT8 GEMM returning ``(supported, output)``.
@@ -126,6 +176,11 @@ def gemm_w8a8_smooth(a, b, scale_a, scale_b, bias, out_dtype, *,
         output = op.gemm_w8a8_smooth_asm(
             a, b, scale_a, scale_b, bias, out_dtype, m, n, k, False, 8, True)
         return True, output
+    # The measured table preserves (scale_a * scale_b) * INT32 accumulation.
+    # input_scale_first has already returned above and cannot enter this path.
+    output = _try_tuned_w8a8_smooth(a, b, scale_a, scale_b, bias, out_dtype)
+    if output is not None:
+        return True, output
     # Diagnostic isolation: preserve every other optimized GEMM route.
     if (m, k, n) == (32, 2304, 5120):
         if not getattr(gemm_w8a8_smooth, "_m32_bypass_reported", False):
@@ -135,13 +190,34 @@ def gemm_w8a8_smooth(a, b, scale_a, scale_b, bias, out_dtype, *,
     use_gemm_w8s8_smooth_print = os.getenv("LIGHTOP_GEMM_W8A8_SMOOTH_PRINT", "0")
     if use_gemm_w8s8_smooth_print == "1":
         print(f"[LIGHTOP] gemm_w8a8_smooth: m={m}, n={n}, k={k}, scale_a.shape={scale_a.shape}, scale_b.shape={scale_b.shape}, bias={bias}, out_dtype={out_dtype}")
-    # The native plan cache validates layout, scales and hardware once per call.
-    if _int8_blaslt_scaled_mm is not None and out_dtype == torch.bfloat16 and bias is None:
+    if (out_dtype == torch.bfloat16 and bias is None and a.is_cuda
+            and a.dtype == b.dtype == torch.int8 and b.shape == (k, n)
+            and b.stride() == (1, k) and a.device == b.device == scale_a.device == scale_b.device
+            and scale_a.dtype == scale_b.dtype == torch.float32
+            and scale_a.shape == (m, 1) and scale_b.shape == (n, 1)
+            and scale_a.is_contiguous() and scale_b.is_contiguous()):
+        choice = scaled_w8a8_solution(m, n, k, a.device)
+        if choice is not None:
+            backend, solution = choice
+            if backend == "lt" and _int8_blaslt_scaled_mm is not None:
+                output = _int8_blaslt_scaled_mm(a, b, scale_a, scale_b, solution)
+                if output is not None:
+                    return True, output
+            if (backend == "asm" and k % 256 == 0
+                    and not _is_smooth_gfx92a(a.device) and not isNOt_exist_co_dir()):
+                return True, op.gemm_w8a8_smooth_asm(
+                    a, b, scale_a, scale_b, None, out_dtype, m, n, k, True, solution)
+
+        # Preserve existing prefill defaults only on the hardware they were tuned for.
         cached_algo = _W8A8_SMOOTH_GFX936_CACHED_ALGOS.get((m, k, n))
-        if cached_algo is not None and os.getenv("HIPBLASLT_TENSILE_LIBPATH"):
-            output = _int8_blaslt_scaled_mm(a, b, scale_a, scale_b, cached_algo)
-            if output is not None:
-                return True, output
+        if (cached_algo is not None and _int8_blaslt_scaled_mm is not None
+                and os.getenv("HIPBLASLT_TENSILE_LIBPATH")):
+            properties = torch.cuda.get_device_properties(a.device)
+            if (properties.gcnArchName.partition(":")[0] == "gfx936"
+                    and properties.multi_processor_count == 80):
+                output = _int8_blaslt_scaled_mm(a, b, scale_a, scale_b, cached_algo)
+                if output is not None:
+                    return True, output
 
     # Only the measured gfx936/80CU prefill shapes use the fused BLASLt path.
     if (m in (4046, 4096)
@@ -186,7 +262,8 @@ def gemm_w8a8_smooth(a, b, scale_a, scale_b, bias, out_dtype, *,
         else:
             return False, None
     else:
-        if isNOt_exist_co_dir():
+        # gfx92a only ships the MQA code object. Let callers fall back for large M.
+        if isNOt_exist_co_dir() or (a.is_cuda and _is_smooth_gfx92a(a.device)):
             return False, None
         if bias is not None:
             return False, None
@@ -779,7 +856,8 @@ def mqa_logits(
     ke: torch.Tensor,
     kv_scale: Optional[torch.Tensor] = None,
     clean_logit: bool = True,
-    D_out: Optional[torch.Tensor] = None
+    D_out: Optional[torch.Tensor] = None,
+    native_int8: bool = False,
 ) -> torch.Tensor:
     """Compute MQA logits using the selected native backend.
 
@@ -794,6 +872,8 @@ def mqa_logits(
     four-byte alignment. With clean_logit=False, only in-window values are
     defined and completely skipped tiles preserve D_out.
     Weights must already include any required Q quantization scale.
+    native_int8=True selects the stride-aware INT8 backend for this call only,
+    without changing the process-wide backend for BF16/FP8 or other callers.
     """
     q_seq_len, num_heads, head_dim = Q.shape
     kv_seq_len = K.shape[0]
@@ -801,10 +881,11 @@ def mqa_logits(
     assert num_heads in [1, 2, 4, 8, 16, 32, 64, 128], "num_heads only support [1, 2, 4, 8, 16, 32, 64, 128]"
     assert head_dim == 128, "head_dim only support 128"
     
+    selection = {"native_int8": True} if native_int8 else {}
     outs = op.mqa_logits(
         Q, K, Weights, ks, ke, 
         q_seq_len, kv_seq_len, num_heads, head_dim, 
-        kv_scale, clean_logit, D_out
+        kv_scale, clean_logit, D_out, **selection
     )
     return outs
 
@@ -1053,6 +1134,79 @@ def paged_mqa_logits(
         clean_logits,
         is_prefill)
     return logits
+
+
+@functools.lru_cache(maxsize=2)
+def _get_grouped_int8_paged_mqa_kernel(fused_tail=False):
+    # C++ owns layout eligibility and the native fallback.
+    if getattr(op, "PAGED_MQA_GROUPED_INT8_VERSION", 0) < 3:
+        return None
+    if fused_tail:
+        kernel = getattr(op, "paged_mqa_logits_grouped_int8_fused_tail", None)
+        if kernel is not None:
+            return kernel
+    # Older native builds can still use grouped MQA with a separate tail clear.
+    return getattr(op, "paged_mqa_logits_grouped_int8", None)
+
+
+def _run_grouped_int8_paged_mqa_logits(
+        q, fused_kv_cache, weights, context_lens, block_table,
+        max_context_len, rows_per_request, fused_tail):
+    kernel = _get_grouped_int8_paged_mqa_kernel(fused_tail)
+    rows = q.shape[0] if q.ndim == 4 else 0
+    if (kernel is not None and q.is_cuda and q.dtype == torch.int8
+            and isinstance(rows_per_request, int)
+            and not isinstance(rows_per_request, bool)
+            and rows_per_request > 1 and rows > 0
+            and rows % rows_per_request == 0
+            and 65536 <= max_context_len <= 1048576):
+        schedule = select_grouped_int8_paged_mqa_schedule(
+            rows_per_request, rows // rows_per_request)
+        if schedule is not None:
+            return kernel(
+                q, fused_kv_cache, weights, context_lens, block_table,
+                max_context_len, schedule.persistent_ctas, schedule.waves,
+                schedule.tiles, rows_per_request)
+    return paged_mqa_logits(
+        q, fused_kv_cache, weights, context_lens, block_table,
+        None, max_context_len, clean_logits=True)
+
+
+def paged_mqa_logits_grouped_int8(
+        q: torch.Tensor,
+        fused_kv_cache: torch.Tensor,
+        weights: torch.Tensor,
+        context_lens: torch.Tensor,
+        block_table: torch.Tensor,
+        max_context_len: int,
+        *,
+        rows_per_request: int) -> torch.Tensor:
+    """Reuse request-local KV with a generic shape-based schedule.
+
+    The grouped reduction remains opt-in and is not bit-exact to native.
+    """
+    return _run_grouped_int8_paged_mqa_logits(
+        q, fused_kv_cache, weights, context_lens, block_table,
+        max_context_len, rows_per_request, False)
+
+
+def paged_mqa_logits_grouped_int8_fused_tail(
+        q: torch.Tensor,
+        fused_kv_cache: torch.Tensor,
+        weights: torch.Tensor,
+        context_lens: torch.Tensor,
+        block_table: torch.Tensor,
+        max_context_len: int,
+        *,
+        rows_per_request: int) -> torch.Tensor:
+    """Initialize unwritten logits suffixes inside grouped MQA.
+
+    Uses the same schedule and logits arithmetic as grouped INT8 MQA.
+    Unwritten and padded columns retain the same negative-infinity mask.
+    """
+    return _run_grouped_int8_paged_mqa_logits(
+        q, fused_kv_cache, weights, context_lens, block_table,
+        max_context_len, rows_per_request, True)
 
 
 def page_mqa_logits_sparse_mask(

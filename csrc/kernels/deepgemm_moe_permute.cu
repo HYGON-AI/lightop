@@ -957,10 +957,11 @@ __global__ void ep_gather_kernel(
     const int topk_num,
     const int expert_map_size,
     const bool has_expert_map,
-    const int num_tokens                         
+    const int num_tokens,
+    const bool accumulate
 ) {
   
-    constexpr int VEC_SIZE = 8;
+    constexpr int VEC_SIZE = 16 / sizeof(scalar_t);
     using VecType = AlignedVector<scalar_t, VEC_SIZE>;
 
     const int col_offset_base = blockIdx.x * blockDim.x * VEC_SIZE;
@@ -1010,14 +1011,23 @@ __global__ void ep_gather_kernel(
              }
         }
 
-        VecType out_vec;
-        #pragma unroll
-        for (int i = 0; i < VEC_SIZE; ++i) {
-            out_vec.val[i] = static_cast<scalar_t>(acc[i]);
-        }
-
         size_t out_offset = static_cast<size_t>(token_idx) * hidden_size + feat_idx;
         VecType* out_vec_ptr = reinterpret_cast<VecType*>(output_tensor + out_offset);
+
+        VecType out_vec;
+        if (accumulate) {
+            const VecType prior_vec = *out_vec_ptr;
+            #pragma unroll
+            for (int i = 0; i < VEC_SIZE; ++i) {
+                out_vec.val[i] = static_cast<scalar_t>(
+                    acc[i] + static_cast<float>(prior_vec.val[i]));
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < VEC_SIZE; ++i) {
+                out_vec.val[i] = static_cast<scalar_t>(acc[i]);
+            }
+        }
         *out_vec_ptr = out_vec;
     }
 }
@@ -1214,7 +1224,8 @@ void launch_ep_gather(
     const torch::Tensor &topk_weights, const torch::Tensor &inv_perm,
     const int *expert_map_ptr, int expert_map_size, torch::Tensor &output,
     int hidden_size, int topk_num, bool has_expert_map, int num_tokens,
-    dim3 grid, dim3 block, cudaStream_t stream, bool specialize_k8) {
+    dim3 grid, dim3 block, cudaStream_t stream, bool specialize_k8,
+    bool accumulate) {
   const scalar_t *a_ptr = a.data_ptr<scalar_t>();
   const TopKType *topk_ids_ptr = topk_ids.data_ptr<TopKType>();
   const float *topk_weights_ptr = topk_weights.data_ptr<float>();
@@ -1224,7 +1235,7 @@ void launch_ep_gather(
   if (specialize_k8) {
     ep_gather_kernel<scalar_t, TopKType, 8, true><<<grid, block, 0, stream>>>(
         a_ptr, topk_ids_ptr, topk_weights_ptr, inv_perm_ptr, nullptr,
-        output_ptr, hidden_size, 8, 0, false, num_tokens);
+        output_ptr, hidden_size, 8, 0, false, num_tokens, accumulate);
     return;
   }
 
@@ -1232,23 +1243,23 @@ void launch_ep_gather(
     ep_gather_kernel<scalar_t, TopKType, 2><<<grid, block, 0, stream>>>(
         a_ptr, topk_ids_ptr, topk_weights_ptr, inv_perm_ptr, expert_map_ptr,
         output_ptr, hidden_size, topk_num, expert_map_size, has_expert_map,
-        num_tokens);
+        num_tokens, accumulate);
   } else if (topk_num <= 4) {
     ep_gather_kernel<scalar_t, TopKType, 4><<<grid, block, 0, stream>>>(
         a_ptr, topk_ids_ptr, topk_weights_ptr, inv_perm_ptr, expert_map_ptr,
         output_ptr, hidden_size, topk_num, expert_map_size, has_expert_map,
-        num_tokens);
+        num_tokens, accumulate);
   } else if (topk_num <= 8) {
     ep_gather_kernel<scalar_t, TopKType, 8><<<grid, block, 0, stream>>>(
         a_ptr, topk_ids_ptr, topk_weights_ptr, inv_perm_ptr, expert_map_ptr,
         output_ptr, hidden_size, topk_num, expert_map_size, has_expert_map,
-        num_tokens);
+        num_tokens, accumulate);
   } else {
     ep_gather_kernel<scalar_t, TopKType, EP_MAX_TOPK>
         <<<grid, block, 0, stream>>>(
             a_ptr, topk_ids_ptr, topk_weights_ptr, inv_perm_ptr,
             expert_map_ptr, output_ptr, hidden_size, topk_num,
-            expert_map_size, has_expert_map, num_tokens);
+            expert_map_size, has_expert_map, num_tokens, accumulate);
   }
 }
 
@@ -1260,7 +1271,8 @@ void ep_gather(
     torch::Tensor& inv_perm,     
     torch::optional<torch::Tensor> expert_map,
     torch::Tensor& output,
-    bool specialize_k8
+    bool specialize_k8,
+    bool accumulate
 ) {
  
     const int num_tokens = output.size(0);
@@ -1326,23 +1338,14 @@ void ep_gather(
             TORCH_CHECK(hidden_size % VEC_SIZE == 0, "Hidden size must be divisible by vector size");
 
             int threads_per_block = 256;
-            int elements_per_thread = VEC_SIZE;
-            int elements_per_block = threads_per_block * elements_per_thread;
-            int grid_x = (hidden_size + elements_per_block - 1) / elements_per_block;
-            int grid_y = num_tokens;
-
-            bool is_deepseek_config = (hidden_size == 7168) && (VEC_SIZE == 8);
-            // 7168 * 8 128线程*8 = 7168 loop 8次
-            if (is_deepseek_config) {
+            const bool is_deepseek_config = hidden_size == 7168 && VEC_SIZE == 8;
+            const bool is_4096_config = hidden_size == 4096 && num_tokens >= 256 && num_tokens <= 512;
+            if (is_deepseek_config || is_4096_config) {
                 threads_per_block = 128;
-                grid_x = 7;
             }
-
-            if(num_tokens >= 256 && num_tokens <= 512 && hidden_size == 4096) {
-                threads_per_block = 128;
-                grid_x = 4;
-            };
-            // if (grid_y > 65535) grid_y = 65535;
+            const int elements_per_block = threads_per_block * VEC_SIZE;
+            const int grid_x = (hidden_size + elements_per_block - 1) / elements_per_block;
+            const int grid_y = num_tokens;
             dim3 block(threads_per_block);
             dim3 grid(grid_x, grid_y);
 
@@ -1352,12 +1355,14 @@ void ep_gather(
                 launch_ep_gather<scalar_t, int32_t>(
                     *a_tensor, topk_ids, topk_weights, inv_perm,
                     expert_map_ptr, expert_map_size, output, hidden_size,
-                    topk_num, has_expert_map, num_tokens, grid, block, stream, specialize_k8);
+                    topk_num, has_expert_map, num_tokens, grid, block, stream, specialize_k8,
+                    accumulate);
             } else {
                 launch_ep_gather<scalar_t, int64_t>(
                     *a_tensor, topk_ids, topk_weights, inv_perm,
                     expert_map_ptr, expert_map_size, output, hidden_size,
-                    topk_num, has_expert_map, num_tokens, grid, block, stream, specialize_k8);
+                    topk_num, has_expert_map, num_tokens, grid, block, stream, specialize_k8,
+                    accumulate);
             }
         }
     );

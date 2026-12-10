@@ -32,16 +32,21 @@ if _int8_method not in ("segments", "native", "triton"):
     raise ValueError("LIGHTOP_PER_TOKEN_INT8_METHOD must be segments, native, or triton")
 
 
-def per_token_quant_int8(x):
+try_stage_moe_int8_out = getattr(lightop_native, "try_stage_moe_int8_out", None)
+
+
+def per_token_quant_int8(x, *, use_native: bool = False):
     """Apply symmetric per-token INT8 quantization.
 
     The DeepSeek-V4 prefill workload uses a native HIP fast path for its
     BF16 ``[262144, 128]`` query matrix. MiniMax BF16 dense rows of widths
     3072, 6144 and 12288 use an exact three-segment reduction.
     LIGHTOP_PER_TOKEN_INT8_METHOD selects segments, native, or original triton. Other inputs retain the existing
-    Triton implementation and its public behavior.
+    Triton implementation and its public behavior. Set use_native to
+    request the native BF16 operator directly, including its supported
+    wide rows on gfx936.
     """
-    if (
+    if use_native or (
         x.ndim >= 1
         and x.is_cuda
         and torch.version.hip is not None

@@ -4,6 +4,7 @@
 #pragma once
 #include "softmax.h"
 #include <torch/autograd.h>
+#include <cstring>
 #include <limits>
 #include <stdint.h>
 #include <ATen/ATen.h>
@@ -304,7 +305,8 @@ __global__ void softmax_fused_kernel(
         atomicMax(&global_max[row], block_max);
         __threadfence(); 
         atomicAdd(&sync_counters[row], 1);
-        while(*(volatile int*)&sync_counters[row] < blocks_per_row);
+        while(atomicAdd(&sync_counters[row], 0) < blocks_per_row);
+        __threadfence();
     }
     __syncthreads(); 
 
@@ -315,14 +317,15 @@ __global__ void softmax_fused_kernel(
 
 
     float local_sum = 0.0f;
+    float exp_cache[VEC_NUM_PER_THREAD][VEC_SIZE];
     #pragma unroll
     for(int i = 0; i < VEC_NUM_PER_THREAD; ++i) {
         #pragma unroll
         for(int k = 0; k < VEC_SIZE; ++k) {
             float val = to_float_large(loaded_vecs[i].val[k]);
             float res = __expf(val - final_global_max);
+            exp_cache[i][k] = res;
             local_sum += res;
-            from_float_large(loaded_vecs[i].val[k], res);
         }
     }
     
@@ -333,7 +336,8 @@ __global__ void softmax_fused_kernel(
         atomicAdd(&global_sum[row], block_sum);
         __threadfence();
         atomicAdd(&sync_counters[row], 1);
-        while(*(volatile int*)&sync_counters[row] < 2 * blocks_per_row);
+        while(atomicAdd(&sync_counters[row], 0) < 2 * blocks_per_row);
+        __threadfence();
     }
     __syncthreads();
 
@@ -348,8 +352,7 @@ __global__ void softmax_fused_kernel(
         VecType out_vec;
         #pragma unroll
         for(int k = 0; k < VEC_SIZE; ++k) {
-            float val_exp = to_float_large(loaded_vecs[i].val[k]);
-            float res = val_exp * inv_global_sum;
+            float res = exp_cache[i][k] * inv_global_sum;
             from_float_large(out_vec.val[k], res);
         }
         
@@ -427,6 +430,7 @@ __global__ void softmax_fused_kernel_block_align(
         atomicAdd(&sync_counters[row], 1);
         
         while(atomicAdd(&sync_counters[row], 0) < blocks_per_row);
+        __threadfence();
     }
     __syncthreads(); 
 
@@ -436,14 +440,15 @@ __global__ void softmax_fused_kernel_block_align(
     float final_global_max = shared_val;
 
     float local_sum = 0.0f;
+    float exp_cache[VEC_NUM_PER_THREAD][VEC_SIZE];
     #pragma unroll
     for(int i = 0; i < VEC_NUM_PER_THREAD; ++i) {
         #pragma unroll
         for(int k = 0; k < VEC_SIZE; ++k) {
             float val = to_float_large(loaded_vecs[i].val[k]);
             float res = __expf(val - final_global_max);
+            exp_cache[i][k] = res;
             local_sum += res;
-            from_float_large(loaded_vecs[i].val[k], res);
         }
     }
     
@@ -461,6 +466,7 @@ __global__ void softmax_fused_kernel_block_align(
 
   
         while(atomicAdd(&sync_counters[row], 0) < 2 * blocks_per_row);
+        __threadfence();
     }
     __syncthreads();
 
@@ -474,8 +480,7 @@ __global__ void softmax_fused_kernel_block_align(
         VecType out_vec;
         #pragma unroll
         for(int k = 0; k < VEC_SIZE; ++k) {
-            float val_exp = to_float_large(loaded_vecs[i].val[k]);
-            float res = val_exp * inv_global_sum;
+            float res = exp_cache[i][k] * inv_global_sum;
             from_float_large(out_vec.val[k], res);
         }
         
@@ -484,6 +489,57 @@ __global__ void softmax_fused_kernel_block_align(
         }
     }
 }
+#ifdef USE_ROCM
+    constexpr int fp32_wave_softmax_cols = 2048;
+    constexpr int fp32_wave_softmax_rows_per_block = 4;
+    constexpr int fp32_wave_softmax_vec = 4;
+
+    __global__ void softmax_fp32_2048_wave(const float* __restrict__ input,
+                                         float* __restrict__ output, int rows) {
+        const int row = blockIdx.x * fp32_wave_softmax_rows_per_block + threadIdx.x / WARP_SIZE;
+        if (row >= rows) return;
+
+        using Vec = at::native::memory::aligned_vector<float, fp32_wave_softmax_vec>;
+        constexpr int vectors_per_row = fp32_wave_softmax_cols / fp32_wave_softmax_vec;
+        constexpr int vectors_per_lane = vectors_per_row / WARP_SIZE;
+        const int lane = threadIdx.x % WARP_SIZE;
+        const auto row_offset = static_cast<int64_t>(row) * fp32_wave_softmax_cols;
+        const auto* row_input = reinterpret_cast<const Vec*>(input + row_offset);
+        auto* row_output = reinterpret_cast<Vec*>(output + row_offset);
+
+        Vec values[vectors_per_lane];
+        float local_max = -FLT_MAX;
+        #pragma unroll
+        for (int i = 0; i < vectors_per_lane; ++i) {
+            values[i] = row_input[lane + i * WARP_SIZE];
+            #pragma unroll
+            for (int j = 0; j < fp32_wave_softmax_vec; ++j) {
+                local_max = fmaxf(local_max, values[i].val[j]);
+            }
+        }
+        const float row_max = warpReduceMax(local_max);
+
+        float local_sum = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < vectors_per_lane; ++i) {
+            #pragma unroll
+            for (int j = 0; j < fp32_wave_softmax_vec; ++j) {
+                values[i].val[j] = __expf(values[i].val[j] - row_max);
+                local_sum += values[i].val[j];
+            }
+        }
+        const float inv_sum = 1.0f / warpReduceSum(local_sum);
+        #pragma unroll
+        for (int i = 0; i < vectors_per_lane; ++i) {
+            #pragma unroll
+            for (int j = 0; j < fp32_wave_softmax_vec; ++j) {
+                values[i].val[j] *= inv_sum;
+            }
+            row_output[lane + i * WARP_SIZE] = values[i];
+        }
+    }
+#endif
+
     template<typename scalar_t, int VEC, int BLOCK_SIZE>
     __global__ void softmax_opt_kernel(
         scalar_t* __restrict__ input,
@@ -634,7 +690,7 @@ Tensor fuse_softmax_forward_autograd(const Tensor &input, const int64_t dim, con
         int element_size = input_.element_size(); 
         int vec_size_conf = (element_size == 4) ? 4 : 8;
 
-        if (cols > 16384 && cols % vec_size_conf == 0 && is_supported_type) {
+        if (cols >= 16384 && cols % vec_size_conf == 0 && is_supported_type) {
              auto output = at::empty_like(input_);
     
              auto stream = at::cuda::getCurrentCUDAStream().stream();
@@ -671,9 +727,22 @@ Tensor fuse_softmax_forward_autograd(const Tensor &input, const int64_t dim, con
                  });
              }
              return output;
-        }else if(cols <= 16384 && is_supported_type && cols % 8 == 0){
+        }else if(cols < 16384 && is_supported_type && cols % 8 == 0){
              auto output = at::empty_like(input_);
              auto stream = at::cuda::getCurrentCUDAStream().stream();
+#ifdef USE_ROCM
+             if (cols == fp32_wave_softmax_cols && rows >= 1024 && rows <= 3072 &&
+                 input_.scalar_type() == at::kFloat &&
+                 reinterpret_cast<uintptr_t>(input_.data_ptr()) % (fp32_wave_softmax_vec * sizeof(float)) == 0 &&
+                 std::strncmp(at::cuda::getDeviceProperties(input_.get_device())->gcnArchName,
+                              "gfx936", 6) == 0) {
+                 constexpr int rows_per_block = fp32_wave_softmax_rows_per_block;
+                 const int blocks = (rows - 1) / rows_per_block + 1;
+                 softmax_fp32_2048_wave<<<blocks, rows_per_block * WARP_SIZE, 0, stream>>>(
+                     input_.data_ptr<float>(), output.data_ptr<float>(), rows);
+                 return output;
+             }
+#endif
 
              if (input_.scalar_type() == at::ScalarType::BFloat16) {
                  launch_softmax_opt_dispatch<uint16_t>(
