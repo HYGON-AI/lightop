@@ -48,6 +48,14 @@ from .scaled_masked_softmax import FusedScaleMaskSoftmax,FusedScaleMaskSoftmaxDr
 from .groupnorm import GroupNorm ,CeluGN,GNSilu
 from .reduce import sum, mean,topk
 from .ops_basic import (
+    reduce_max,
+    reduce_max_out,
+    reduce_min,
+    reduce_min_out,
+    index_select,
+    index_select_out,
+    index_add,
+    index_add_out,
     embedding,
     gather,
     scatter,
