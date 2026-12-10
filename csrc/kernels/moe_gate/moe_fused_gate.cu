@@ -8,6 +8,9 @@
 #include <torch/all.h>
 #include <cfloat>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <type_traits>
 #include <hip/hip_bf16.h>
 
@@ -577,6 +580,8 @@ __global__ void moe_fused_gate_kernel_gourp1(
   double routed_scaling_factor,
   bool apply_routed_scaling_factor_on_output,
   bool output_indices_int64,
+  const int32_t* num_token_non_padded_i32,
+  const int64_t* num_token_non_padded_i64,
   Params params) 
 {
   constexpr float Negative_inf = -FLT_MAX;
@@ -694,17 +699,28 @@ __global__ void moe_fused_gate_kernel_gourp1(
 
   if (thread_group_idx < TOPK) { 
     int const out_idx = TOPK * thread_row + thread_group_idx;
+    bool is_padded = false;
+    if (num_token_non_padded_i32 != nullptr) {
+      is_padded =
+          thread_row >= static_cast<int64_t>(*num_token_non_padded_i32);
+    } else if (num_token_non_padded_i64 != nullptr) {
+      is_padded = thread_row >= *num_token_non_padded_i64;
+    }
     // Scaling is an API option, not a property of the expert count.  In
     // particular, HY V4 uses 256 experts with routed_scaling_factor=2.827.
     float route_scale = apply_routed_scaling_factor_on_output &&
             routed_scaling_factor > 0.0
         ? static_cast<float>(routed_scaling_factor)
         : 1.0f;
-    output_ptr[out_idx] = (my_stored_prob / output_sum) * route_scale;
+    output_ptr[out_idx] =
+        is_padded ? 0.0f : (my_stored_prob / output_sum) * route_scale;
+    int64_t const final_idx =
+        is_padded ? -1LL : static_cast<int64_t>(my_stored_idx);
     if (output_indices_int64) {
-      static_cast<int64_t*>(indices_ptr)[out_idx] = static_cast<int64_t>(my_stored_idx);
+      static_cast<int64_t*>(indices_ptr)[out_idx] = final_idx;
     } else {
-      static_cast<int32_t*>(indices_ptr)[out_idx] = static_cast<int32_t>(my_stored_idx);
+      static_cast<int32_t*>(indices_ptr)[out_idx] =
+          static_cast<int32_t>(final_idx);
     }
   }
 }
@@ -1225,6 +1241,8 @@ __global__ void moe_fused_gate_kernel(
             routed_scaling_factor, \
             apply_routed_scaling_factor_on_output, \
             output_indices_int64, \
+            num_token_non_padded_i32, \
+            num_token_non_padded_i64, \
             params_spec);        \
     } else if (topk == 8) { \
         moe_fused_gate_kernel_gourp1<T, T_bias, decltype(params_spec), VPT, EXPERTS, 8> \
@@ -1238,6 +1256,8 @@ __global__ void moe_fused_gate_kernel(
             routed_scaling_factor, \
             apply_routed_scaling_factor_on_output, \
             output_indices_int64, \
+            num_token_non_padded_i32, \
+            num_token_non_padded_i64, \
             params_spec);        \
     } else if (topk == 14) { \
         moe_fused_gate_kernel_gourp1<T, T_bias, decltype(params_spec), VPT, EXPERTS, 14> \
@@ -1251,6 +1271,8 @@ __global__ void moe_fused_gate_kernel(
             routed_scaling_factor, \
             apply_routed_scaling_factor_on_output, \
             output_indices_int64, \
+            num_token_non_padded_i32, \
+            num_token_non_padded_i64, \
             params_spec);        \
     } else if (topk == 22) { \
         moe_fused_gate_kernel_gourp1<T, T_bias, decltype(params_spec), VPT, EXPERTS, 22> \
@@ -1264,6 +1286,8 @@ __global__ void moe_fused_gate_kernel(
            routed_scaling_factor, \
            apply_routed_scaling_factor_on_output, \
            output_indices_int64, \
+           num_token_non_padded_i32, \
+           num_token_non_padded_i64, \
            params_spec);        \
    } \
     dispatched = true; \
@@ -1310,6 +1334,233 @@ __global__ void moe_fused_gate_kernel(
    dispatched = true; \
  } while (0)
 
+// 16-lane DPP single-group MoE gate for gfx938: eliminates scratch arrays and
+// LDS/sub-warp shuffle overhead via unrolled compare-clear and DPP butterfly.
+constexpr int kDppLanes = 16;
+constexpr int kDppRowsPerBlock = 4;
+constexpr float kDppLog2e = 1.44269504089f;
+
+template <typename T, int N>
+__device__ __forceinline__ void load_float_16b(
+    const T* __restrict__ p,
+    float (&v)[N]) {
+  constexpr int kChunks = N * sizeof(T) / 16;
+  static_assert(N * sizeof(T) % 16 == 0, "16B aligned lane slices only");
+  uint4 raw[kChunks];
+  #pragma unroll
+  for (int i = 0; i < kChunks; ++i) {
+    raw[i] = reinterpret_cast<const uint4*>(p)[i];
+  }
+  if constexpr (sizeof(T) == 4) {
+    const float* f = reinterpret_cast<const float*>(raw);
+    #pragma unroll
+    for (int i = 0; i < N; ++i) {
+      v[i] = f[i];
+    }
+  } else {
+    const uint16_t* h = reinterpret_cast<const uint16_t*>(raw);
+    #pragma unroll
+    for (int i = 0; i < N; ++i) {
+      v[i] = __uint_as_float(static_cast<uint32_t>(h[i]) << 16);
+    }
+  }
+}
+
+__device__ __forceinline__ uint32_t dpp_ord_key(float f) {
+  if (f == 0.0f) f = 0.0f;
+  const uint32_t u = __float_as_uint(f);
+  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+#if defined(__gfx938__)
+template <int Ctrl>
+__device__ __forceinline__ uint32_t gate_dpp(uint32_t v) {
+  return static_cast<uint32_t>(
+      __builtin_amdgcn_update_dpp(0, static_cast<int>(v), Ctrl, 0xF, 0xF, false));
+}
+
+template <int Ctrl>
+__device__ __forceinline__ void gate_max_step(
+    uint32_t& hi,
+    uint32_t& lo,
+    float& p) {
+  const uint32_t ohi = gate_dpp<Ctrl>(hi);
+  const uint32_t olo = gate_dpp<Ctrl>(lo);
+  const float op = __uint_as_float(gate_dpp<Ctrl>(__float_as_uint(p)));
+  const uint64_t mine = (static_cast<uint64_t>(hi) << 32) | lo;
+  const uint64_t other = (static_cast<uint64_t>(ohi) << 32) | olo;
+  if (other > mine) {
+    hi = ohi;
+    lo = olo;
+    p = op;
+  }
+}
+#endif
+
+template <typename TL, typename TB, int E, int K>
+__global__ __launch_bounds__(kDppLanes * kDppRowsPerBlock)
+void moe_gate_topk_dpp_kernel(
+    const TL* __restrict__ logits,
+    const TB* __restrict__ bias,
+    float* __restrict__ weights,
+    void* __restrict__ ids,
+    int64_t rows,
+    float route_scale,
+    bool output_indices_int64,
+    const int32_t* __restrict__ non_padded_i32,
+    const int64_t* __restrict__ non_padded_i64) {
+#if defined(__gfx938__)
+  constexpr int V = E / kDppLanes;
+  const int lane = threadIdx.x % kDppLanes;
+  const int64_t row =
+      static_cast<int64_t>(blockIdx.x) * kDppRowsPerBlock +
+      threadIdx.x / kDppLanes;
+  // Trailing lanes stay active on row 0 so every 16-lane DPP row stays full.
+  const int64_t r = row < rows ? row : 0;
+  const int start = lane * V;
+
+  float score[V];
+  float prob[V];
+  {
+    float x[V];
+    float b[V];
+    load_float_16b(logits + r * E + start, x);
+    load_float_16b(bias + start, b);
+    #pragma unroll
+    for (int i = 0; i < V; ++i) {
+      prob[i] = 1.0f / (1.0f + __builtin_amdgcn_exp2f(-x[i] * kDppLog2e));
+      score[i] = b[i] + prob[i];
+    }
+  }
+
+  float sum = 0.0f;
+  float my_prob = 0.0f;
+  int my_id = 0;
+  #pragma unroll
+  for (int k = 0; k < K; ++k) {
+    float best = -FLT_MAX;
+    float best_prob = prob[0];
+    int best_id = start;
+    #pragma unroll
+    for (int i = 0; i < V; ++i) {
+      if (score[i] > best) {
+        best = score[i];
+        best_id = start + i;
+        best_prob = prob[i];
+      }
+    }
+    uint32_t hi = dpp_ord_key(best);
+    uint32_t lo = ~static_cast<uint32_t>(best_id);
+    gate_max_step<0x128>(hi, lo, best_prob);  // row_ror:8
+    gate_max_step<0x124>(hi, lo, best_prob);  // row_ror:4
+    gate_max_step<0x4E>(hi, lo, best_prob);   // quad_perm [2,3,0,1]
+    gate_max_step<0xB1>(hi, lo, best_prob);   // quad_perm [1,0,3,2]
+    const int winner = static_cast<int>(~lo);
+    const int off = winner - start;
+    #pragma unroll
+    for (int i = 0; i < V; ++i) {
+      score[i] = (off == i) ? -FLT_MAX : score[i];
+    }
+    sum += best_prob;
+    if (lane == k) {
+      my_prob = best_prob;
+      my_id = winner;
+    }
+  }
+
+  if (row < rows && lane < K) {
+    const int64_t o = row * K + lane;
+    bool pad = false;
+    if (non_padded_i32 != nullptr) {
+      pad = row >= static_cast<int64_t>(*non_padded_i32);
+    } else if (non_padded_i64 != nullptr) {
+      pad = row >= *non_padded_i64;
+    }
+    weights[o] = pad ? 0.0f : (my_prob / sum) * route_scale;
+    const int64_t final_id = pad ? -1LL : static_cast<int64_t>(my_id);
+    if (output_indices_int64) {
+      static_cast<int64_t*>(ids)[o] = final_id;
+    } else {
+      static_cast<int32_t*>(ids)[o] = static_cast<int32_t>(final_id);
+    }
+  }
+#endif
+}
+
+template <typename TL, typename TB, int E>
+void launch_moe_gate_dpp_e(
+    const void* x,
+    const void* b,
+    float* wp,
+    void* ip,
+    int64_t rows,
+    int64_t topk,
+    float route_scale,
+    bool output_indices_int64,
+    const int32_t* np_i32,
+    const int64_t* np_i64,
+    cudaStream_t stream) {
+  const dim3 grid(static_cast<unsigned int>((rows + kDppRowsPerBlock - 1) / kDppRowsPerBlock));
+  const dim3 block(kDppLanes * kDppRowsPerBlock);
+  const auto* xl = reinterpret_cast<const TL*>(x);
+  const auto* bl = reinterpret_cast<const TB*>(b);
+  switch (topk) {
+    case 7:
+      moe_gate_topk_dpp_kernel<TL, TB, E, 7><<<grid, block, 0, stream>>>(
+          xl, bl, wp, ip, rows, route_scale, output_indices_int64, np_i32, np_i64);
+      break;
+    case 8:
+      moe_gate_topk_dpp_kernel<TL, TB, E, 8><<<grid, block, 0, stream>>>(
+          xl, bl, wp, ip, rows, route_scale, output_indices_int64, np_i32, np_i64);
+      break;
+    case 14:
+      moe_gate_topk_dpp_kernel<TL, TB, E, 14><<<grid, block, 0, stream>>>(
+          xl, bl, wp, ip, rows, route_scale, output_indices_int64, np_i32, np_i64);
+      break;
+    default:
+      TORCH_CHECK(false, "moe_gate_topk_dpp: unsupported topk ", topk);
+  }
+}
+
+template <typename TL, typename TB>
+void launch_moe_gate_dpp_t(
+    const torch::Tensor& input,
+    const torch::Tensor& bias,
+    torch::Tensor& output,
+    torch::Tensor& indices,
+    int64_t topk,
+    float route_scale,
+    bool output_indices_int64,
+    const int32_t* np_i32,
+    const int64_t* np_i64,
+    cudaStream_t stream) {
+  const int64_t rows = input.size(0);
+  const void* x = input.data_ptr();
+  const void* b = bias.data_ptr();
+  float* wp = output.data_ptr<float>();
+  void* ip = indices.data_ptr();
+  switch (input.size(1)) {
+    case 128:
+      launch_moe_gate_dpp_e<TL, TB, 128>(
+          x, b, wp, ip, rows, topk, route_scale, output_indices_int64, np_i32, np_i64, stream);
+      break;
+    case 256:
+      launch_moe_gate_dpp_e<TL, TB, 256>(
+          x, b, wp, ip, rows, topk, route_scale, output_indices_int64, np_i32, np_i64, stream);
+      break;
+    case 384:
+      launch_moe_gate_dpp_e<TL, TB, 384>(
+          x, b, wp, ip, rows, topk, route_scale, output_indices_int64, np_i32, np_i64, stream);
+      break;
+    case 512:
+      launch_moe_gate_dpp_e<TL, TB, 512>(
+          x, b, wp, ip, rows, topk, route_scale, output_indices_int64, np_i32, np_i64, stream);
+      break;
+    default:
+      TORCH_CHECK(false, "moe_gate_topk_dpp: unsupported expert count ", input.size(1));
+  }
+}
+
 #define LAUNCH_MOE_GATE_K3_896_GROUP1_TOP16(T, T_bias) \
  do { \
    constexpr int WARPS_PER_BLOCK_K3 = 4; \
@@ -1337,7 +1588,8 @@ std::vector<torch::Tensor> moe_fused_gate(
    int64_t n_share_experts_fusion,
    double routed_scaling_factor,
    bool apply_routed_scaling_factor_on_output,
-   bool output_indices_int64) {
+   bool output_indices_int64,
+   torch::optional<torch::Tensor> num_token_non_padded = torch::nullopt) {
  TORCH_CHECK(input.dim() == 2,
              "moe_fused_gate: input must have shape [tokens, experts], got ",
              input.sizes());
@@ -1407,6 +1659,30 @@ std::vector<torch::Tensor> moe_fused_gate(
              "only for group=1 specialized kernels; got experts=", num_experts,
              ", groups=", num_expert_group, ", topk_group=", topk_group,
              ", topk=", topk, ", shared=", n_share_experts_fusion);
+
+ const int32_t* num_token_non_padded_i32 = nullptr;
+ const int64_t* num_token_non_padded_i64 = nullptr;
+ if (num_token_non_padded.has_value()) {
+   TORCH_CHECK(supported_group1,
+               "moe_fused_gate: num_token_non_padded is currently supported "
+               "only for group=1 specialized kernels; got experts=", num_experts,
+               ", groups=", num_expert_group, ", topk_group=", topk_group,
+               ", topk=", topk, ", shared=", n_share_experts_fusion);
+   const auto& count = num_token_non_padded.value();
+   TORCH_CHECK(count.is_cuda() && count.device() == input.device(),
+               "moe_fused_gate: num_token_non_padded must be on the input CUDA/ROCm device");
+   TORCH_CHECK(count.is_contiguous() && count.numel() == 1,
+               "moe_fused_gate: num_token_non_padded must be contiguous with one element");
+   if (count.scalar_type() == at::kInt) {
+     num_token_non_padded_i32 = count.data_ptr<int32_t>();
+   } else if (count.scalar_type() == at::kLong) {
+     num_token_non_padded_i64 = count.data_ptr<int64_t>();
+   } else {
+     TORCH_CHECK(false,
+                 "moe_fused_gate: num_token_non_padded must be int32 or int64, got ",
+                 count.scalar_type());
+   }
+ }
 
  const auto input_type = input.scalar_type();
  const auto bias_type = bias.scalar_type();
@@ -1529,6 +1805,52 @@ std::vector<torch::Tensor> moe_fused_gate(
      num_expert_group == 1 && topk_group == 1) {
     TORCH_CHECK(num_experts == 128 || num_experts == 160 || num_experts == 192 || num_experts == 256 || num_experts == 288 || num_experts == 384 || num_experts == 512, 
                 "(topk=7, 8, 14, or 22, expert_group=1) only supports 128, 160, 192, 256, 288, 384, or 512 experts. Got ", num_experts);
+    const char* decode_opt_env = std::getenv("LIGHTOP_GFX938_DECODE_OPT");
+    const bool use_decode_opt =
+        decode_opt_env != nullptr && std::strcmp(decode_opt_env, "1") == 0;
+    const auto* dpp_props = at::cuda::getCurrentDeviceProperties();
+    const bool use_dpp_gate =
+        use_decode_opt &&
+        std::strncmp(dpp_props->gcnArchName, "gfx938", 6) == 0 &&
+        n_share_experts_fusion == 0 &&
+        (topk == 7 || topk == 8 || topk == 14) &&
+        (num_experts == 128 || num_experts == 256 ||
+         num_experts == 384 || num_experts == 512) &&
+        (input_type == at::kFloat || input_type == at::kBFloat16) &&
+        (bias_type == at::kFloat || bias_type == at::kBFloat16) &&
+        (reinterpret_cast<uintptr_t>(input.data_ptr()) % 16 == 0) &&
+        (reinterpret_cast<uintptr_t>(bias.data_ptr()) % 16 == 0);
+    if (use_dpp_gate) {
+      const float dpp_route_scale =
+          apply_routed_scaling_factor_on_output && routed_scaling_factor > 0.0
+              ? static_cast<float>(routed_scaling_factor)
+              : 1.0f;
+      const bool xb = input_type == at::kBFloat16;
+      const bool bb = bias_type == at::kBFloat16;
+      if (xb && bb) {
+        launch_moe_gate_dpp_t<uint16_t, uint16_t>(
+            input, bias, output, indices, topk, dpp_route_scale,
+            output_indices_int64, num_token_non_padded_i32,
+            num_token_non_padded_i64, stream);
+      } else if (xb) {
+        launch_moe_gate_dpp_t<uint16_t, float>(
+            input, bias, output, indices, topk, dpp_route_scale,
+            output_indices_int64, num_token_non_padded_i32,
+            num_token_non_padded_i64, stream);
+      } else if (bb) {
+        launch_moe_gate_dpp_t<float, uint16_t>(
+            input, bias, output, indices, topk, dpp_route_scale,
+            output_indices_int64, num_token_non_padded_i32,
+            num_token_non_padded_i64, stream);
+      } else {
+        launch_moe_gate_dpp_t<float, float>(
+            input, bias, output, indices, topk, dpp_route_scale,
+            output_indices_int64, num_token_non_padded_i32,
+            num_token_non_padded_i64, stream);
+      }
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      return {output, indices};
+    }
     //Nemotron E 512 TopK 22
     if (num_experts == 512) {
         if (input.scalar_type() == at::kBFloat16) {

@@ -170,7 +170,8 @@ __global__ void paged_mqa_logits_v1_fp8_kernel(
             if (valid) logits[uint64_t(first + r) * logits_stride + token] = sum;
             if (group * Rows + r < kGroupedRows && lane == 0) {
                 auto* mask_row = masks + uint64_t(first + r) * mask_stride;
-                if ((mask_stride & 3) == 0 && pg * 4 + 3 < mask_stride)
+                if ((mask_stride & 3) == 0 && pg * 4 + 3 < mask_stride &&
+                    (reinterpret_cast<uintptr_t>(mask_row) & 7u) == 0)
                     *reinterpret_cast<uint64_t*>(mask_row + pg * 4) = bits;
                 else {
 #pragma unroll
@@ -202,6 +203,11 @@ inline void launch_paged_mqa_logits_v1_fp8(
     const auto logits_stride = static_cast<uint64_t>(logits.stride(0));
     const auto kv_stride = static_cast<uint64_t>(kv_cache.stride(0) * kv_cache.element_size());
     const auto table_stride = static_cast<uint64_t>(block_table.stride(0));
+    TORCH_CHECK(
+        reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0 &&
+            reinterpret_cast<uintptr_t>(kv_cache.data_ptr()) % 16 == 0 &&
+            kv_stride % 16 == 0,
+        "V1 FP8 sparse MQA requires 16-byte aligned q and kv_cache");
     const int64_t pages = (logits_stride + 63) / 64;
     const int persistent = static_cast<int>(std::min<int64_t>(persistent_ctas == 0 ? 256 : persistent_ctas, pages));
     constexpr int groups = (kGroupedRows + 1) / 2;
