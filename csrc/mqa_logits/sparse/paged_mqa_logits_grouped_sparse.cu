@@ -816,9 +816,17 @@ std::vector<torch::Tensor> page_mqa_logits_sparse_mask_grouped_impl(
     const bool supported_batch = q.dim() == 4 && q.size(0) > 0 &&
         (group_size == 1 || q.size(0) % group_size == 0);
     const char* native_env = std::getenv("LIGHTOP_SPARSE_MQA_USE_NATIVE");
+    const char* decode_opt_env = std::getenv("LIGHTOP_GFX938_DECODE_OPT");
     const char* v1_env = std::getenv("LIGHTOP_SPARSE_MQA_USE_V1");
+    const char* group6_rpc_env =
+        std::getenv("LIGHTOP_SPARSE_MQA_GROUP6_ROWS_PER_CTA");
     const bool use_native = native_env == nullptr || std::strcmp(native_env, "1") == 0;
-    const bool use_v1 = v1_env != nullptr && std::strcmp(v1_env, "1") == 0;
+    const bool use_decode_opt =
+        decode_opt_env != nullptr && std::strcmp(decode_opt_env, "1") == 0;
+    const bool use_v1 = v1_env != nullptr
+        ? std::strcmp(v1_env, "1") == 0
+        : (use_decode_opt && use_native &&
+           (group_size != 6 || group6_rpc_env == nullptr));
     const bool native_fp8_path = (use_native || use_v1) && is_supported_gfx938 && !int8_kv &&
         q.scalar_type() == torch::kFloat8_e4m3fn &&
         fused_kv_cache.scalar_type() == torch::kUInt8 &&
@@ -896,30 +904,10 @@ std::vector<torch::Tensor> page_mqa_logits_sparse_mask_grouped_impl(
         kTokensPerCta;
     int auto_persistent_ctas = 32;
     if (use_native_tail_clear) {
-        int rows_per_cta = 2;
-        if (group_size == 1) {
-            rows_per_cta = 1;
-        } else if (group_size == 6) {
-            const char* env_rows =
-                std::getenv("LIGHTOP_SPARSE_MQA_GROUP6_ROWS_PER_CTA");
-            if (env_rows != nullptr && std::strcmp(env_rows, "3") == 0) {
-                rows_per_cta = 3;
-            } else if (env_rows != nullptr && std::strcmp(env_rows, "6") == 0) {
-                rows_per_cta = 6;
-            }
-        }
-        const int64_t requests = batch_size / group_size;
-        const int64_t pairs_per_request =
-            (group_size + rows_per_cta - 1) / rows_per_cta;
-        const int64_t total_groups = requests * pairs_per_request;
-        if (total_groups <= 1) {
-            auto_persistent_ctas = 256;
-        } else if (total_groups <= 15) {
-            auto_persistent_ctas = 128;
-        } else {
-            auto_persistent_ctas = static_cast<int>(
-                std::max<int64_t>(32, std::min<int64_t>(128, 1024 / total_groups)));
-        }
+        (void)grouped_sparse_native_fp8::resolve_native_fp8_rows_per_cta(group_size);
+        const int64_t small_batch_limit =
+            group_size == 1 ? 4 : 2 * static_cast<int64_t>(group_size);
+        auto_persistent_ctas = batch_size <= small_batch_limit ? 64 : 32;
     }
     const int resolved = persistent_ctas == 0
         ? static_cast<int>(std::min<int64_t>(max_chunks, auto_persistent_ctas))

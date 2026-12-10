@@ -2878,7 +2878,7 @@ __global__ __launch_bounds__(kThreadsPerBlock) void split_refine_kernel(
     const int* __restrict__ ghist2, int* __restrict__ gmeta,
     const int* __restrict__ gcnt_ac, const int2* __restrict__ ent_c,
     int* __restrict__ gref) {
-  __shared__ int hist[256 + kWave];
+  __shared__ int hist[256];
   __shared__ int s_wtot[kWaves];
   __shared__ int s_res[2];
   __shared__ int s_gt;
@@ -2905,7 +2905,7 @@ __global__ __launch_bounds__(kThreadsPerBlock) void split_refine_kernel(
     gmeta[row * kMeta + kPrefix] = static_cast<int>(prefix24);
     gmeta[row * kMeta + kAfterSecond] = need1 - s_res[1];
   }
-  if (tid < 256 + kWave) hist[tid] = 0;
+  if (tid < 256) hist[tid] = 0;
   if (tid == 0) s_gt = 0;
   __syncthreads();
   const int n_c = gcnt_ac[(row * 2 + 1) * S + s];
@@ -2915,8 +2915,9 @@ __global__ __launch_bounds__(kThreadsPerBlock) void split_refine_kernel(
     const uint32_t key = static_cast<uint32_t>(ec[e].y);
     const uint32_t hi = key >> 8;
     gt += hi > prefix24;
-    atomicAdd(
-        &hist[hi == prefix24 ? static_cast<int>(key & 0xffu) : 256 + lane], 1);
+    if (hi == prefix24) {
+      atomicAdd(&hist[static_cast<int>(key & 0xffu)], 1);
+    }
   }
   gt = wave_sum(gt);
   if (lane == 0 && gt) atomicAdd(&s_gt, gt);
