@@ -720,6 +720,25 @@ void silu_and_mul_opt(torch::Tensor& out,torch::Tensor& input);
 void gelu_and_mul_opt(torch::Tensor& out,torch::Tensor& input);
 void gelu_tanh_and_mul_opt(torch::Tensor& out,torch::Tensor& input); 
 void relu2_opt(torch::Tensor& out,torch::Tensor& input); 
+std::tuple<Tensor, Tensor> reduce_max_opt(const Tensor& input);
+std::tuple<Tensor, Tensor> reduce_max_opt_out(const Tensor& input, Tensor& values, Tensor& indices);
+std::tuple<Tensor, Tensor> reduce_min_opt(const Tensor& input);
+std::tuple<Tensor, Tensor> reduce_min_opt_out(const Tensor& input, Tensor& values, Tensor& indices);
+Tensor index_select_opt(const Tensor& src, int64_t dim, const Tensor& index);
+Tensor index_select_opt_out(const Tensor& src, int64_t dim, const Tensor& index, Tensor& out);
+Tensor index_add_opt(const Tensor& dst, int64_t dim, const Tensor& index, const Tensor& src, bool assume_unique);
+Tensor index_add_opt_out(Tensor& dst, int64_t dim, const Tensor& index, const Tensor& src, bool assume_unique);
+Tensor embedding_opt(Tensor& dst, Tensor& index, Tensor& weight);
+Tensor gather_opt(Tensor& dst, Tensor& index, Tensor& src, bool special);
+Tensor scatter_opt(Tensor& dst, Tensor& index, Tensor& src, bool special);
+// Elementwise activations: gelu/silu reuse the functors in
+// kernels/activation_kernels_opt.cu; log is a new natural-log operator.
+Tensor gelu_opt(const Tensor& input, c10::string_view approximate);
+Tensor gelu_opt_out(const Tensor& input, Tensor& output, c10::string_view approximate);
+Tensor silu_opt(const Tensor& input);
+Tensor silu_opt_out(const Tensor& input, Tensor& output);
+Tensor log_opt(const Tensor& input);
+Tensor log_opt_out(const Tensor& input, Tensor& output);
 std::vector<Tensor> topk_power2_opt(Tensor& value, Tensor& indice, Tensor& src, int64_t k);
 torch::Tensor reshape_to_float(torch::Tensor input, int64_t vocab_size);
 torch::Tensor add_int8(const torch::Tensor& a, const torch::Tensor& b, bool saturate=true);
@@ -822,6 +841,18 @@ void swiglu_oai_int8_quant_vllm_contiguous(const torch::Tensor&, torch::Tensor&,
 void swiglu_oai_int8_quant_vllm_transposed(const torch::Tensor&, torch::Tensor&, torch::Tensor&, double, double, double, const torch::Tensor&, int64_t);
 void swiglu_oai_int8_quant_masked(const torch::Tensor&, torch::Tensor&, torch::Tensor&, const torch::Tensor&, double, double, double);
 std::vector<torch::Tensor> swiglu_oai_fp8_quant_contiguous(const torch::Tensor& input, double alpha, double beta, double limit);
+
+std::vector<torch::Tensor> add_rms_norm_dynamic_quant(
+  torch::Tensor& hidden_states,
+  torch::Tensor& norm_weight,
+  torch::Tensor& smooth_scale,
+  torch::Tensor& residual,
+  torch::Tensor& quant_tokens,
+  torch::Tensor& per_token_scale,
+  torch::Tensor& after_res,
+  torch::Tensor& after_norm,
+  int64_t output_mode,
+  double eps);
 void moe_swiglu_dynamic_quant(torch::Tensor& scatter_tokens, torch::Tensor& smooth, torch::Tensor& experts_tokens_count, torch::Tensor& experts_tokens_start, torch::Tensor& output, torch::Tensor& scales, float beta);
 void per_token_group_quant_fp8(
     torch::Tensor& out,        
@@ -1272,6 +1303,13 @@ void topk_transform_1024(
     at::Tensor& out_page_indices,
     int64_t page_size,
     std::optional<at::Tensor> out_raw_indices_opt);
+void lightop_hcu_alloc_decode_kernel(
+    const Tensor seq_lens_ptr,
+    const Tensor last_loc_ptr,
+    const Tensor free_page_ptr,
+    Tensor out_indices,
+    int64_t bs,
+    int64_t page_size);
 void lightop_hcu_alloc_extend_kernel(
     const Tensor pre_lens_ptr,
     const Tensor seq_lens_ptr,
@@ -1804,6 +1842,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("context_lens"), py::arg("block_table"),
         py::arg("max_context_len"), py::arg("persistent_ctas"),
         py::arg("waves"), py::arg("tiles"), py::arg("rows_per_request"));
+  m.def("paged_mqa_logits_grouped_int8_fused_tail",
+        &lightop::deep_gemm::paged_mqa_logits_grouped_int8_fused_tail,
+        "Request-grouped INT8 MQA with fused suffix initialization",
+        py::arg("q"), py::arg("kv"), py::arg("weights"),
+        py::arg("context_lens"), py::arg("block_table"),
+        py::arg("max_context_len"), py::arg("persistent_ctas"),
+        py::arg("waves"), py::arg("tiles"), py::arg("rows_per_request"));
   m.def("_indexer_logits_paged_int8", &lightop::deep_gemm::indexer_logits_paged_int8,
         py::arg("q"), py::arg("cache"), py::arg("weights"), py::arg("context_lens"),
         py::arg("block_table"), py::arg("max_context_len"), py::arg("table_block_size") = 64,
@@ -2033,6 +2078,30 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("gelu_and_mul_opt", &at::native::gelu_and_mul_opt, "gelu_and_mul_opt");
   m.def("gelu_tanh_and_mul_opt", &at::native::gelu_tanh_and_mul_opt, "gelu_tanh_and_mul_opt");
   m.def("relu2_opt", &at::native::relu2_opt, "relu2_opt");
+  m.def("reduce_max_opt", &at::native::reduce_max_opt, "reduce_max_opt");
+  m.def("reduce_max_opt_out", &at::native::reduce_max_opt_out, "reduce_max_opt_out");
+  m.def("reduce_min_opt", &at::native::reduce_min_opt, "reduce_min_opt");
+  m.def("reduce_min_opt_out", &at::native::reduce_min_opt_out, "reduce_min_opt_out");
+  m.def("index_select_opt", &at::native::index_select_opt, "index_select_opt");
+  m.def("index_select_opt_out", &at::native::index_select_opt_out, "index_select_opt_out");
+  m.def("index_add_opt", &at::native::index_add_opt, "index_add_opt",
+        py::arg("dst"), py::arg("dim"), py::arg("index"), py::arg("src"),
+        py::arg("assume_unique") = false);
+  m.def("index_add_opt_out", &at::native::index_add_opt_out, "index_add_opt_out",
+        py::arg("dst"), py::arg("dim"), py::arg("index"), py::arg("src"),
+        py::arg("assume_unique") = false);
+  m.def("embedding_opt", &at::native::embedding_opt, "embedding_opt");
+  m.def("gather_opt", &at::native::gather_opt, "gather_opt",
+        py::arg("dst"), py::arg("index"), py::arg("src"), py::arg("special") = false);
+  m.def("scatter_opt", &at::native::scatter_opt, "scatter_opt",
+        py::arg("dst"), py::arg("index"), py::arg("src"), py::arg("special") = false);
+  m.def("gelu_opt", &at::native::gelu_opt, "gelu_opt", py::arg("input"), py::arg("approximate") = "none");
+  m.def("gelu_opt_out", &at::native::gelu_opt_out, "gelu_opt_out",
+        py::arg("input"), py::arg("output"), py::arg("approximate") = "none");
+  m.def("silu_opt", &at::native::silu_opt, "silu_opt");
+  m.def("silu_opt_out", &at::native::silu_opt_out, "silu_opt_out");
+  m.def("log_opt", &at::native::log_opt, "log_opt");
+  m.def("log_opt_out", &at::native::log_opt_out, "log_opt_out");
   m.def("topk_power2_opt", &at::native::topk_power2_opt, "topk_power2_opt");
   m.def("reshape_to_float", &at::native::reshape_to_float, "reshape_to_float");
   m.def("add_int8", &at::native::add_int8, "add_int8", py::arg("a"), py::arg("b"), py::arg("saturate") = true);
@@ -2086,6 +2155,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
  m.def("swiglu_oai_int8_quant_vllm_transposed", &at::native::swiglu_oai_int8_quant_vllm_transposed);
  m.def("swiglu_oai_int8_quant_masked", &at::native::swiglu_oai_int8_quant_masked, "Masked BF16-rounded OAI row INT8 quantization with zero/unit padding");
  m.def("swiglu_oai_fp8_quant_contiguous", &at::native::swiglu_oai_fp8_quant_contiguous, "Contiguous BF16 OAI activation and per-token E4M3FN quantization", pybind11::arg("input"), pybind11::arg("alpha") = 1.702, pybind11::arg("beta") = 1.0, pybind11::arg("limit") = 7.0);
+ m.def("add_rms_norm_dynamic_quant", &at::native::add_rms_norm_dynamic_quant, "add_rms_norm_dynamic_quant",
+       py::arg("hidden_states"),
+       py::arg("norm_weight"),
+       py::arg("smooth_scale"),
+       py::arg("residual"),
+       py::arg("quant_tokens"),
+       py::arg("per_token_scale"),
+       py::arg("after_res"),
+       py::arg("after_norm"),
+       py::arg("output_mode") = 0,
+       py::arg("eps") = 1e-5);
  m.def("moe_swiglu_dynamic_quant", &at::native::moe_swiglu_dynamic_quant, "moe_swiglu_dynamic_quant");  
  m.def("per_token_group_quant_fp8", &at::native::per_token_group_quant_fp8, "per_token_group_quant_fp8");  
  m.def("top_k_per_row_prefill", &at::native::top_k_per_row_prefill, "top_k_per_row_prefill");  
@@ -2389,6 +2469,11 @@ m.def(
      py::arg("out_page_indices"),
      py::arg("page_size"),
      py::arg("out_raw_indices") = py::none());
+m.def("hcu_alloc_decode_kernel", &at::native::lightop_hcu_alloc_decode_kernel,
+       "Paged KV allocation for one new token per request",
+       py::arg("seq_lens_ptr"), py::arg("last_loc_ptr"),
+       py::arg("free_page_ptr"), py::arg("out_indices"),
+       py::arg("bs"), py::arg("page_size"));
 m.def("hcu_alloc_extend_kernel", &at::native::lightop_hcu_alloc_extend_kernel,
        "Parallel paged KV alloc-extend kernel",
        py::arg("pre_lens_ptr"),

@@ -93,6 +93,12 @@ def _is_smooth_gfx936_80cu(device):
             and properties.multi_processor_count == 80)
 
 
+@functools.lru_cache(maxsize=None)
+def _is_smooth_gfx92a(device):
+    properties = torch.cuda.get_device_properties(device)
+    return getattr(properties, "gcnArchName", "").partition(":")[0] == "gfx92a"
+
+
 def _try_tuned_w8a8_smooth(a, b, scale_a, scale_b, bias, out_dtype):
     """Return a measured result, or None to continue the existing dispatch."""
     if (a.ndim != 2 or b.ndim != 2 or not a.is_cuda
@@ -197,7 +203,8 @@ def gemm_w8a8_smooth(a, b, scale_a, scale_b, bias, out_dtype, *,
                 output = _int8_blaslt_scaled_mm(a, b, scale_a, scale_b, solution)
                 if output is not None:
                     return True, output
-            if backend == "asm" and k % 256 == 0 and not isNOt_exist_co_dir():
+            if (backend == "asm" and k % 256 == 0
+                    and not _is_smooth_gfx92a(a.device) and not isNOt_exist_co_dir()):
                 return True, op.gemm_w8a8_smooth_asm(
                     a, b, scale_a, scale_b, None, out_dtype, m, n, k, True, solution)
 
@@ -255,7 +262,8 @@ def gemm_w8a8_smooth(a, b, scale_a, scale_b, bias, out_dtype, *,
         else:
             return False, None
     else:
-        if isNOt_exist_co_dir():
+        # gfx92a only ships the MQA code object. Let callers fall back for large M.
+        if isNOt_exist_co_dir() or (a.is_cuda and _is_smooth_gfx92a(a.device)):
             return False, None
         if bias is not None:
             return False, None
@@ -1128,30 +1136,23 @@ def paged_mqa_logits(
     return logits
 
 
-@functools.lru_cache(maxsize=1)
-def _get_grouped_int8_paged_mqa_kernel():
-    # Version 3 owns layout eligibility and native fallback in one C++ call.
+@functools.lru_cache(maxsize=2)
+def _get_grouped_int8_paged_mqa_kernel(fused_tail=False):
+    # C++ owns layout eligibility and the native fallback.
     if getattr(op, "PAGED_MQA_GROUPED_INT8_VERSION", 0) < 3:
         return None
+    if fused_tail:
+        kernel = getattr(op, "paged_mqa_logits_grouped_int8_fused_tail", None)
+        if kernel is not None:
+            return kernel
+    # Older native builds can still use grouped MQA with a separate tail clear.
     return getattr(op, "paged_mqa_logits_grouped_int8", None)
 
 
-def paged_mqa_logits_grouped_int8(
-        q: torch.Tensor,
-        fused_kv_cache: torch.Tensor,
-        weights: torch.Tensor,
-        context_lens: torch.Tensor,
-        block_table: torch.Tensor,
-        max_context_len: int,
-        *,
-        rows_per_request: int) -> torch.Tensor:
-    """Reuse request-local KV with measured overrides and a generic schedule.
-
-    Python selects request geometry; C++ checks device/layout eligibility once
-    and falls back to native paged MQA when the specialization does not fit.
-    The grouped reduction is opt-in and is not bit-exact to native.
-    """
-    kernel = _get_grouped_int8_paged_mqa_kernel()
+def _run_grouped_int8_paged_mqa_logits(
+        q, fused_kv_cache, weights, context_lens, block_table,
+        max_context_len, rows_per_request, fused_tail):
+    kernel = _get_grouped_int8_paged_mqa_kernel(fused_tail)
     rows = q.shape[0] if q.ndim == 4 else 0
     if (kernel is not None and q.is_cuda and q.dtype == torch.int8
             and isinstance(rows_per_request, int)
@@ -1169,6 +1170,43 @@ def paged_mqa_logits_grouped_int8(
     return paged_mqa_logits(
         q, fused_kv_cache, weights, context_lens, block_table,
         None, max_context_len, clean_logits=True)
+
+
+def paged_mqa_logits_grouped_int8(
+        q: torch.Tensor,
+        fused_kv_cache: torch.Tensor,
+        weights: torch.Tensor,
+        context_lens: torch.Tensor,
+        block_table: torch.Tensor,
+        max_context_len: int,
+        *,
+        rows_per_request: int) -> torch.Tensor:
+    """Reuse request-local KV with a generic shape-based schedule.
+
+    The grouped reduction remains opt-in and is not bit-exact to native.
+    """
+    return _run_grouped_int8_paged_mqa_logits(
+        q, fused_kv_cache, weights, context_lens, block_table,
+        max_context_len, rows_per_request, False)
+
+
+def paged_mqa_logits_grouped_int8_fused_tail(
+        q: torch.Tensor,
+        fused_kv_cache: torch.Tensor,
+        weights: torch.Tensor,
+        context_lens: torch.Tensor,
+        block_table: torch.Tensor,
+        max_context_len: int,
+        *,
+        rows_per_request: int) -> torch.Tensor:
+    """Initialize unwritten logits suffixes inside grouped MQA.
+
+    Uses the same schedule and logits arithmetic as grouped INT8 MQA.
+    Unwritten and padded columns retain the same negative-infinity mask.
+    """
+    return _run_grouped_int8_paged_mqa_logits(
+        q, fused_kv_cache, weights, context_lens, block_table,
+        max_context_len, rows_per_request, True)
 
 
 def page_mqa_logits_sparse_mask(
