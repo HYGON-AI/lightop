@@ -976,10 +976,6 @@ torch::Tensor hipblaslt_gemm_per_token_per_tensor(
     TORCH_CHECK(!bias || (bias->scalar_type() == at::kBFloat16 && bias->is_contiguous()
                 && bias->dim() == 1 && bias->size(0) == n), "bias must be contiguous BF16 [N]");
     const c10::DeviceGuard guard(input.device());
-    hipDeviceProp_t properties;
-    TORCH_CHECK(hipGetDeviceProperties(&properties, input.get_device()) == hipSuccess);
-    std::string arch(properties.gcnArchName);
-    TORCH_CHECK(arch.substr(0, arch.find(':')) == "gfx938", "FP8 per-token/per-tensor GEMM currently requires gfx938");
     auto output = torch::empty({m, n}, input.options().dtype(at::kBFloat16));
     if (m == 0)
         return output;
