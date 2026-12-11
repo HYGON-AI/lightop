@@ -116,6 +116,84 @@ def test_select_candidate_blocks():
     correctness()
 
 
+def test_select_candidate_blocks_mask_free():
+    """return_mask=False must return the same block ids without a mask."""
+    if not dsv41_select_candidate_blocks.supports_mask_free:
+        pytest.skip("LightOp build predates the mask-free selector")
+    torch.manual_seed(17)
+    cases = [(9, 29, 7), (12, 1024, 2048), (12, 8192, 64), (4, 20000, 2048), (4, 1024, 1)]
+    for b, w, k in cases:
+        x = torch.randn(b, ((w + 3) // 4) * 4, device='cuda')[:, :w]
+        lengths = ([0, 1, 7, 8, 9, w - 1, w, w + 8] * 2)[:b]
+        lens = torch.tensor(lengths, device='cuda', dtype=torch.int32)
+        for tied in (False, True):
+            if tied:
+                x.fill_(0)
+            mask, ids = dsv41_select_candidate_blocks(x, lens, k, return_mask=True)
+            ids_only = dsv41_select_candidate_blocks(x, lens, k, return_mask=False)
+            assert ids_only.shape == ids.shape
+            assert ids_only.dtype == ids.dtype
+            torch.testing.assert_close(ids_only, ids, rtol=0, atol=0)
+            torch.testing.assert_close(ids_only, baseline(x, lens, k)[1], rtol=0, atol=0)
+            torch.testing.assert_close(mask, baseline(x, lens, k)[0], rtol=0, atol=0)
+    torch.cuda.synchronize()
+
+
+def test_select_candidate_blocks_mask_free_workspace_path():
+    """<false, true> must match the mask variant when keys spill out of LDS."""
+    if not dsv41_select_candidate_blocks.supports_mask_free:
+        pytest.skip("LightOp build predates the mask-free selector")
+    torch.manual_seed(23)
+    # w > 65536 puts n above kLdsKeys (8192 blocks), so the keys go to the
+    # L2-resident workspace; the mask-free cases above never reach that branch.
+    cases = [(3, 131072, 2048), (2, 65536, 2048), (0, 1024, 2048)]
+    for b, w, k in cases:
+        x = torch.randn(b, ((w + 3) // 4) * 4, device='cuda')[:, :w]
+        lengths = ([0, 1, w // 2, w - 1, w, w + 8] * 2)[:b]
+        lens = torch.tensor(lengths, device='cuda', dtype=torch.int32)
+        _, ids = dsv41_select_candidate_blocks(x, lens, k, return_mask=True)
+        ids_only = dsv41_select_candidate_blocks(x, lens, k, return_mask=False)
+        torch.testing.assert_close(ids_only, ids, rtol=0, atol=0)
+        torch.testing.assert_close(ids_only, baseline(x, lens, k)[1], rtol=0, atol=0)
+        # Logical ids pad with -1; the physical-slot variant pads with 0.
+        assert int(ids_only.min()) >= -1
+        assert bool((ids_only[ids_only != -1] >= 0).all())
+    torch.cuda.synchronize()
+
+
+def test_select_candidate_blocks_mask_free_allocates_no_mask():
+    """return_mask=False must keep the B*W bool mask off the device."""
+    if not dsv41_select_candidate_blocks.supports_mask_free:
+        pytest.skip("LightOp build predates the mask-free selector")
+    b, w, k = 4, 20000, 2048
+    x = torch.randn(b, ((w + 3) // 4) * 4, device='cuda')[:, :w]
+    lens = torch.full((b,), w, device='cuda', dtype=torch.int32)
+    dsv41_select_candidate_blocks(x, lens, k, return_mask=False)  # warm allocator
+    torch.cuda.synchronize()
+    before = torch.cuda.memory_allocated()
+    ids = dsv41_select_candidate_blocks(x, lens, k, return_mask=False)
+    torch.cuda.synchronize()
+    # Only the ids stay alive: b*k int32, far below the b*w byte mask.
+    assert torch.cuda.memory_allocated() - before < b * w
+    assert ids.numel() == b * k
+    del ids
+
+
+def test_select_candidate_blocks_output_mask_flag_must_match_out_mask():
+    """The native wrapper rejects out_mask/output_mask mismatches."""
+    from lightop import op
+    if not getattr(op, "_dsv41_select_candidate_blocks_supports_mask_free", False):
+        pytest.skip("LightOp build predates the mask-free selector")
+    x = torch.randn(4, 1024, device='cuda')
+    lens = torch.full((4,), 1024, device='cuda', dtype=torch.int32)
+    ids = torch.empty((4, 64), dtype=torch.int32, device='cuda')
+    mask = torch.empty(x.shape, dtype=torch.bool, device='cuda')
+    with pytest.raises(RuntimeError, match="must be given iff output_mask is true"):
+        op.dsv41_select_candidate_blocks(x, lens, 8, None, ids, True)
+    with pytest.raises(RuntimeError, match="must be given iff output_mask is true"):
+        op.dsv41_select_candidate_blocks(x, lens, 8, mask, ids, False)
+
+
 @pytest.mark.parametrize('case, error', [
     ('logits_dtype', 'logits must be FP32'),
     ('logits_rank', 'logits must be FP32'),
