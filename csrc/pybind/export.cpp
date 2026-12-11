@@ -3,6 +3,7 @@
 
 #include <torch/extension.h>
 #include "../include/fuse_mhc.h"
+#include "../include/csa2_refine.h"
 
 namespace at::native {
 torch::Tensor minimax_cp_fp8_pack(torch::Tensor,torch::Tensor,torch::Tensor,double,double,bool,bool);
@@ -238,6 +239,22 @@ std::vector<at::Tensor> compact_page_writes(
 } // namespace lightop
 
 enum GRAD_TYPE {nograd, wgrad, xgrad};
+namespace at::native {
+std::vector<at::Tensor> x3_per_token_int8(const at::Tensor&);
+}
+namespace lightop {
+std::vector<at::Tensor> x3_decode_overlap_history(
+    const at::Tensor& projected, const at::Tensor& gates, const at::Tensor& positions,
+    const at::Tensor& slots, const at::Tensor& requests, const at::Tensor& prefix,
+    const at::Tensor& valid, const at::Tensor& last, const at::Tensor& writes,
+    const at::Tensor& table, const at::Tensor& state_v, const at::Tensor& state_g,
+    const at::Tensor& page_v, const at::Tensor& page_g, int64_t page_size, int64_t padding);
+std::vector<at::Tensor> x3_decode_index_state(
+    const at::Tensor& projected, const at::Tensor& positions, const at::Tensor& requests,
+    const at::Tensor& valid, const at::Tensor& slots, const at::Tensor& keys,
+    const at::Tensor& state_pos, const at::Tensor& tails, int64_t padding, int64_t page_size);
+} // namespace lightop
+
 namespace lightop::deep_gemm {
 std::vector<torch::Tensor> x3_paged_mqa_logits_int8(
     const torch::Tensor& q, const torch::Tensor& keys, const torch::Tensor& scales,
@@ -262,6 +279,12 @@ void ragged_topk_postprocess(const torch::Tensor& scores, const torch::Tensor& s
     const c10::optional<torch::Tensor>& raw, bool mask_scores);
 torch::Tensor remap_indices_to_staging(const torch::Tensor& indices,
     const torch::Tensor& pages, int64_t page_size, int64_t max_pages, bool static_pages);
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> cp_sparse_query_bs2(
+    const torch::Tensor& starts, const torch::Tensor& lengths, const torch::Tensor& pos,
+    int64_t cp_size, int64_t rank);
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> compact_sparse_pages_bs2(
+    const torch::Tensor& table, const torch::Tensor& seq, const torch::Tensor& swa,
+    int64_t total, int64_t ratio, int64_t page_size);
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> build_swa_token_ids(
     const torch::Tensor& seq, const torch::Tensor& extend, const torch::Tensor& req,
     const torch::Tensor& table, const torch::Tensor& full_to_swa, int64_t window, int64_t total);
@@ -1266,6 +1289,7 @@ void ep_build_m_indices(torch::Tensor topk_ids,torch::Tensor m_indices,int local
 void topk_ids_postprocess(torch::Tensor topk_ids, torch::optional<torch::Tensor> logical_to_physical_map, torch::optional<torch::Tensor> num_token_non_padded);
 torch::Tensor dpskv4_hc_head_fused(torch::Tensor mixes, torch::Tensor x, torch::Tensor hc_scale, torch::Tensor hc_base, double hc_eps);
 void ep_fused_fp8_quant_scatter(torch::Tensor input,torch::Tensor topk_ids,torch::optional<torch::Tensor> expert_map_opt,torch::Tensor expert_num_tokens,torch::Tensor aq_out,torch::Tensor aq_scale_out,torch::Tensor m_indices,torch::Tensor inv_perm, int local_num_experts,int alignment,int fp8type,bool fill_padded_m_indices);
+std::vector<Tensor> moe_fused_gate_sqrtsoftplus_x3_hcu(torch::Tensor& input, torch::Tensor& bias, bool renormalize, double routed_scaling_factor, bool apply_scale, torch::optional<torch::Tensor> num_token_non_padded);
 std::vector<Tensor> moe_fused_gate_sqrtsoftplus(torch::Tensor& input, torch::Tensor& bias, int64_t topk, int64_t num_fused_shared_experts, bool renormalize, double routed_scaling_factor, bool apply_routed_scaling_factor_on_output);
 std::vector<Tensor> bf16_mega_gate_hcu_impl(
     const Tensor& x, const Tensor& weight, const torch::optional<Tensor>& optional_bias, int64_t topk,
@@ -1761,11 +1785,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("cross_norm_rope_q_kv_inplace_cuda", &at::native::cross_norm_rope_q_kv_inplace_cuda,"cross_norm_rope_q_kv_inplace_cuda");
   m.def("box_cost", &at::native::box_cost, "box_cost");
   m.def("encode_reg_t", &at::native::encode_reg_t, "encode_reg_t");
+  m.def("pack_ordered_mqa_keys", &lightop::mqa_bf16::pack_ordered_mqa_keys);
   m.def("x3_decode_paged_mqa_logits", &lightop::mqa_bf16::x3_decode_paged_mqa_logits);
   m.attr("supports_ordered_mqa_int8_rows") = true;
   m.def("ordered_mqa_logits_bf16", &lightop::mqa_bf16::ordered_mqa_logits,
         py::arg("q"), py::arg("k"), py::arg("weights"), py::arg("lengths"), py::arg("width"),
-        py::arg("slots") = std::nullopt, py::arg("blocks") = std::nullopt);
+        py::arg("slots") = std::nullopt, py::arg("blocks") = std::nullopt,
+        py::arg("packed_keys") = std::nullopt);
   m.def("mqa_logits", [](torch::Tensor q, torch::Tensor k,
       torch::Tensor weights, torch::Tensor ks, torch::Tensor ke,
       int m, int n, int h, int d, const torch::optional<torch::Tensor>& kv_scale,
@@ -1826,6 +1852,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("norm_weight") = std::nullopt, py::arg("epsilon") = 1e-6);
   m.def("dsv41_gather_index_k_int8", &lightop::fp4_mqa::dsv41_gather_index_k_int8,
         py::arg("cache"), py::arg("slots"), py::arg("page_size") = 64);
+  m.def("fp4_mqa_emit_top512", &lightop::fp4_mqa::fp4_mqa_emit_top512,
+        py::arg("q"), py::arg("k"), py::arg("k_scale"), py::arg("weights"),
+        py::arg("starts"), py::arg("ends"), py::arg("threshold"), py::arg("width"),
+        py::arg("retry_mask") = std::nullopt);
   m.def("fp8_fp4_mqa_logits", &lightop::fp4_mqa::fp8_fp4_mqa_logits,
         py::arg("q"), py::arg("kv"), py::arg("weights"),
         py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"),
@@ -1907,6 +1937,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("gather_paged_index_rows", &lightop::deep_gemm::gather_paged_index_rows,
         py::arg("keys"), py::arg("scales"), py::arg("table"), py::arg("requests"),
         py::arg("lengths"), py::arg("first"), py::arg("count"));
+  m.def("dsv41_cp_sparse_query_bs2", &lightop::dsv41::cp_sparse_query_bs2);
+  m.def("dsv41_compact_sparse_pages_bs2", &lightop::dsv41::compact_sparse_pages_bs2);
+  m.def("x3_decode_overlap_history", &lightop::x3_decode_overlap_history);
+  m.def("x3_decode_index_state", &lightop::x3_decode_index_state);
+#ifdef USE_ROCM
+  m.def("x3_per_token_int8", &at::native::x3_per_token_int8);
+#endif
   m.def("x3_filter_paged_top256", &lightop::deep_gemm::x3_filter_paged_top256);
   m.def("x3_index_rms", &lightop::deep_gemm::x3_index_rms);
   m.def("swa_ring_slots", &lightop::dsv41::swa_ring_slots,
@@ -2407,6 +2444,9 @@ m.def("main_kv_loc_to_compact", &at::native::main_kv_loc_to_compact, py::arg("lo
        py::arg("page_size"),
        py::arg("seq_len_delta"),
        py::arg("use_swa"));
+#ifdef USE_ROCM
+m.def("moe_fused_gate_sqrtsoftplus_x3_hcu", &at::native::moe_fused_gate_sqrtsoftplus_x3_hcu, "512-expert sqrtsoftplus top-6 routing for X3");
+#endif
 m.def("moe_fused_gate_sqrtsoftplus",&at::native::moe_fused_gate_sqrtsoftplus,"moe_fused_gate_sqrtsoftplus");       
 m.def("bf16_mega_gate_hcu", &at::native::bf16_mega_gate_hcu,
       py::arg("x"), py::arg("weight"), py::arg("num_topk"),
@@ -2497,6 +2537,9 @@ m.def("mimo_v2_split_rope_vscale_kv_store", &at::native::mimo_v2_split_rope_vsca
   m.def("minimax_cp_fp8_pack", &at::native::minimax_cp_fp8_pack);
   m.def("minimax_cp_cache_scatter", &at::native::minimax_cp_cache_scatter);
   bind_prefill_sparse_fusion(m);
+  m.def("csa2_store_token_index_int8", &lightop::csa2::store_token_index_int8);
+  m.def("csa2_fused_candidate_logits_int8", &lightop::csa2::fused_candidate_logits_int8);
+  m.def("csa2_gather_logical_ids", &lightop::csa2::gather_logical_ids);
 }
 
 #endif  // focused extension or complete lightop.op

@@ -22,4 +22,10 @@ torch::Tensor fp8_fp4_mqa_logits(
     const std::optional<std::vector<torch::Tensor>>& candidate_blocks,
     const std::optional<std::vector<int64_t>>& candidate_query_lens);
 
+std::tuple<at::Tensor, at::Tensor> fp4_mqa_emit_top512(const at::Tensor &q, const at::Tensor &k,
+                                                       const at::Tensor &s, const at::Tensor &w,
+                                                       const at::Tensor &ks, const at::Tensor &ke,
+                                                       const at::Tensor &threshold, int64_t width,
+                                                       const std::optional<at::Tensor>& retry_mask = std::nullopt);
+
 }  // namespace lightop::fp4_mqa

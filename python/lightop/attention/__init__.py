@@ -25,6 +25,7 @@ from .mhc import (fuse_mhc, mhc_repeat_cp_sglang, prepare_fuse_mhc_weight,
 from .mqa import (
     dsv41_gather_index_k_int8,
     dsv41_indexer_rope_int8,
+    flat_paged_mqa_top256_int8,
     fp8_fp4_paged_sparse_mqa_logits,
     prefill_sparse_mqa_fused,
     sparse_fp8_fp4_paged_mqa_logits,
@@ -37,6 +38,7 @@ from .mqa import (
     x3_filter_paged_top256,
     x3_paged_mqa_logits_int8,
     mqa_logits_topk_sampled_int8,
+    sampled_fp4_mqa_top512,
     paged_mqa_logits,
     paged_mqa_logits_grouped_int8,
     paged_mqa_logits_grouped_int8_fused_tail,
@@ -145,6 +147,7 @@ __all__ = [
     "x3_filter_paged_top256",
     "x3_paged_mqa_logits_int8",
     "mqa_logits_topk_sampled_int8",
+    "sampled_fp4_mqa_top512",
     "paged_mqa_logits",
     "paged_mqa_logits_grouped_int8",
     "paged_mqa_logits_grouped_int8_fused_tail",
@@ -202,3 +205,12 @@ for _name in ('spark_mla_rope_cat_store', 'indexer_q_rope_hadamard_quant', 'mla_
     if hasattr(_qkv, _name):
         globals()[_name] = getattr(_qkv, _name)
         __all__.append(_name)
+
+__all__.append("flat_paged_mqa_top256_int8")
+
+from .csa2 import (
+    csa2_fused_candidate_logits_int8,
+    csa2_gather_logical_ids,
+    csa2_store_token_index_int8,
+)
+__all__.extend(["csa2_store_token_index_int8", "csa2_fused_candidate_logits_int8", "csa2_gather_logical_ids"])

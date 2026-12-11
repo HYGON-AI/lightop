@@ -48,6 +48,17 @@ def moe_align_block_size_out(
         is_fuse_fill,
     )
 
+def moe_fused_gate_sqrtsoftplus_x3_hcu(
+    logits, bias, renormalize=True, routed_scaling_factor=1.5, apply_scale=False, valid_rows=None,
+):
+    """Route X3 logits to six of 512 experts, returning FP32 weights and int32 IDs."""
+    from .. import op
+
+    return op.moe_fused_gate_sqrtsoftplus_x3_hcu(
+        logits, bias, renormalize, routed_scaling_factor, apply_scale, valid_rows
+    )
+
+
 __all__ = [
     "bf16_mega_gate_hcu",
     "kimi_k2_moe_fused_gate",
@@ -55,6 +66,7 @@ __all__ = [
     "moe_align_block_size_out",
     "moe_fused_gate",
     "moe_fused_gate_sqrtsoftplus",
+    "moe_fused_gate_sqrtsoftplus_x3_hcu",
     "moe_fused_gate_sqrtsoftplus_v41_hcu",
     "moe_fused_gate_sqrtsoftplus_v41_hcu_fused",
     "moe_fused_gate_sqrtsoftplus_v41_hcu_deepep",

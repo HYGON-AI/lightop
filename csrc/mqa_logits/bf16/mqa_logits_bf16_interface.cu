@@ -359,7 +359,7 @@ __global__ void paged_mqa_logits_bf16_ordered_kernel(
 #endif
 }
 
-static torch::Tensor pack_ordered_mqa_keys(const torch::Tensor& k) {
+torch::Tensor pack_ordered_mqa_keys(const torch::Tensor& k) {
     TORCH_CHECK(k.is_cuda() && k.scalar_type() == at::kBFloat16 && k.dim() == 2 &&
                 (k.size(0) == 8192 || k.size(0) == 16384) && k.size(1) == 128 &&
                 k.is_contiguous() && reinterpret_cast<uintptr_t>(k.data_ptr()) % 8 == 0,
@@ -379,13 +379,13 @@ static torch::Tensor pack_ordered_mqa_keys(const torch::Tensor& k) {
 torch::Tensor ordered_mqa_logits(
     const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& weights,
     const torch::Tensor& lengths, int64_t width, const std::optional<torch::Tensor>& slots,
-    const std::optional<torch::Tensor>& blocks) {
+    const std::optional<torch::Tensor>& blocks, const std::optional<torch::Tensor>& packed_keys) {
     TORCH_CHECK(q.is_cuda() && q.scalar_type() == at::kBFloat16 && q.dim() == 3 &&
                 q.size(1) == 32 && q.size(2) == 128 && q.is_contiguous(),
                 "ordered_mqa_logits requires contiguous BF16 Q [rows,32,128]");
     const int64_t rows = q.size(0);
     const bool row_int8 = k.scalar_type() == at::kChar;
-    TORCH_CHECK(!row_int8 || (slots && !blocks),
+    TORCH_CHECK(!row_int8 || (slots && !packed_keys && !blocks),
                 "packed INT8 rows require a physical-slot table");
     check_tensor(k, q, row_int8 ? at::kChar : at::kBFloat16, "k");
     check_tensor(weights, q, at::kFloat, "weights");
@@ -412,12 +412,18 @@ torch::Tensor ordered_mqa_logits(
     const auto* prop = at::cuda::getDeviceProperties(q.get_device());
     TORCH_CHECK(std::string(prop->gcnArchName).substr(0,6) == "gfx936" && rows <= prop->maxGridSize[1],
                 "ordered_mqa_logits requires gfx936 and a supported row count");
+    if (packed_keys) {
+        check_tensor(*packed_keys, q, at::kBFloat16, "packed_keys");
+        TORCH_CHECK(!slots && !blocks && rows == 256 && (width == 8192 || width == 16384) &&
+                    k.size(0) == width && packed_keys->sizes() == k.sizes() && packed_keys->is_contiguous() &&
+                    reinterpret_cast<uintptr_t>(packed_keys->data_ptr()) % 8 == 0, "invalid packed MQA keys");
+    }
     auto out = torch::empty({rows,width}, q.options().dtype(at::kFloat));
     if (!out.numel()) return out;
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__)
     if (!slots && !blocks && rows == 256 && (width == 8192 || width == 16384) && width == k.size(0)) {
         auto packed_q = torch::empty_like(q);
-        auto packed_k = pack_ordered_mqa_keys(k);
+        auto packed_k = packed_keys ? *packed_keys : pack_ordered_mqa_keys(k);
         auto stream = at::cuda::getCurrentCUDAStream(q.get_device());
         pack_mqa_dense_rows<false><<<q.numel() / 1024, 256, 0, stream>>>(
             static_cast<const uint16_t*>(q.data_ptr()), static_cast<PackedDimensions*>(packed_q.data_ptr()));
