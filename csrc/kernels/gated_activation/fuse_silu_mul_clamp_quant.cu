@@ -71,8 +71,8 @@ __device__ __forceinline__ scalar_t swiglu_clamp_value(
     return static_cast<scalar_t>(value);
   }
   // Preserve either a materialized SiLU or a single SiLU/multiply output rounding.
-  gate_f = gate_f > limit ? limit : gate_f;
-  up_f = up_f < -limit ? -limit : (up_f > limit ? limit : up_f);
+  gate_f = fminf(gate_f, limit);
+  up_f = fminf(fmaxf(up_f, -limit), limit);
   const scalar_t gate_clamped = static_cast<scalar_t>(gate_f);
   const scalar_t up_clamped = static_cast<scalar_t>(up_f);
   constexpr float log2e = 1.44269504088896340736f;
@@ -83,7 +83,7 @@ __device__ __forceinline__ scalar_t swiglu_clamp_value(
   const float exp_value = __expf(-static_cast<float>(gate_clamped));
 #endif
   const float activated_fp32 =
-      static_cast<float>(gate_clamped) / (1.0f + exp_value);
+      __fdividef(static_cast<float>(gate_clamped), 1.0f + exp_value);
   if constexpr (round_silu) {
     const scalar_t activated = static_cast<scalar_t>(activated_fp32);
     return static_cast<scalar_t>(activated * up_clamped);
@@ -907,3 +907,103 @@ void fuse_silu_mul_clamp_quant_ep(torch::Tensor& input,
 
 }  // namespace native
 }  // namespace at
+
+#ifdef USE_ROCM
+namespace {
+static __device__ __forceinline__ float _act2048_to_fp32(uint16_t b) {
+  return __uint_as_float(static_cast<unsigned>(b) << 16);
+}
+static __device__ __forceinline__ uint16_t _act2048_to_bf16(float f) {
+  unsigned x = __float_as_uint(f);
+  return static_cast<uint16_t>((x + 0x7fffu + ((x >> 16) & 1u)) >> 16);
+}
+struct alignas(16) _act2048_in8 { uint16_t x[8]; };
+struct alignas(8) _act2048_out8 { int8_t x[8]; };
+
+template <int waves, bool round_gate>
+__global__ void active_swiglu_2048_kernel(
+    const _act2048_in8* __restrict__ in,
+    _act2048_out8* __restrict__ out,
+    float* __restrict__ scales,
+    const int* __restrict__ active,
+    int capacity,
+    float limit) {
+  constexpr int rows = 4 / waves;
+  constexpr int workers = 64 * waves;
+  constexpr int nreg = 256 / workers;
+  const int warp = threadIdx.x / 64;
+  const int lane = threadIdx.x % 64;
+  const int id = warp / waves;
+  const int sub = warp % waves;
+  const int col = sub * 64 + lane;
+  __shared__ float wave_max[4];
+  const int count = min(*active, capacity);
+  for (int base = blockIdx.x * rows; base < count; base += gridDim.x * rows) {
+    const int row = base + id;
+    const bool valid = row < count;
+    uint16_t act[nreg][8];
+    float m = 0.0f;
+    if (valid) {
+#pragma unroll
+      for (int j = 0; j < nreg; ++j) {
+        const int c = col + j * workers;
+        const _act2048_in8 gates = in[static_cast<long>(row) * 512 + c];
+        const _act2048_in8 ups = in[static_cast<long>(row) * 512 + 256 + c];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          float g = _act2048_to_fp32(gates.x[i]);
+          float u = _act2048_to_fp32(ups.x[i]);
+          g = fminf(g, limit);
+          u = fminf(fmaxf(u, -limit), limit);
+          g = _act2048_to_fp32(_act2048_to_bf16(g));
+          u = _act2048_to_fp32(_act2048_to_bf16(u));
+          float h = __fdividef(
+              g, 1.0f + __builtin_amdgcn_exp2f(-g * 1.44269504088896340736f));
+          if constexpr (round_gate) h = _act2048_to_fp32(_act2048_to_bf16(h));
+          act[j][i] = _act2048_to_bf16(h * u);
+          m = fmaxf(m, fabsf(_act2048_to_fp32(act[j][i])));
+        }
+      }
+    }
+#pragma unroll
+    for (int d = 32; d; d /= 2) m = fmaxf(m, __shfl_xor(m, d, 64));
+    if constexpr (waves > 1) {
+      if (lane == 0) wave_max[warp] = m;
+      __syncthreads();
+#pragma unroll
+      for (int j = 0; j < waves; ++j) m = fmaxf(m, wave_max[id * waves + j]);
+      __syncthreads();
+    }
+    if (valid) {
+      m = fmaxf(m, 1.e-10f);
+      if (col == 0) scales[row] = m * (1.0f / 127.0f);
+      float inv = __fdividef(127.0f, m);
+#pragma unroll
+      for (int j = 0; j < nreg; ++j) {
+        _act2048_out8 v;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          v.x[i] = static_cast<int8_t>(__float2int_rn(_act2048_to_fp32(act[j][i]) * inv));
+        }
+        out[static_cast<long>(row) * 256 + col + j * workers] = v;
+      }
+    }
+  }
+}
+}  // namespace
+
+extern "C" __attribute__((visibility("default"))) int lightop_active_swiglu_2048(
+    const void* x, void* o, float* s, const int* a, int cap, float lim,
+    int waves, int blocks, int rg, void* stream_ptr) {
+  auto stream = reinterpret_cast<hipStream_t>(stream_ptr);
+  auto xi = reinterpret_cast<const _act2048_in8*>(x);
+  auto oi = reinterpret_cast<_act2048_out8*>(o);
+#define LIGHTOP_ACT2048_DISPATCH(w, r)   hipLaunchKernelGGL((active_swiglu_2048_kernel<w, r>), dim3(blocks), dim3(256), 0, stream, xi, oi, s, a, cap, lim)
+  if (waves == 1) { if (rg) { LIGHTOP_ACT2048_DISPATCH(1, true); } else { LIGHTOP_ACT2048_DISPATCH(1, false); } }
+  else if (waves == 2) { if (rg) { LIGHTOP_ACT2048_DISPATCH(2, true); } else { LIGHTOP_ACT2048_DISPATCH(2, false); } }
+  else if (waves == 4) { if (rg) { LIGHTOP_ACT2048_DISPATCH(4, true); } else { LIGHTOP_ACT2048_DISPATCH(4, false); } }
+  else return 1;
+#undef LIGHTOP_ACT2048_DISPATCH
+  return static_cast<int>(hipGetLastError());
+}
+#endif

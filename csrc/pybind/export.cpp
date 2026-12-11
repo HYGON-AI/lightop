@@ -3,6 +3,7 @@
 
 #include <torch/extension.h>
 #include "../include/fuse_mhc.h"
+#include "../include/csa2_refine.h"
 
 namespace at::native {
 torch::Tensor minimax_cp_fp8_pack(torch::Tensor,torch::Tensor,torch::Tensor,double,double,bool,bool);
@@ -2536,6 +2537,9 @@ m.def("mimo_v2_split_rope_vscale_kv_store", &at::native::mimo_v2_split_rope_vsca
   m.def("minimax_cp_fp8_pack", &at::native::minimax_cp_fp8_pack);
   m.def("minimax_cp_cache_scatter", &at::native::minimax_cp_cache_scatter);
   bind_prefill_sparse_fusion(m);
+  m.def("csa2_store_token_index_int8", &lightop::csa2::store_token_index_int8);
+  m.def("csa2_fused_candidate_logits_int8", &lightop::csa2::fused_candidate_logits_int8);
+  m.def("csa2_gather_logical_ids", &lightop::csa2::gather_logical_ids);
 }
 
 #endif  // focused extension or complete lightop.op

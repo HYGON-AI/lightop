@@ -220,7 +220,7 @@ def gemm_w8a8_smooth(a, b, scale_a, scale_b, bias, out_dtype, *,
                     return True, output
 
     # Only the measured gfx936/80CU prefill shapes use the fused BLASLt path.
-    if (m in (4046, 4096)
+    if (m in (4046, 4096, 8192)
             and (k, n) in ((1280, 32768), (8192, 5120), (5120, 4608),
                            (6144, 25600), (5120, 1792), (1280, 4096))
             and out_dtype == torch.bfloat16 and bias is None
