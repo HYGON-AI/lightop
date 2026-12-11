@@ -2,34 +2,34 @@
 
 ## Lightop简介
 
-LightOp 是面向海光 HCU/DCU 自主研发的高性能融合算子库，为 PyTorch 模型的推理与训练提供融合算子及低精度计算能力。新版本仓库已将公开接口统一重构为 **11 个功能分类子包**，覆盖 **GEMM、MoE、Attention / RoPE / 稀疏索引、KV Cache、归一化、激活与门控、量化、张量操作、采样、视觉与损失函数** 等全链路计算路径，共收录 **309 个算子章节（覆盖 317 个公开算子接口及 30 个配套辅助函数/常量）**。
+LightOp 是面向海光 HCU 自主研发的高性能融合算子库，为 PyTorch 模型的推理与训练提供融合算子及低精度计算能力。新版本仓库已将公开接口统一重构为 **11 个功能分类子包**，覆盖 **GEMM、MoE、Attention / RoPE / 稀疏索引、KV Cache、归一化、激活与门控、量化、张量操作、采样、视觉与损失函数** 等全链路计算路径，共收录 **309 个算子章节（覆盖 317 个公开算子接口及 30 个配套辅助函数/常量）**。
 
 ## 编译安装
 
 ### 1. 环境依赖
 
-- **操作系统与硬件**：可访问海光 HCU/DCU 的 Linux 环境（支持 `gfx906`、`gfx926`、`gfx928`、`gfx936`、`gfx938`、`gfx92a` 等架构；DTK ≥ 26.04 默认编译 `gfx928;gfx936;gfx938`，DTK ≥ 26.10 自动增加 `gfx92a`）。
+- **操作系统与硬件**：可访问海光 HCU 的 Linux 环境（支持 `gfx906`、`gfx926`、`gfx928`、`gfx936`、`gfx938`、`gfx92a` 等架构；DTK ≥ 26.04 默认编译 `gfx928;gfx936;gfx938`，DTK ≥ 26.10 自动增加 `gfx92a`）。
 - **基础软件栈**：
-  - Python ≥ 3.9（CI 矩阵使用 Python 3.12）
-  - 海光 DTK（默认位于 `/opt/dtk`，需包含 `.info/rocm_version` 与 `hipcc`；CI 矩阵覆盖 DTK 26.10，兼容 DTK 25.04 / 26.04 等版本）
-  - 配套 HIP 版 PyTorch（CI 矩阵覆盖 PyTorch 2.11.0 / 2.13.0，兼容 PyTorch 2.x）
+  - Python ≥ 3.9（当前 CI 配置的矩阵项填写 Python 3.12）
+  - 海光 DTK（默认位于 `/opt/dtk`，需包含 `.info/rocm_version` 与 `hipcc`；当前 CI 配置的矩阵项填写 DTK 26.10，兼容 DTK 25.04 / 26.04 等版本）
+  - 配套 HIP 版 PyTorch（当前 CI 配置的矩阵项填写 PyTorch 2.11.0 / 2.13.0，兼容 PyTorch 2.x）
   - 默认版本号：`0.6.0`（详见 `get_version.py`，支持 `BUILD_VERSION` 环境变量覆盖）
   - 编译工具：`setuptools`、`wheel`、`ninja`、`packaging`；如需打 manylinux 包还需 `aicc`（安装至 DTK 目录提供 `bin/aicc`）、`auditwheel`、`patchelf`。
-  - 完整构建与测试环境可参考仓库 `.github/workflows/pr-test.yml`。
+  - 构建与测试环境配置见仓库 `.github/workflows/pr-test.yml`。该文件当前定义的是 `py_version`，容器镜像与构件名却引用 `matrix.py_version`；修复此字段不一致前，不能将所列矩阵组合视为已通过 CI 验证。
 
 ### 2. 源码直接安装
 
-在仓库根目录执行：
+在仓库根目录执行。以下命令使用环境中已安装的 HIP 版 PyTorch 和构建依赖，不重新解析或安装依赖：
 
 ```bash
 source /opt/dtk/env.sh
-python3 setup.py install
+python3 -m pip install --no-build-isolation --no-deps .
 ```
 
 如需指定目标架构，可通过 `PYTORCH_ROCM_ARCH` 覆盖默认值：
 
 ```bash
-PYTORCH_ROCM_ARCH='gfx928;gfx936;gfx938' python3 setup.py install
+PYTORCH_ROCM_ARCH='gfx928;gfx936;gfx938' python3 -m pip install --no-build-isolation --no-deps .
 ```
 
 ### 3. 编译 manylinux wheel 安装包
@@ -44,10 +44,10 @@ PYTORCH_ROCM_ARCH='gfx928;gfx936;gfx938' python3 setup.py install
 ./scripts/build_hcu_wheel.sh --no-repair
 ```
 
-亦可通过标准 setuptools 命令生成普通 wheel（产物位于 `dist/`）：
+亦可通过 pip 生成普通 wheel（产物位于 `dist/`）：
 
 ```bash
-python3 setup.py bdist_wheel
+python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir dist .
 ```
 
 ## 安装验证
@@ -60,7 +60,7 @@ python3 -c "import lightop, lightop.norm, lightop.gemm_ops, lightop.moe; print(l
 
 ### 2. 最小功能调用验证
 
-HIP 版 PyTorch 同样使用 `device="cuda"` 访问海光 HCU/DCU：
+HIP 版 PyTorch 同样使用 `device="cuda"` 访问海光 HCU：
 
 ```python
 import torch
@@ -74,14 +74,16 @@ print(y.shape)  # torch.Size([4, 4096])
 
 ### 3. 运行仓库单测与 CI 测试套件
 
-仓库 `test/` 目录下包含全部算子的单测脚本与分类测试入口：
+仓库 `test/` 目录下包含全部算子的单测脚本与分类测试入口。以下命令从仓库根目录执行；运行核心 CI 测试集前，还需准备 `.github/workflows/pr-test.yml` 所列的 `pytest`、`numpy`、`vllm`、`amdsmi`、`flash-attn` 等测试依赖：
 
 ```bash
 # 运行核心 CI 测试集
+export PYTHONPATH="$(pwd)/test${PYTHONPATH:+:${PYTHONPATH}}"
 cd test/ci_tests
 python3 -m pytest -v -p no:cacheprovider --tb=short
 
 # 按分类运行测试套件（示例）
+cd ../..
 python3 test/run_gemm_ops_tests.py
 python3 test/run_moe_tests.py
 python3 test/run_attention_tests.py
@@ -91,7 +93,7 @@ python3 test/run_activation_tests.py
 
 ## 接口架构与使用规范
 
-1. **推荐优先使用分类子包入口**：新版本仓库将公开算子划分至 11 个标准子包（`lightop.gemm_ops`、`lightop.moe`、`lightop.attention`、`lightop.kvcache`、`lightop.norm`、`lightop.activation`、`lightop.quant`、`lightop.tensor`、`lightop.sampling`、`lightop.vision`、`lightop.loss`），例如 `from lightop.norm import rms_norm`。
+1. **推荐优先使用分类子包入口**：新版本仓库将公开算子划分至 11 个标准子包（`lightop.gemm_ops`、`lightop.moe`、`lightop.attention`、`lightop.kvcache`、`lightop.norm`、`lightop.activation`、`lightop.quant`、`lightop.tensor`、`lightop.sampling`、`lightop.vision`、`lightop.loss`），例如 `from lightop.norm import rms_norm`。网格采样前向和反向的分类包装目前存在转发缺陷，应使用下文列出的 `lightop.op` 原生入口。
 2. **顶层兼容与按需加载**：既有顶层入口 `lightop.<name>` 与分类入口指向同一 Python 对象，保持向后兼容；源自 LMSlim 的原生算子（如 `hipblaslt_w8a8_*`、`fused_experts_*`、`lm_faster_rmsquant`、`lm_fuse_silu_mul_quant`）在分类包中采用按需懒加载（`__getattr__`），避免导入普通算子时产生多余注册开销。
 3. **底层扩展直出接口**：少数历史融合算子（如 `cross_norm_rope_q_kv_inplace_cuda`、`mha_norm_rope_qkv_inplace_cuda`、`ms_deform_attn_forward/backward`）直接通过 `lightop.op` 暴露；`LinearBias` 保留于独立模块 `lightop.fuselinearbias`。
 4. **跨分类复用说明**：`dsv41_gather_index_k_int8` 同时导出于 `lightop.kvcache` 与 `lightop.attention`；`topk_transform_1024` 同时导出于 `lightop.attention` 与 `lightop.sampling`；`log` 同时导出于 `lightop.tensor` 与 `lightop.activation`。下文按主归属分类详述并标注双入口，避免重复。
@@ -221,7 +223,7 @@ python3 test/run_activation_tests.py
 | 89 | **minimax31_project_qkv** | `from lightop.attention import minimax31_project_qkv` | 支持 | 不支持 | 针对 MiniMax-M3.1 固定 QKV 投影几何（隐藏维 $K=6144$，融合输出通道 $N=9856 = 8192... |
 | 90 | **minimax_qk_norm_rope** | `from lightop.attention import minimax_qk_norm_rope` | 支持 | 不支持 | 专为 MiniMax-M3.1 架构（固定头数分布：主查询 `Q` 64 头、主键 `K` 4 头、索引查询 `idx_q`... |
 | 91 | **minimax_qk_norm_rope_fp8_cache** | `from lightop.attention import minimax_qk_norm_rope_fp8_cache` | 支持 | 不支持 | 在一次核函数启动中完成 MiniMax-M3.1 注意力层 QKV 投影后的全部后处理：返回量化后的主查询 `query`（... |
-| 92 | **ms_deform_attn_cuda** | `lightop.op.ms_deform_attn_forward` | 支持 | 支持 | 替代 `torch.nn.functional.grid_sample` 逐尺度循环实现的标准多尺度可变形注意力，在 DCU... |
+| 92 | **ms_deform_attn_cuda** | `lightop.op.ms_deform_attn_forward` | 支持 | 支持 | 替代 `torch.nn.functional.grid_sample` 逐尺度循环实现的标准多尺度可变形注意力，在 HCU... |
 | 93 | **FuseSoftmax** | `from lightop.attention import FuseSoftmax` | 支持 | 支持 | 对任意维度的输入张量沿指定维度 `dim` 执行数值稳定的 Softmax 归一化，使沿该维度的输出元素位于 $[0, 1]... |
 | 94 | **FuseLogSoftmax** | `from lightop.attention import FuseLogSoftmax` | 支持 | 支持 | 对任意维度张量沿指定维度 `dim` 计算 $\log(\operatorname{Softmax}(x))$，输出位于 $... |
 | 95 | **FusedScaleMaskSoftmax** | `from lightop.attention import FusedScaleMaskSoftmax` | 支持 | 支持 | 面向 Megatron-LM / Transformer 训练与推理中注意力得分矩阵 `[B, np, Sq, Sk]` 的... |
@@ -437,7 +439,7 @@ python3 test/run_activation_tests.py
 | ---: | :--- | :--- | :--- | :--- | :--- |
 | 281 | **batch_linear_assignment** | `from lightop.tensor import batch_linear_assignment` | 支持 | 不支持（常用于目标检测 DETR 等训练阶段的二分图匈牙利匹配标签分配，不反传梯度） | 作为 `scipy.optimize.linear_sum_assignment` 的 GPU 加速替代算子，用于求解目标检... |
 | 282 | **ds_cat** | `from lightop.tensor import ds_cat` | 支持 | 不支持 | 将两个 3D 张量 `input_A`（形状 `[M, N, K_A]`）与 `input_B`（形状 `[M, N, K_... |
-| 283 | **fill_zeros** | `from lightop.tensor import fill_zeros` | 支持 | 不支持 | 在 GPU / DCU 上快速分配并返回一个元素全为 0 的二维浮点张量，语义等价于 `torch.zeros(shape,... |
+| 283 | **fill_zeros** | `from lightop.tensor import fill_zeros` | 支持 | 不支持 | 在 GPU / HCU 上快速分配并返回一个元素全为 0 的二维浮点张量，语义等价于 `torch.zeros(shape,... |
 | 284 | **log** | `from lightop.tensor import log` | 支持 | 支持（当 `requires_grad=True` 时自动回退至 `torch.log` 支持自动求导） | 计算张量每个元素的自然对数，语义与 `torch.log(x, out=out)` 一致，支持新分配输出、指定外部 `out... |
 | 285 | **reduce_max** | `from lightop.tensor import reduce_max` | 支持 | 支持（当 `requires_grad=True` 时自动回退至 `torch.max` 支持反向传播） | 返回输入张量沿最后一维每行的最大值张量 `values` 和对应的最小索引张量 `indices`（`torch.int64... |
 | 286 | **reduce_min** | `from lightop.tensor import reduce_min` | 支持 | 支持（当 `requires_grad=True` 时自动回退至 `torch.min` 支持反向传播） | 返回输入张量沿最后一维每行的最小值张量 `values` 和对应的最小索引张量 `indices`（`torch.int64... |
@@ -468,8 +470,8 @@ python3 test/run_activation_tests.py
 | 序号 | 算子 | 推荐入口 | 推理(前向) | 训练(反向) | 功能简介 |
 | ---: | :--- | :--- | :--- | :--- | :--- |
 | 303 | **GridSample** | `from lightop.vision import GridSample` | 支持 | 支持 | 可微分二维网格采样模块；使用双线性插值并计算输入与网格梯度。 |
-| 304 | **grid_sample_forward** | `from lightop.vision import grid_sample_forward` | 原生入口支持（Python 同名包装错误转发） | 可通过 GridSample 支持 | Python 同名包装错误转发 RMSNorm；真正的五参数网格采样前向在 lightop.op.grid_sample_forward。 |
-| 305 | **grid_sample_backward** | `from lightop.vision import grid_sample_backward` | 支持（显式梯度函数可独立执行） | 原生入口支持 | Python 同名包装错误转发 RMSNorm；真正的七参数反向在 lightop.op.grid_sample_backward。 |
+| 304 | **grid_sample_forward** | `lightop.op.grid_sample_forward` | 原生入口支持（Python 同名包装错误转发） | 可通过 GridSample 支持 | Python 同名包装错误转发 RMSNorm；真正的五参数网格采样前向在 lightop.op.grid_sample_forward。 |
+| 305 | **grid_sample_backward** | `lightop.op.grid_sample_backward` | 支持（显式梯度函数可独立执行） | 原生入口支持 | Python 同名包装错误转发 RMSNorm；真正的七参数反向在 lightop.op.grid_sample_backward。 |
 | 306 | **bilinear_upsample** | `from lightop.vision import bilinear_upsample` | 支持 | 独立反向入口支持 | 固定 align_corners=False 的 NCHW 双线性空间缩放；需显式衔接独立反向接口。 |
 | 307 | **bilinear_upsample_backward** | `from lightop.vision import bilinear_upsample_backward` | 支持（显式梯度函数可独立执行） | 支持 | 按双线性插值权重把输出梯度散射累加回原输入形状。 |
 
@@ -563,7 +565,7 @@ $$
   - `b` 必须满足行主序连续 `[N, K]`，或列主序转置连续 `[K, N]`（`b.t().is_contiguous()`）。
   - 归约维 $K$ 必须为正整数且是 32 的整数倍（`k > 0 and k % 32 == 0`）；支持 $M=0$ 或 $N=0$ 的空输入。
 - **设备与架构要求**
-  - `a` 和 `b` 必须位于同一 DCU/HCU 设备上，不支持 CPU 执行。
+  - `a` 和 `b` 必须位于同一 HCU 设备上，不支持 CPU 执行。
 - **数值精度**
   - 内部使用 FP32 累加；与 FP64 参考实现相比，FP32 输出推荐容差 `rtol=2e-5, atol=2e-4`，BF16/FP16 输出推荐容差 `rtol=1e-2, atol=1e-2`。
 - **数据类型支持**
@@ -688,7 +690,7 @@ $$
   - 须满足 `H == w.shape[0]`；典型 MLA 解码形状中 $P, L$ 需满足向量化与 MMAC 分块对齐（如 64/128 的整数倍，典型 $(P, L) \in \{(128, 512), (512, 128)\}$）。
   - 若 `config["MODE"]` 未命中内核映射表，将自动回退到默认配置（`BLOCK_MNK=[16, 64, 128], WARP_MNK=[16, 16, 64]`）。
 - **设备与精度**
-  - 所有张量必须位于同一 DCU/HCU 设备上；不支持 CPU 与反向传播。
+  - 所有张量必须位于同一 HCU 设备上；不支持 CPU 与反向传播。
   - `bfloat16` 与 `float8_e4m3fn` 输出对比参考结果推荐容差 `rtol=1e-2, atol=1e-2`。
 - **数据类型支持**
 
@@ -1205,7 +1207,7 @@ $$
 | `in_features` | `int` | - | 必填 | 输入特征维度 $K$ |
 | `out_features` | `int` | - | 必填 | 输出特征维度 $N$ |
 | `bias` | `bool` | - | `True` | 是否创建可学习偏置参数 `self.bias`（**注意**：`forward` 依赖非空 `bias`，实际须保持 `True`） |
-| `device` | `Optional[torch.device]` | - | `None` | 参数所在设备（须为 DCU/CUDA 设备） |
+| `device` | `Optional[torch.device]` | - | `None` | 参数所在 HCU 设备（在 PyTorch 中使用 `cuda` 设备类型） |
 | `dtype` | `Optional[torch.dtype]` | - | `None` | 参数数据类型（底层前/反向动态库仅面向 `torch.float16` 实现） |
 
 **前向方法：`forward(input)`**
@@ -1223,7 +1225,7 @@ $$
   - `forward()` 直接调用 `op.fused_linear_bias_forward_autograd(input, self.weight, self.bias)`，C++ 侧无 `bias` 判空逻辑，因此实例化时必须保持 `bias=True`。
   - 反向传播对于 2D 输入且 $M > 1024$ 路径未更新 `grad_bias`（3D 输入在 `dim1_size >= 1024` 时显式执行 `self.set_(t1.sum(0).detach())`），建议训练时使用 3D 输入 `(B, S, K)` 或确认 $M \le 1024$。
 - **设备要求与精度**
-  - 输入、权重与偏置必须位于同一 GPU/DCU 设备，不支持 CPU。
+  - 输入、权重与偏置必须位于同一 GPU/HCU 设备，不支持 CPU。
   - `float16` 对比 `torch.nn.Linear` 推荐容差 `rtol=1e-2, atol=1e-2`。
 - **数据类型支持**
 
@@ -1346,7 +1348,7 @@ $$
   - $N$ 必须为 16 的正整数倍（`N % 16 == 0`），$K$ 必须为 32 的正整数倍（`K % 32 == 0`）。
 - **内存布局与数据类型**
   - Python 封装强制断言 `a.dim() == 2 and b.dim() == 2 and a.is_contiguous() and b.is_contiguous() == False`；`b` 必须是由连续 `[N, K // 8]` 32-bit 打包权重转置得到的非连续视图。
-  - `a`、`scale_n`、`zero_n` 必须均为 `torch.float16`，`b` 须为 32-bit 整型打包张量（推荐 `torch.uint32`），且所有张量位于同一 DCU/HCU 设备（不支持 CPU 与反向传播）。
+  - `a`、`scale_n`、`zero_n` 必须均为 `torch.float16`，`b` 须为 32-bit 整型打包张量（推荐 `torch.uint32`），且所有张量位于同一 HCU 设备（不支持 CPU 与反向传播）。
 - **数值精度**
   - 内部通过 FP32 累加后转回 FP16，与反量化后 `torch.mm` 相比推荐容差 `rtol=1e-2, atol=1e-2`。
 - **数据类型支持**
@@ -3097,7 +3099,7 @@ $$
   - 在 `gfx928` 上即使输入 `a`、`b` 为 2D，C++ 侧也会按 `batch = b.shape[0] if b.dim() == 3 else 1` 分配 `{batch, m, n}` 的 3D 输出张量；若下游期望 2D 输出需自行 `.squeeze(0)` 或 `.view(m, n)`。
   - 原生路径将 `HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES` 设为 `0`；若当前形状未命中 hipBLASLt 启发式算法，C++ 仅向 `stderr` 打印诊断信息而不抛出异常，输出可能未初始化。
 - **设备与精度**
-  - 所有张量必须位于同一 GPU/DCU 设备，不支持 CPU 与反向传播。
+  - 所有张量必须位于同一 GPU/HCU 设备，不支持 CPU 与反向传播。
   - 推荐容差（对比 FP32 参考结果）：`atol=0.125, rtol=0.02`。
 - **数据类型支持**
 
@@ -3462,7 +3464,7 @@ $$
   - 尽管函数签名类型注解为 `Optional[list] = None`，但底层 `matmul_int8` 使用 `config['SPLIT_K']` 及 `matmul_kernel[grid](..., **config)` 字典解包，传入非 `None` 时**必须为包含完整键集的 `dict`**（`BLOCK_SIZE_M`、`BLOCK_SIZE_N`、`BLOCK_SIZE_K`、`GROUP_SIZE_M`、`SPLIT_K`、`num_stages`、`num_warps`）。为 `None` 时会根据 `M`（`<=32`, `<=64`, `<=128`, `<=1024`, `>1024`）自动选用默认字典配置。
   - 若请求命中 `gemm_w8a8_smooth` 快路径（`status == True`），`best_config` 不会被使用。
 - **设备与精度**
-  - 所有张量必须位于同一 DCU/HCU 设备上，不支持 CPU 与反向传播。
+  - 所有张量必须位于同一 HCU 设备上，不支持 CPU 与反向传播。
   - 对比 PyTorch 参考实现推荐容差 `atol=0.125, rtol=0.02`（与仓库单测一致）。
 - **数据类型支持**
 
@@ -3580,7 +3582,7 @@ $$
   - 当 `per_token_act_quant=False`（生成形状 `(1, 1)`、`stride(0)=1` 的 `scale_a`）或 `per_out_channel_weight_quant=False`（生成形状 `(1, 1)`、`stride(0)=1` 的 `scale_b`）时，`gemm_w8a8_smooth` 会拒绝进入 ASM/BLASLt 快路径而回退至 Triton `matmul_kernel`；由于 `matmul_kernel` 按 `offs_am * stride_asm` / `offs_bn * stride_bsn` 索引缩放向量，当 $m > 1$ 或 $n > 1$ 时会导致缩放指针越界读取。实际预热与测试请保持 `per_token_act_quant=True` 且 `per_out_channel_weight_quant=True`。
 - **内部参数透传限制**
   - `best_config` 若非 `None`，在走 Triton 路径时实际须为合法字典（包含 `BLOCK_SIZE_M`、`BLOCK_SIZE_N`、`BLOCK_SIZE_K`、`GROUP_SIZE_M`、`SPLIT_K`、`num_stages`、`num_warps`）。
-  - 内部直接调用 `torch.cuda.synchronize()`，要求 `device` 为可用 GPU/DCU 设备。
+  - 内部直接调用 `torch.cuda.synchronize()`，要求 `device` 为可用 GPU/HCU 设备。
 - **数据类型支持**
 
 | 参数 | 支持数据类型 |
@@ -3810,7 +3812,7 @@ $$
   - Python 封装仅允许 `(trans_a, trans_b)` 为 `(False, True)`、`(True, False)` 或 `(False, False)`；传入 `(True, True)` 会抛出 `ValueError`。
   - **仓库 `.co` 实际打包范围**：当前仓库 `hsa/` 目录下**仅在 `gfx936`** 提供了 `groupgemm/groupgemm_bf16_MT256X256X64_TN.co`（即对应 `trans_a=False, trans_b=True, out_dtype=torch.bfloat16`）。`torch.float16` 变体、TN/NN 变体（`groupgemm_bf16_MT256X256X64_{NT,NN}.co`）以及 `gfx938`/`gfx92a` 目录均未包含相应 `.co` 文件，调用不存在 `.co` 的分支会在 `AiterAsmKernel` 加载模块时报错退出。
 - **张量与参数限制**
-  - `A_list` 不能为空（C++ 访问 `A_list[0]` 获取设备），组内所有张量须位于同一 DCU 设备、内存连续且 dtype 与 `out_dtype` 一致。
+  - `A_list` 不能为空（C++ 访问 `A_list[0]` 获取设备），组内所有张量须位于同一 HCU 设备、内存连续且 dtype 与 `out_dtype` 一致。
   - 当 `C_list` 为 `None` 时，`betas` 应传 `None` 或全 `0.0`（避免非零 `beta` 访问未初始化的 `GemmInfo.c` 指针）。
   - C++ 侧每次调用通过 `hipMalloc` 申请 `GemmInfo` 缓冲且未释放，同时使用阻塞 `hipMemcpy`，不建议用于 HIP Graph 捕获。
   - 仅支持推理前向，不支持反向传播；对比 FP32 参考实现推荐容差 `rtol=1e-2, atol=5e-2`。
@@ -6172,7 +6174,7 @@ moe_fuse_gate_per_gourp_topk(
 - **支持的模型配置白名单（C++ 严格 `TORCH_CHECK`）**：
   1. **SparkV1 30B（单组）**：`E_slots == 128`, `num_expert_group == 1`, `topk_per_group == 7`, `num_pad_experts == 0`, `num_shared_experts ∈ {0, 1}`。
   2. **SparkV1 300B（双组）**：`E_slots == 256`, `num_expert_group == 2`, `topk_per_group == 7`, `num_pad_experts == 2`, `num_shared_experts ∈ {0, 2}`。
-- **架构与指令**：16-bit 打包 Top-K 路径使用了 AMDGPU DPP 指令 `__builtin_amdgcn_mov_dpp` 及 wave64 shuffle，面向海光 DCU/HCU ROCm 平台；FP16 路径在 30B `M >= 4096` 或 300B `M >= 2048` 时自动切换至 16 线程/组以提升吞吐。
+- **架构与指令**：16-bit 打包 Top-K 路径使用了 AMDGPU DPP 指令 `__builtin_amdgcn_mov_dpp` 及 wave64 shuffle，面向海光 HCU ROCm 平台；FP16 路径在 30B `M >= 4096` 或 300B `M >= 2048` 时自动切换至 16 线程/组以提升吞吐。
 - **拼写与导出路径**：符号名固定为 `moe_fuse_gate_per_gourp_topk`（`gourp` 非笔误，系源码兼容命名），仅在顶层 `lightop` 与 `lightop.op` 导出。
 - **空批与内存连续性**：`x`、`bias` 须同设备且连续；支持空批 $M = 0$。
 
@@ -9264,7 +9266,7 @@ $$
   - `config` 必须同时包含 `'MODE'` 与 `'DELTA'` 键；当 `mode < 1000` 时，NT 布局核对应 `400 <= mode < 700`（`mode < 400` 内部按 Marlin 权重布局解析，请勿混用）；当 `mode >= 1000` 时仅 `mode == 1000` 触发汇编核（需 `BLOCK_SIZE_M=128` 且存在对应 `.co` 文件）。
   - HIP 路径要求 `size_m <= 16384`（第一阶段）或 `size_m / 8 <= 16384`（第二阶段），超出时内核会打印 `"developing"` 并直接返回而不执行计算。
 - **设备与架构要求：**
-  - 仅支持海光 DCU/HCU 设备（不支持 CPU）；汇编路径需部署 `LIGHTOP_ASM_DIR` 下的对应 `.co` 核文件。
+  - 仅支持海光 HCU 设备（不支持 CPU）；汇编路径需部署 `LIGHTOP_ASM_DIR` 下的对应 `.co` 核文件。
 - **数值精度：**
   - 内部 FP32 累加后截断回 BF16/FP16，推荐精度验证容差 `rtol=1e-2, atol=1e-2`。
 - **数据类型支持**
@@ -9409,7 +9411,7 @@ $$
   - HIP 路径（`mode < 1000`）仅支持 `input.dtype == torch.int8` 且将 `output` 按 `bfloat16` 指针写入；ASM 路径（`mode in {1000, 1001, 1002}`）同时支持 `bfloat16` 和 `float16` 输出。
   - `output` 在 HIP 路径要求为三维 `[M, topk, N]`（源码 `const int topk_size = output.size(1)`）。
 - **设备与架构要求：**
-  - 仅支持 DCU/HCU 设备；ASM 路径需 `LIGHTOP_ASM_DIR/moe_w8a8_channel/` 下对应的 `.co` 文件。
+  - 仅支持 HCU 设备；ASM 路径需 `LIGHTOP_ASM_DIR/moe_w8a8_channel/` 下对应的 `.co` 文件。
 - **数值精度：**
   - INT32 精确累加、FP32 反量化，BF16/FP16 输出推荐容差 `rtol=1e-2, atol=1e-2`。
 - **数据类型支持**
@@ -9565,7 +9567,7 @@ $$
   - 当 `config['MODE'] >= 1000` 时，底层 `moe_w4a8_asm` 仅接受 `MODE == 1000`（其余模式触发 `TORCH_CHECK` 报错），且要求 `output` 为 `bfloat16`（或调试用 `float32`）。
   - HIP 路径下 `400 < mode < 500` 为内部 Marlin 原型分支，要求 `b_qweight` 为 Marlin 重排 `int32` 布局；普通非重排权重应使用 `mode <= 400` 或 `mode == 1000`。
 - **设备与架构要求：**
-  - 仅支持 DCU/HCU 设备；ASM 路径依赖 `LIGHTOP_ASM_DIR/moe_w4a8_channel/` 下的 `.co` 文件。
+  - 仅支持 HCU 设备；ASM 路径依赖 `LIGHTOP_ASM_DIR/moe_w4a8_channel/` 下的 `.co` 文件。
 - **数值精度：**
   - BF16 输出推荐容差 `rtol=1e-2, atol=1e-2`。
 - **数据类型支持**
@@ -9725,7 +9727,7 @@ $$
   - `a_scale` 必须为二维 `[M, 1]`，`b_scale` 必须为三维 `[E, N, 1]`；`K` 需满足汇编核分块对齐（通常为 `128` 的倍数），`N` 为偶数（典型为 `128`/`256` 倍数）。
   - `problem_size` 与 `experts_offsets` 必须为设备端 `int32` 张量。
 - **设备与架构要求：**
-  - 仅支持 DCU/HCU 设备，需部署 `LIGHTOP_ASM_DIR/moe_groupgemm_w4a8_channel/` 下的 `.co` 汇编文件。
+  - 仅支持 HCU 设备，需部署 `LIGHTOP_ASM_DIR/moe_groupgemm_w4a8_channel/` 下的 `.co` 汇编文件。
 - **数值精度：**
   - BF16 输出推荐容差 `rtol=2e-2, atol=2e-2`。
 - **数据类型支持**
@@ -9870,7 +9872,7 @@ $$
   - `b_qweight` 必须预先从 `[E, N, K]` 重排为 `[E, K // 16, N * 16]`（参见调用示例中的 `w16a16_marlin_weight`），要求 `K % 16 == 0` 且 `N % 32 == 0`。
   - `config['MODE']` 在 Marlin HIP 路径应处于 `[0, 400)` 范围（`< 300` Prefill，`300..399` Decode）；ASM 路径仅支持 `MODE == 1000`（`BLOCK_SIZE_M = 128`）。
 - **设备与内存布局：**
-  - 所有张量必须位于同一 DCU/HCU 设备且内存连续；输出原地写入 `output`。
+  - 所有张量必须位于同一 HCU 设备且内存连续；输出原地写入 `output`。
 - **数值精度：**
   - 推荐验证容差 `rtol=1e-2, atol=1e-2`。
 - **数据类型支持**
@@ -10030,7 +10032,7 @@ $$
 - **模式与输出类型：**
   - HIP 路径（`mode < 1000`）和 ASM 路径（`mode in {1000, 1001, 1002}`）均支持 `bfloat16` 与 `float16` 输出；`input` 仅支持 `int8`。
 - **设备与架构要求：**
-  - 仅支持 DCU/HCU 设备；ASM 路径需 `LIGHTOP_ASM_DIR/moe_w8a8_channel/` 下的对应 `.co` 文件。
+  - 仅支持 HCU 设备；ASM 路径需 `LIGHTOP_ASM_DIR/moe_w8a8_channel/` 下的对应 `.co` 文件。
 - **数值精度：**
   - 推荐验证容差 `rtol=1e-2, atol=1e-2`。
 - **数据类型支持**
@@ -10192,7 +10194,7 @@ $$
   - HIP 路径（`mode < 1000`）仅将 `output` 按 `bfloat16` 写回；ASM 路径（`mode in {1000, 1001, 1002}`）默认面向 `bfloat16`（需 `LIGHTOP_ASM_DIR/moe_w8a8_fp8_channel/` 下对应的 `.co` 文件）。
   - 注意 PyTorch 部分版本不支持直接对 `float8_e4m3fn` 张量调用 `torch.stack`，建议先在 FP32/uint8 完成重排堆叠再转换或按字节视图转换为 `float8_e4m3fn`。
 - **设备与架构要求：**
-  - 需支持硬件 FP8 MFMA 指令的 DCU/HCU 架构（如 `gfx936`/`gfx938`）。
+  - 需支持硬件 FP8 MFMA 指令的 HCU 架构（如 `gfx936`/`gfx938`）。
 - **数值精度：**
   - 受 FP8 E4M3 尾数位宽影响，推荐精度容差 `rtol=2e-2, atol=2e-2`。
 - **数据类型支持**
@@ -10360,7 +10362,7 @@ $$
 - **输出类型限制：**
   - `output` **仅支持 `torch.bfloat16`**，传入其他输出类型会触发 `TORCH_CHECK` 报错。
 - **设备与架构要求：**
-  - 需支持硬件 FP8 计算指令的 DCU/HCU 设备（不支持 CPU）。
+  - 需支持硬件 FP8 计算指令的 HCU 设备（不支持 CPU）。
 - **数值精度：**
   - 推荐验证容差 `rtol=2e-2, atol=2e-2`。
 - **数据类型支持**
@@ -10723,7 +10725,7 @@ $$
   - `output` **仅支持 `torch.bfloat16`**，其他类型触发 `TORCH_CHECK` 报错。
   - `b_qweight` 需由 `[E, N, K // 2]` 经 `awq_marlin_repack_w4a8` 重排为 `[E, K // 32, N * 4]`，`K` 需满足 `128` 对齐、`N` 需满足 `64` 对齐（典型为 `128`/`512` 倍数）；`a_scale` 必须为二维 `[M, 1]`，`b_scale` 必须为三维 `[E, N, 1]`。
 - **设备与架构要求：**
-  - 仅支持 DCU/HCU 设备，需部署 `LIGHTOP_ASM_DIR/moe_groupgemm_w4a8_channel/moe_groupgemm_w4a8_marlin_128x512x128_TN_BF16*.co`。
+  - 仅支持 HCU 设备，需部署 `LIGHTOP_ASM_DIR/moe_groupgemm_w4a8_channel/moe_groupgemm_w4a8_marlin_128x512x128_TN_BF16*.co`。
 - **数值精度：**
   - BF16 输出推荐容差 `rtol=2e-2, atol=2e-2`。
 - **数据类型支持**
@@ -10894,7 +10896,7 @@ $$
   - `workspace` 必须为 `int32` 一维全零张量，且 `workspace.numel() == sms * 3`（`sms` 为当前卡 SM/CU 数量）。
   - `c_or_none` 若非 `None`，必须为连续的二维张量 `[size_m * top_k, size_n]`；`get_moe_cuda_marlin_config_w4a16` 显式不支持 EP（`assert not is_ep`）。
 - **设备与架构要求：**
-  - 仅支持 DCU/HCU 设备；`csrc/moe_marlin_gemm/w4a16/marlin.h` 中的 `cp_async4*` LDS 异步加载内联汇编受 `#ifdef __gfx936__` 保护，主要面向 `gfx936` 架构。
+  - 仅支持 HCU 设备；`csrc/moe_marlin_gemm/w4a16/marlin.h` 中的 `cp_async4*` LDS 异步加载内联汇编受 `#ifdef __gfx936__` 保护，主要面向 `gfx936` 架构。
 - **数值精度：**
   - `float16` 输出推荐容差 `rtol=1e-2, atol=1e-2`；`bfloat16` 推荐适当放宽（如 `rtol=5e-2, atol=2e-2`）。
 - **数据类型支持**
@@ -11102,13 +11104,13 @@ $$
 ## 约束与限制
 
 - **外部依赖与导入副作用：**
-  - 所在模块 `int4_cuda.py` 在导入阶段即执行 `from grouped_gemm_int4 import moe_gemm_w4a16` 与 `torch.cuda.get_device_properties(0).name`；运行环境必须预先安装 `grouped_gemm_int4` 扩展包及支持 `torch.ops._C.{silu_and_mul,gelu_and_mul}`、`torch.ops._moe_C.moe_sum` 且至少可见一张 GPU/DCU 设备。
+  - 所在模块 `int4_cuda.py` 在导入阶段即执行 `from grouped_gemm_int4 import moe_gemm_w4a16` 与 `torch.cuda.get_device_properties(0).name`；运行环境必须预先安装 `grouped_gemm_int4` 扩展包及支持 `torch.ops._C.{silu_and_mul,gelu_and_mul}`、`torch.ops._moe_C.moe_sum` 且至少可见一张 GPU/HCU 设备。
 - **形状、连续性与参数校验：**
   - 严格校验 `hidden_states.shape[1] // 2 == w1.shape[2]`、`topk_weights.shape == topk_ids.shape`；`hidden_states`、`w1`、`w2` 均必须连续（`is_contiguous()`）。
   - `block_shape` 不可为 `None`，因为底层直接读取 `block_shape[1]` 作为 `group_size` 传入 `gemm1_w4a16` / `gemm2_w4a16`；`w1_scale` 与 `w2_scale` 需为融合 scale/zero-point 格式。
   - `use_fp8_w8a8`、`use_int8_w8a16`、`use_int4_w4a16`、`w1_zp`、`w2_zp`、`a1_scale`、`a2_scale` 仅作接口对齐占位，不改变底层算子行为。
 - **设备与算子调度：**
-  - 仅支持 DCU/HCU 设备上的前向推理，内部固定使用对齐块大小 `16` 与分档 `config_cuda(M)`（区分 `K100_AI` 与其他型号查表，超过预设点按最近档 `NearestM` 匹配）。
+  - 仅支持 HCU 设备上的前向推理，内部固定使用对齐块大小 `16` 与分档 `config_cuda(M)`（区分 `K100_AI` 与其他型号查表，超过预设点按最近档 `NearestM` 匹配）。
 - **数据类型支持**
 
 | 参数 | 支持数据类型 |
@@ -11274,7 +11276,7 @@ $$
 
 - **导入与运行时环境要求：**
   - 强依赖外部扩展 `grouped_gemm_int4`（提供 `moe_gemm_w4a16`）、C++ 算子 `torch.ops._C.{silu_and_mul,gelu_and_mul}` 与 `torch.ops._moe_C.moe_sum`。
-  - 模块加载即读取 0 号设备的 `name`；若在无 GPU/DCU 设备节点上仅做 CPU 导入也会触发 `torch.cuda.get_device_properties(0)` 调用。
+  - 模块加载即读取 0 号设备的 `name`；若在无 GPU/HCU 设备节点上仅做 CPU 导入也会触发 `torch.cuda.get_device_properties(0)` 调用。
 - **输入检查与固定分块：**
   - 要求 `hidden_states.shape[1] // 2 == w1.shape[2]`、`topk_weights.shape == topk_ids.shape`、`hidden_states`/`w1`/`w2` 全部连续（`is_contiguous()`）。
   - 固定采用 `moe_align_block_size(..., block_size=16, ...)`，并按 5 参数签名传入 `hidden_states.shape[0]` 作为 `pad_sorted_ids` 参数；`block_shape` 必须非 `None`。
@@ -12931,7 +12933,7 @@ $$
 
 ## 约束与限制
 - **输入输出形状**：`query`、`key`、`value` 必须为 4D BSND 张量，批次大小 `B`、序列长度 `Sq`/`Sk` 与头数 `Hq`/`Hkv` 均须为正整数；`head_dim` 必须严格等于 `128`；`Hq` 必须能被 `Hkv` 整除；`key` 与 `value` 形状必须一致。
-- **设备与后端要求**：仅支持 DCU/HCU 设备（`cuda`），三者必须位于同一设备，且运行环境须已安装原生 `flash_attn` 后端扩展。
+- **设备与后端要求**：仅支持 HCU 设备（`cuda`），三者必须位于同一设备，且运行环境须已安装原生 `flash_attn` 后端扩展。
 - **内存布局约束（BW1100 长序列）**：在 `gfx938` 上满足 `causal=True, B=1, Hq=Hkv=32, Sq=Sk>=324000` 时，强制要求 `query`/`key`/`value` 满足 `tensor.transpose(1, 2).is_contiguous()`（即底层为连续 BNSD 存储、以转置视图作为 BSND 传入），否则抛出 `ValueError`。
 - **数值精度**：输出以 BF16 返回，与 FP32 参考实现对比建议容差 `rtol=0.016, atol=0.016`（超长序列下 `rtol=0.025, atol=0.012`）；`lse` 为 FP32，建议容差 `rtol=1e-3, atol=1e-3`。
 - **数据类型支持**
@@ -13171,7 +13173,7 @@ $$
 
 ## 约束与限制
 - **输入输出形状**：固定适配 MiniMax-M3.1 几何：`head_dim == 128`，四路头数必须严格为 `64 / 4 / 4 / 1`（即第二维分别为 `8192 / 512 / 512 / 128`），行数 `T >= 0` 须一致。
-- **设备要求**：所有输入张量必须位于同一 DCU/HCU（`cuda`）设备；使用前可调用 `supports_minimax_qk_norm_rope()` 检查原生扩展是否可用。
+- **设备要求**：所有输入张量必须位于同一 HCU（`cuda`）设备；使用前可调用 `supports_minimax_qk_norm_rope()` 检查原生扩展是否可用。
 - **内存布局与对齐**：四路输入允许非连续跨步视图，但满足 `col_stride == 1`、`row_stride % 8 == 0` 且四路输入、四路权重和 `cos_sin_cache` 均 16 字节对齐（且 `rotary_dim` 为 `64` 或 `128`）时才能命中向量化快路径，否则自动降级至标量通用路径。`positions`、权重及 `cos_sin_cache` 必须连续。
 - **数值精度**：与 FP64 参照（含中间 BF16 舍入）比对，建议容差 `rtol=0.016, atol=0.015625`，相对 RMS 误差 $\le 0.003$。
 - **数据类型支持**
@@ -13438,7 +13440,7 @@ if __name__ == "__main__":
 - **融合反向传播（`ms_deform_attn_backward`）**：单次核函数同时计算 `grad_value`（经原子累加写回）、`grad_sampling_loc` 与 `grad_attn_weight`。
 
 ## 功能描述
-- **算子功能：** 替代 `torch.nn.functional.grid_sample` 逐尺度循环实现的标准多尺度可变形注意力，在 DCU/HCU 上一次性遍历全批次、全部空间层级与采样点完成特征插值聚合（前向）与三路梯度回传（反向），显著降低小核函数启动开销与中间特征显存占用。
+- **算子功能：** 替代 `torch.nn.functional.grid_sample` 逐尺度循环实现的标准多尺度可变形注意力，在 HCU 上一次性遍历全批次、全部空间层级与采样点完成特征插值聚合（前向）与三路梯度回传（反向），显著降低小核函数启动开销与中间特征显存占用。
 - **计算公式：**
   设输入展平多尺度值特征 $V \in \mathbb{R}^{B \times S \times H \times C}$（其中 $S = \sum_{l=0}^{L-1} H_l W_l$），采样坐标 $p_{b,q,h,l,k} = (u, v) \in [0, 1]^2$，注意力权重 $A_{b,q,h,l,k}$。先将归一化坐标映射至像素坐标（对应 `align_corners=False`）：
 
@@ -13474,7 +13476,7 @@ $$
 
 ## 约束与限制
 - **输入输出形状与连续性**：全部张量必须为内存连续张量（`is_contiguous() == True`）；`level_start_index` 须与 `spatial_shapes` 的前缀积一致。
-- **设备要求**：所有输入与梯度输出张量（含 `spatial_shapes`、`level_start_index`）均须位于同一 DCU/HCU（`cuda`）设备，不支持 CPU。
+- **设备要求**：所有输入与梯度输出张量（含 `spatial_shapes`、`level_start_index`）均须位于同一 HCU（`cuda`）设备，不支持 CPU。
 - **反向缓冲初始化**：`ms_deform_attn_backward` 内部对 `grad_value` 采用原子加更新，调用前务必使用 `torch.zeros_like(...)` 初始化三个梯度输出张量，否则会产生脏数据累加。
 - **数据类型限制**：C++ 内核通过 `AT_DISPATCH_FLOATING_TYPES` 分发，仅支持 `float32` 与 `float64`，不支持 `float16` / `bfloat16`；`spatial_shapes` 与 `level_start_index` 必须为 `int64`。
 - **数值精度**：`float32` 精度下前向与三路反向梯度与 PyTorch `F.grid_sample` 参考实现对比建议容差 `rtol=1e-4, atol=1e-4`。
@@ -13616,7 +13618,7 @@ $$
 
 ## 约束与限制
 - **输入输出形状**：支持任意维度张量（1D/2D/3D/4D 等），输出与输入形状完全一致。
-- **设备要求**：仅支持 DCU/HCU 设备（`cuda`），不支持 CPU。
+- **设备要求**：仅支持 HCU 设备（`cuda`），不支持 CPU。
 - **训练与推理模式**：`self.training` 会传入底层接口；需正确切换 `.train()` / `.eval()` 模式。
 - **数值精度**：`float32` 精度下前向与反向建议容差 `rtol=1e-5, atol=1e-5`；`float16`/`bfloat16` 下建议容差 `rtol=2e-2, atol=2e-2`。
 - **数据类型支持**
@@ -13719,7 +13721,7 @@ $$
 
 ## 约束与限制
 - **输入输出形状**：支持任意维度输入张量，输出形状与输入相同。
-- **设备要求**：仅支持 DCU/HCU 设备（`cuda`），不支持 CPU。
+- **设备要求**：仅支持 HCU 设备（`cuda`），不支持 CPU。
 - **数值精度**：`float32` 下前向与反向建议容差 `rtol=2e-4, atol=2e-4`；`float16` / `bfloat16` 下建议容差 `rtol=2e-2, atol=2e-2`。
 - **数据类型支持**
 
@@ -13843,7 +13845,7 @@ $$
   - 记 `batch_per_block = op.get_batch_per_block(Sq, Sk, B, np)`：`causal` 模式要求 `(B * np) % batch_per_block == 0` 且 `Sq == Sk`；`padding` 模式要求 `Sq % batch_per_block == 0` 且 `Sq > 1`、`mask` 形状为 `(1 或 B, 1, Sq, Sk)`。
   - 不满足上述任一条件时自动回退至 `forward_torch_softmax`。
 - **构造断言**：`input_in_fp16` 与 `input_in_bf16` 不可同时为 `True`；若 `scale is not None`，必须设置 `softmax_in_fp32=True`。
-- **设备要求**：融合核函数仅支持 DCU/HCU（`cuda`）设备。
+- **设备要求**：融合核函数仅支持 HCU（`cuda`）设备。
 - **数值精度**：`float16` / `bfloat16` 下前向与反向建议容差 `rtol=2e-2, atol=2e-2`。
 - **数据类型支持**
 
@@ -13973,7 +13975,7 @@ $$
 - **源码实现注意事项**：
   - 当前 `python/lightop/scaled_masked_softmax.py` 中 `forward()` 回退调用 `forward_torch_softmax_dropout(input, mask)` 时未传入第 3 个形参 `p`，因此**务必确保输入形状与配置满足融合路径触发条件**（`is_kernel_available(...) == True`），避免进入回退分支抛出 `TypeError`。
   - 融合路径内部始终按构造参数 `p` 执行随机 Dropout（不区分 `.eval()`）；若推理阶段不需要 Dropout，应将 `p=0.0` 或改用 `FusedScaleMaskSoftmax`。
-- **设备要求**：仅支持 DCU/HCU（`cuda`）设备。
+- **设备要求**：仅支持 HCU（`cuda`）设备。
 - **随机性与精度验证**：由于随机掩码依赖相同 RNG 种子状态，对比参考实现（`FusedScaleMaskSoftmax` + `nn.Dropout(p)`）前需使用相同 `torch.manual_seed(...)` 复位种子，推荐容差 `rtol=2e-2, atol=2e-2`。
 - **数据类型支持**
 
@@ -14196,7 +14198,7 @@ $$
 
 ## 约束与限制
 - **输入输出形状**：`q.size(0) == k.size(0) == position_id.size(0)`；`q.size(1)` 与 `k.size(1)` 均须能被 `B = position_id.size(1)` 整除；`hn` 须为偶数且与 `cos`/`sin` 末维一致。
-- **设备要求**：所有张量须位于同一 DCU/HCU（`cuda`）设备。
+- **设备要求**：所有张量须位于同一 HCU（`cuda`）设备。
 - **数据类型与对齐**：输出张量精度取自 `cos.scalar_type()`，因此 `q`、`k`、`cos`、`sin` 须保持相同浮点精度。
 - **数值精度**：`float32` 下前向与反向建议容差 `rtol=1e-5, atol=1e-5`；`float16` / `bfloat16` 下建议容差 `rtol=1e-2, atol=1e-2`。
 - **数据类型支持**
@@ -14329,7 +14331,7 @@ $$
 ## 约束与限制
 - **原地修改**：本算子直接原地覆盖 `query` 与 `key`，不支持反向传播；若需保留原值请提前 `.clone()`。
 - **头数与维度约束**：`query` 与 `key` 的隐藏维须被 `head_size` 整除，且 `num_heads % num_kv_heads == 0`；`rot_dim <= head_size` 且为偶数（`head_size == 72` 时显式校验 `0 < rot_dim <= 72` 且为偶数）。
-- **设备与类型一致性**：`positions` 必须为 `torch.int64`；`query`、`key`（非 `None` 时）与 `cos_sin_cache` 必须具有相同的浮点 dtype 并位于同一 DCU/HCU 设备。
+- **设备与类型一致性**：`positions` 必须为 `torch.int64`；`query`、`key`（非 `None` 时）与 `cos_sin_cache` 必须具有相同的浮点 dtype 并位于同一 HCU 设备。
 - **优化路径条件**：`head_size ∈ {64, 128, 256}` 在 `num_heads % 2 == 0`、`num_heads >= 8` 且 `num_heads / num_kv_heads ∈ {1, 2, 4, 8, 10}`（以及 `head_size=72, rot_dim=72` 满足 vec4 对齐）时启用优化核函数，其余情况自动走通用回退核函数。
 - **数值精度**：半精度下建议容差 `rtol=1e-2, atol=1e-2`；FP32 下建议容差 `rtol=1e-5, atol=1e-5`。
 - **数据类型支持**
@@ -14462,7 +14464,7 @@ $$
 - **双模式严格校验**：
   - 当 `round_bf16_products=False` 时，`query_out` 与 `key_out` 必须均为 `None`，否则抛出 `RuntimeError`；算子原地修改 `query` 与 `key`。
   - 当 `round_bf16_products=True` 时，`offsets` 必须为 `None`；`head_size == 64`；`query`/`key`/`cos_sin_cache`/`query_out`/`key_out` 必须全部为 GPU `bfloat16` 且 3D `[T, H, 64]`（cache 为 `[P, 64]`）；输出张量须满足 `stride(2) == 1`、`stride(1) >= 64`、`stride(0) >= size(1) * stride(1)` 且与全部输入及彼此之间无内存重叠（`at::assert_no_overlap`）。支持 `T = 0` 及 CUDA/HIP Graph 捕获重放。
-- **设备要求**：所有张量须位于同一 DCU/HCU（`cuda`）设备，`positions`（及 `offsets`）必须为 `int64`。
+- **设备要求**：所有张量须位于同一 HCU（`cuda`）设备，`positions`（及 `offsets`）必须为 `int64`。
 - **数值精度**：`round_bf16_products=True` 模式与未融合 BF16 参考实现逐比特一致（含 `0x7fc0` NaN 规范化）；默认模式在 FP16/BF16 下建议容差 `atol=1e-2`，FP32 下 `atol=1e-5`。
 - **数据类型支持**
 
@@ -14613,7 +14615,7 @@ $$
 ## 约束与限制
 - **输入输出形状与头维度**：`head_size` 仅支持 `64` 或 `128`（`TORCH_CHECK(head_size == 64 || head_size == 128)`）；`q`、`k` 须为 2D 连续张量；`mrope_section` 须包含 3 个整数；内核优化路径重点覆盖 `n_qh % n_kh == 0` 的常见 GQA/MHA 头数配置。
 - **残差成对约束**：C++ 调度判断 `residual_q.has_value() && residual_k.has_value()`，两者必须同时提供或同时为 `None`。
-- **设备与内存布局**：仅支持 DCU/HCU 设备（`cuda`），全部张量须连续且位于同一设备。
+- **设备与内存布局**：仅支持 HCU 设备（`cuda`），全部张量须连续且位于同一设备。
 - **原地修改**：直接原地覆盖 `q` 与 `k`（以及提供的残差）。
 - **数值精度**：`float16` / `bfloat16` 下建议容差 `atol=2e-2`；`float32` 下建议容差 `atol=1e-5`。
 - **数据类型支持**
@@ -14780,7 +14782,7 @@ $$
 - **非空 `key` 约束**：尽管 Python 签名类型注解标注 `key: Optional[torch.Tensor]`，但底层 C++ 绑定为 `Tensor& key`，传入 `None` 会触发参数类型错误，必须提供有效的 `key` 张量。
 - **输入输出形状与连续性**：`num_heads % num_kv_heads == 0`；`rot_dim <= 512`；当内维不连续时 C++ 内部会复制为临时连续张量，此时原地回写不会反映回外部非连续视图，因此**调用前须保证 `query`、`key` 内维连续**。
 - **残差成对约束**：C++ 检查 `residual_q.has_value() && residual_k.has_value()`，两者必须同时提供或同时为 `None`。
-- **设备与精度**：所有张量须位于同一 DCU/HCU（`cuda`）设备，`positions` 为 `int64`，其余浮点张量精度须一致；半精度建议容差 `atol=1e-2, rtol=1e-2`，FP32 建议 `1e-5`。
+- **设备与精度**：所有张量须位于同一 HCU（`cuda`）设备，`positions` 为 `int64`，其余浮点张量精度须一致；半精度建议容差 `atol=1e-2, rtol=1e-2`，FP32 建议 `1e-5`。
 - **数据类型支持**
 
 | 参数 | 支持数据类型 |
@@ -14926,7 +14928,7 @@ $$
 ## 约束与限制
 - **缓存布局要求**：`k_buffer` 必须为 `[num_blocks, Hkv, page_size, head_dim]`，而 `v_buffer` 必须为 `[num_blocks, Hkv, head_dim, page_size]`（C++ 校验 `v_buffer.size(-2) == head_dim`），且两者 `dtype` 必须相同。
 - **融合路径触发条件**：仅当 `head_dim <= 128` 且 `v_buffer.dtype ∈ {torch.float8_e4m3fn, torch.float8_e5m2}` 时调用融合 C++ 核函数 `op.rms_rotary_embedding_fuse_with_kv_store`；当 `head_dim > 128` 或缓存非 FP8 时，Python 封装回退至 `op.rms_rotary_embedding_fuse` + 张量索引写回（注意回退分支不支持 `weight_q/weight_k` 为 `None` 且会原地修改输入 `query`/`key`）。
-- **设备要求**：全部张量须位于同一 DCU/HCU（`cuda`）设备。
+- **设备要求**：全部张量须位于同一 HCU（`cuda`）设备。
 - **数值精度**：FP8 缓存反量化后与参考基线比对建议容差 `atol=0.25, rtol=0.1`（精确 E4M3 转换在标准测试下可满足 `rtol=1e-2`）；BF16/FP16 输出建议 `atol=1e-2, rtol=1e-2`。
 - **数据类型支持**
 
@@ -15079,7 +15081,7 @@ $$
   - 仅当 `head_dim <= 256` 且 `v_buffer.dtype ∈ {torch.float8_e4m3fn, torch.float8_e5m2}` 时调用融合核函数 `op.gammarms_rotary_embedding_fuse_with_kv_store`（此时执行完整的 `1 + weight` Gamma-RMSNorm 与 M-RoPE）。
   - 若 `head_dim > 256` 或 `v_buffer.dtype` 非 FP8，Python 封装会回退调用 `op.rms_rotary_embedding_fuse`（该回退未对权重加 1.0 且不处理 3 轴 M-RoPE），因此在生产中**应确保传入 FP8 `k_buffer`/`v_buffer` 与 `head_dim <= 256`** 以命中融合核函数。
 - **输出精度**：`q_rope_out`、`k_rope_out`、`v_rope_out` 均以 `v_buffer.dtype` 分配返回。
-- **设备要求**：所有张量须位于同一 DCU/HCU（`cuda`）设备。
+- **设备要求**：所有张量须位于同一 HCU（`cuda`）设备。
 - **数据类型支持**
 
 | 参数 | 支持数据类型 |
@@ -15240,7 +15242,7 @@ $$
 ## 约束与限制
 - **输入输出形状**：`qkv` 必须为 2D `[T, q_size + 2 * kv_size]`；`num_heads % num_kv_heads == 0`；提供 `kv_cache_loc` 时要求其为连续 `int64` 且元素数 `<= T`，`k_buffer` 为 `[blocks, Hkv, page, D]`、`v_buffer` 为 `[blocks, Hkv, D, page]`。
 - **快路径几何**：当 `head_dim == 128`、`(Hq + Hkv) <= 128`、`rot_dim ∈ {64, 128}` 时命中向量化优化核函数。
-- **设备要求**：全部张量须位于同一 DCU/HCU（`cuda`）设备。
+- **设备要求**：全部张量须位于同一 HCU（`cuda`）设备。
 - **数值精度**：BF16/FP16 输出建议 `atol=1e-2, rtol=1e-2`；FP8 缓存反量化后建议 `atol=0.25, rtol=0.1`。
 - **数据类型支持**
 
@@ -15378,7 +15380,7 @@ $$
 - **固定头维与旋转维**：C++ 核函数强制检查 `head_size == 128` 且 `rot_dim ∈ {64, 128}`；`qkv.size(-1) == q_size + 2 * kv_size`；`num_heads % num_kv_heads == 0`。
 - **原地视图语义**：返回的 `query`、`key`、`value` 是 `qkv.narrow(...)` 的非拷贝视图，算子原地覆写 `qkv` 的 Q 与 K 区域。
 - **残差成对约束**：`residual_q` 与 `residual_k` 必须同时为 Tensor 或同时为 `None`。
-- **设备与类型要求**：所有张量须位于同一 DCU/HCU 设备；`qkv` 与 `cos_sin_cache`、权重精度须一致；`positions` 为 `int64`；`qkv` 末维步长须为 1。
+- **设备与类型要求**：所有张量须位于同一 HCU 设备；`qkv` 与 `cos_sin_cache`、权重精度须一致；`positions` 为 `int64`；`qkv` 末维步长须为 1。
 - **数值精度**：BF16/FP16 下建议容差 `rtol=1e-2, atol=1e-2`；FP32 下建议 `1e-5`。
 - **数据类型支持**
 
@@ -15523,7 +15525,7 @@ $$
 ## 约束与限制
 - **模式互斥与成对约束**：`cache` 与 `locations` 必须同时提供或同时为 `None`；`raw_weights` 仅限 Query 模式（`cache is None`）传入；`norm_weight` 仅限单头（`H == 1`）场景使用。
 - **缓存布局要求**：K 模式下 `cache` 必须为二维连续 `[pages, page_size * 132]`，每页先连续存放 `page_size * 128` 字节 INT8 载荷，紧接存放 `page_size * 4` 字节 FP32 缩放因子（非逐 token 交错 132 字节布局）；槽位 `0`（以及负值或 `>= pages * page_size` 的槽位）被保留并跳过写入。
-- **形状与连续性**：所有张量必须内存连续且位于同一 DCU/HCU 设备；`ratio` 仅支持 `1` 或 `2`；`positions` 按 `positions & ~(ratio - 1)` 对齐后若超出 `[0, P)`，对应行将在核函数内提前返回。
+- **形状与连续性**：所有张量必须内存连续且位于同一 HCU 设备；`ratio` 仅支持 `1` 或 `2`；`positions` 按 `positions & ~(ratio - 1)` 对齐后若超出 `[0, P)`，对应行将在核函数内提前返回。
 - **数值精度**：与独立 FP32/FP64 参考实现相比，INT8 载荷完全精确一致（`atol=0, rtol=0`），FP32 `scales` 与 `weights` 建议容差 `rtol=1e-7, atol=0`。
 - **数据类型支持**
 
@@ -15672,7 +15674,7 @@ $$
 ## 约束与限制
 - **输入与缓存布局**：`input` 固定宽度 `512`（前 448 维 NoPE + 后 64 维 RoPE）；`page_size` 必须为正的 2 的整数次幂，且 `cache.size(1)` 必须严格等于按 576 对齐后的 V4 页字节数 `((page_size * 584 + 575) // 576) * 576`。每 token 仅写 7 个 UE8M0 缩放字节，第 8 字节与页尾对齐填充字节保持原样不改写。
 - **非原地输入语义**：与部分 RoPE 算子不同，本算子**不修改 `input` 本身**。
-- **设备与连续性**：四个张量必须全部位于同一 DCU/HCU 设备且为内存连续张量；支持 `N = 0` 空批次与 `N <= 2^31 - 1`。
+- **设备与连续性**：四个张量必须全部位于同一 HCU 设备且为内存连续张量；支持 `N = 0` 空批次与 `N <= 2^31 - 1`。
 - **FP8 硬件格式差异**：核函数遵循编译期 `HIP_FP8_TYPE_FNUZ` 宏选择 `fp8_max`（FNUZ 架构为 `224.0`，OCP E4M3 架构为 `448.0`）。
 - **数值精度**：与逐比特对照的 PyTorch 参考实现相比，缓存字节完全匹配（`atol=0, rtol=0`）。
 - **数据类型支持**
@@ -15817,7 +15819,7 @@ $$
 
 ## 约束与限制
 - **可选扩展依赖**：该算子编译于独立扩展 `lightop._dsv41_prep` 中；`lightop.attention` 会在检测到 `_dsv41_prep` 可用时将其加入导出列表（`__all__`）。
-- **输入检查与网格范围**：`x`、`freqs_cis`、`positions` 必须全部内存连续且位于同一 DCU/HCU 设备；`H` 须在 `[1, 65536]` 且 `T * H <= 8 * (2^31 - 1)`；主机侧不校验 `positions` 数值范围，调用方须确保 `0 <= positions[t] < P`。
+- **输入检查与网格范围**：`x`、`freqs_cis`、`positions` 必须全部内存连续且位于同一 HCU 设备；`H` 须在 `[1, 65536]` 且 `T * H <= 8 * (2^31 - 1)`；主机侧不校验 `positions` 数值范围，调用方须确保 `0 <= positions[t] < P`。
 - **数据指针未对齐兼容**：核函数自动检测 `x` 指针是否 8 字节对齐，若未 8 字节对齐（仍保持元素连续）将自动退化为逐元素加载，输出新建张量保证对齐。
 - **非原地语义与精度**：所有输入张量保持不变；与参考实现逐比特等价（`int16` 视图完全相等）。
 - **数据类型支持**
@@ -15951,7 +15953,7 @@ $$
 - **Query / Key LayerNorm 行为差异**：核函数通过 `do_layernorm = is_query ? (weight_q != nullptr) : true` 控制归一化开关——`weight_q=None` 会关闭 Query 的 LayerNorm（仅做残差与 RoPE），而 `weight_k=None` 仍会使用 $\gamma_k=1$ 对 Key 执行 LayerNorm。
 - **残差成对约束**：仅当 `residual_q` 与 `residual_k` **同时不为 `None`** 时才执行残差累加，且二者步长须分别与 `query`、`key` 对齐。
 - **向量化与维度对齐**：核函数固定使用 `VEC = 8` 向量访存，要求 `head_dim % 8 == 0`、`is_neox=False` 时 `rot_dim % 8 == 0`（`is_neox=True` 时 `(rot_dim / 2) % 8 == 0`），数据指针与头步长须满足 8 元素向量对齐；`num_tokens = positions.numel()` 须大于 0；`weight_q`/`bias_q`/`weight_k`/`bias_k` 若非 `None` 则类型须一致。
-- **设备与数值精度**：所有张量须位于同一 DCU/HCU 设备；FP16/BF16 下建议容差 `rtol=1e-2, atol=1e-2`，FP32 下 `rtol=1e-4, atol=1e-4`。
+- **设备与数值精度**：所有张量须位于同一 HCU 设备；FP16/BF16 下建议容差 `rtol=1e-2, atol=1e-2`，FP32 下 `rtol=1e-4, atol=1e-4`。
 - **数据类型支持**
 
 | 参数 | 支持数据类型 |
@@ -16100,7 +16102,7 @@ $$
 | 返回值 | `None` | - | - | 无返回值，原地更新 `q_pe`、`k_pe`、`kv_c_normed` 与 `kv_cache` |
 
 ## 约束与限制
-- **硬件与 Wavefront 要求**：核函数检查 `C10_WARP_SIZE == 64`（仅限 64 线程 wavefront 的 DCU/HCU）；所有张量必须位于同一 GPU 设备。
+- **硬件与 Wavefront 要求**：核函数检查 `C10_WARP_SIZE == 64`（仅限 64 线程 wavefront 的 HCU）；所有张量必须位于同一 GPU 设备。
 - **固定几何与步长要求**：固定 `rot_dim = 64`、`kv_c_dim = 512`；`q_pe.stride(1)` 仅允许 `192`（DeepSeek）或 `256`（GLM）；`k_pe.stride(0)` 须覆盖 576 元素且为 8 的倍数，与 `kv_c.stride(0)` 相等。
 - **指针向量对齐**：`q_pe`、`k_pe`、`kv_c`、`kv_c_normed`、`weight` 与 `cos_sin_cache` 的起始指针均须按 `8 * element_size` 字节对齐（FP16/BF16 为 16 字节对齐，FP32 为 32 字节对齐）；FlashMLA 模式下 `kv_cache` 基址与 token 步长亦须 16 字节对齐，且所有输入必须为 `bfloat16`。
 - **数据类型支持**
@@ -16435,7 +16437,7 @@ $$
 ## 约束与限制
 - **固定几何与布局**：`q` 必须严格连续且形如 `(N, H, 512)`；`kv` 形如 `(N, 512)`，末维连续，且当 `N > 1` 时行步长须不小于 `512` 且为 `8` 的倍数（满足 16 字节 `uint4` 向量化读写）。
 - **数据类型限制**：`q` 与 `kv` 必须同为 `torch.bfloat16` 或 `torch.float16`（不支持 `float32`）；`cos_sin_cache` 必须为 **`torch.float32`** 且形状 `(max_pos, 64)`；`position_ids` 必须为 `torch.int64`；`kv_norm_weight` 支持 `float32`、`float16` 或 `bfloat16`。
-- **硬件/设备要求**：所有张量须位于同一 DCU/HCU 设备；全参数为位置必填参数，无默认值。
+- **硬件/设备要求**：所有张量须位于同一 HCU 设备；全参数为位置必填参数，无默认值。
 - **数值精度**：BF16 下与逐行模拟中间舍入边界的参考实现对比，建议容差 `rtol=1e-2, atol=1e-2`（FP16 下 `rtol=2e-3, atol=2e-3`）。
 - **数据类型支持**
 
@@ -17339,7 +17341,7 @@ $$
 
 ## 约束与限制
 - **专属架构与隐藏维限制**：仅支持 **`gfx936`** 架构（检查 `gcnArchName` 以 `"gfx936"` 开头），且隐藏维度严格限定为 `H = 4096` 或 `H = 5120`；支持 `T = 0` 空批次及 `T <= INT_MAX - 127`。
-- **连续性与指针 16 字节对齐**：所有张量必须位于同一 DCU/HCU 设备且为内存连续张量；`x`、`residual`、`pre`、`post`、`comb`、`fn` 与 `rmsnorm_weight` 起始地址均须 **16 字节对齐**（`mix_scales` 与 `mix_bases` 需 4 字节对齐）。
+- **连续性与指针 16 字节对齐**：所有张量必须位于同一 HCU 设备且为内存连续张量；`x`、`residual`、`pre`、`post`、`comb`、`fn` 与 `rmsnorm_weight` 起始地址均须 **16 字节对齐**（`mix_scales` 与 `mix_bases` 需 4 字节对齐）。
 - **权重预处理建议**：`prepare_fuse_mhc_weight(fn)` 接受连续 FP32 `[24, 16384]` 或 `[24, 20480]`（不可含未解析负视图位）并返回 BF16 `[96, 4*H]` 打包权重，建议在模型加载或权重更新后执行一次以启用合并 MMAC 加载与 hipBLASLt 自动调优路径。
 - **数值精度**：与 FP64 参照相比，`residual_out` 逐比特相等（`atol=0, rtol=0`），`y_out` 建议容差 `rtol=0.008, atol=1e-6`，`pre_out` / `post_out` / `comb_out` 建议容差 `rtol=5e-5, atol=1e-5`。
 - **数据类型支持**
@@ -17855,7 +17857,7 @@ if __name__ == "__main__":
 
 ## 约束与限制
 - **维度约束**：`num_heads`（$H$）仅支持 `{1, 2, 4, 8, 16, 32, 64, 128}`；`head_dim`（$D$）固定为 `128`。
-- **设备与架构要求**：所有张量必须位于同一 DCU/HCU 设备。`LIGHTOP_MQA_LOGITS_BETA=1` 与 `native_int8=True` 路径要求 `gfx936` 或 `gfx938`（wave64），其中 Beta FP8 仅支持 `gfx938`；默认旧后端支持 `gfx928`/`gfx92a`/`gfx936`/`gfx938`。
+- **设备与架构要求**：所有张量必须位于同一 HCU 设备。`LIGHTOP_MQA_LOGITS_BETA=1` 与 `native_int8=True` 路径要求 `gfx936` 或 `gfx938`（wave64），其中 Beta FP8 仅支持 `gfx938`；默认旧后端支持 `gfx928`/`gfx92a`/`gfx936`/`gfx938`。
 - **内存布局与对齐**：`Q` 和 `K` 需按 D=128 紧凑连续排布；Beta BF16 路径要求 `Q`/`K` 数据指针 16 字节对齐，其余张量 4 字节对齐；Beta / `native_int8` 路径允许 `Weights` 和 `D_out` 存在行间填充（`stride(1) == 1` 且 `stride(0) >= width`），但严禁 `D_out` 与任何输入张量存储重叠。
 - **数值精度**：内部点积与头归约均采用 FP32 累加。INT8 模式下与 FP32 参考基线的归一化误差应小于 `2e-5`；FP16/BF16/FP8 存在对应量化与乘加舍入误差。
 - **数据类型支持**：
@@ -18872,7 +18874,7 @@ if __name__ == "__main__":
 ## 约束与限制
 - **整除约束**：当 `rows_per_request > 1` 且 `context_lens.numel() // rows_per_request >= 8` 时，`context_lens.numel()` 必须能被 `rows_per_request` 整除（否则 `reshape(-1, rows_per_request)` 抛 `RuntimeError`）。
 - **奇数尾行行为**：若 `rows_per_request` 为奇数，末尾孤行会与填充值 `0` 取 `amax`（因此非负长度保持原值，负长度会被截断至 `0`）。
-- **设备支持**：由标准 PyTorch 张量原语实现，支持 CPU 与所有 DCU/HCU 设备。
+- **设备支持**：由标准 PyTorch 张量原语实现，支持 CPU 与所有 HCU 设备。
 - **数据类型支持**：
 
 | 张量 | 支持类型 | 备注 |
@@ -22260,7 +22262,7 @@ if __name__ == "__main__":
 - **布局与维度校验**：`key` 与 `value` 必须为 3D 张量；`key_cache` 与 `value_cache` 必须为 4D 张量，且满足 `key_cache.shape == [num_blocks, num_heads, block_size, head_size]`、`value_cache.shape == [num_blocks, num_heads, head_size, block_size]`（两者末两维互为转置）。
 - **连续性要求**：底层会自动对非连续的 `key`、`value` 调用 `.contiguous()`；`key_cache`、`value_cache` 与 `slot_mapping` 应保持内存连续。
 - **槽位索引类型**：`slot_mapping` 必须为 `torch.int64`（C++ 侧直接调用 `slot_mapping.data_ptr<int64_t>()`），且非负槽位不可越界 `num_blocks * block_size`。
-- **设备与架构特性**：所有输入/输出张量需位于同一海光 DCU/HCU 设备。FP8 转换在 `gfx938` 上使用 HCU 硬件打包转换指令，其余架构走软件位级转换路径；针对 `num_heads == 8, head_size == 128, block_size == 64` 且 `BF16` `auto` 模式启用专用 LDS 转置与打包存储 kernel。
+- **设备与架构特性**：所有输入/输出张量需位于同一海光 HCU 设备。FP8 转换在 `gfx938` 上使用 HCU 硬件打包转换指令，其余架构走软件位级转换路径；针对 `num_heads == 8, head_size == 128, block_size == 64` 且 `BF16` `auto` 模式启用专用 LDS 转置与打包存储 kernel。
 - **原地修改与写冲突**：原地修改 `key_cache` 和 `value_cache`；若 `slot_mapping` 中存在重复的非负槽位，并发写入顺序未定义，调用方需保证有效槽位唯一。
 
 **数据类型支持：**
@@ -22967,7 +22969,7 @@ if __name__ == "__main__":
 - **规模上限**：`B <= 64`、`2 <= cp_size <= 64`、`0 <= cp_rank < cp_size`、`1 <= topk <= 2048`、`1 <= page_size <= 1024` 且 `page_size` 必须为 2 的幂；`padded <= 1048576`，且总扩展 Token 数、`total_k`、`padded * topk` 均须在 `int32` 范围内（$\le 2^{31} - 1$）。
 - **计划一致性**：GPU 张量 `seq_lens` 与 `extend_lens` 的数值必须与构造 `plan` 时传入的 `seq_lens_cpu`、`extend_lens_cpu` 一致，否则设备端 `assert` 会触发异常。
 - **张量布局与防别名**：`seq_lens`、`req_pool_indices`、`extend_lens` 必须 1D 连续；`req_to_token` 必须 2D 且 `stride(1) == 1`、`shape[1] >= plan["width"]`；底层严格校验所有输出张量不与输入重叠且互不别名（仅 `page_size == 1` 时允许 `real_page_table` 与 `page_table_1` 共享）。
-- **设备要求**：全部 GPU 输入张量位于同一海光 DCU/HCU 设备。
+- **设备要求**：全部 GPU 输入张量位于同一海光 HCU 设备。
 
 **数据类型支持：**
 
@@ -23114,7 +23116,7 @@ if __name__ == "__main__":
 - **位置参数绑定说明**：`export.cpp` 中直接绑定 C++ 函数而未声明 `py::arg` 默认值，因此 Python 端调用时须显式传入全部 6 个位置参数（不可省略 `fp8_dtype` 与 `eps`，且不支持关键字传参）。
 - **槽位索引约束**：`loc` 必须为 `int64`；本算子不检查负槽位（与带负槽位掩码的算子不同），调用方需保证所有 `loc[t]` 位于 `[0, total_slots)` 有效范围内且无并发写冲突。
 - **缓冲步长**：`kv_buffer` 必须为 `uint8`，以 `kv_buffer.stride(0)` 作为每个槽位的字节跨度；当 `k_nope`/`k_rope` 为 `float32` 时，单个槽位需至少 `528 + 256 = 784` 字节。
-- **架构优化**：`gfx938` 启用 HCU 打包 FP8 转换指令，其他 DCU/HCU 架构使用等价的软件位级转换函数。
+- **架构优化**：`gfx938` 启用 HCU 打包 FP8 转换指令，其他 HCU 架构使用等价的软件位级转换函数。
 
 **数据类型支持：**
 
@@ -26422,7 +26424,7 @@ $$
 
 | 参数名 | 类型 | 形状 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| `x` | `torch.Tensor` | `(*, C)` | 必填 | 输入张量（须位于 GPU/DCU 且连续） |
+| `x` | `torch.Tensor` | `(*, C)` | 必填 | 输入张量（须位于 GPU/HCU 且连续） |
 | `weight` | `torch.Tensor` | `(C,)` | 必填 | 缩放权重张量，与 `x` 同设备同 dtype |
 | `output` | `torch.Tensor \| None` | `(*, C)` | `None` | 可选输出缓冲区；为 `None` 时自动分配新张量，可传入 `x` 实现原地更新 |
 | `eps` | `float` | - | `1e-5` | 数值稳定项 $\varepsilon$ |
@@ -26447,7 +26449,7 @@ $$
   - 底层 C++ 源码强制断言特征维度 `cols >= 64`（`AT_ASSERT(cols >= 64)`），低于 64 时不支持（推理场景下如需更小维度可使用 `rms_norm` / `rms_norm_opt`）。
   - 前向与反向快速向量化路径覆盖 `cols % 16 == 0` 且 `cols <= 131072`；当 `cols >= 16384` 且满足块对齐与常驻块容量限制时启用多块协同融合核，超出上述范围或非 16 对齐时自动回退至通用核函数。
 - **设备与架构要求**：
-  - 所有输入输出张量必须位于同一海光 DCU/HCU（CUDA/ROCm）设备上，不支持 CPU 执行。
+  - 所有输入输出张量必须位于同一海光 HCU 设备上（PyTorch 使用 `cuda` 设备类型，底层为 ROCm/HIP），不支持 CPU 执行。
 - **内存布局与连续性**：
   - `rmsnorm_forward_autograd` 会通过 `expect_contiguous()` 自动保证输入连续；直接调用 `rmsnorm_forward` / `rmsnorm_backward` 时需确保 `x`、`weight`、`output` 为连续张量。
 - **数值精度**：
@@ -26623,7 +26625,7 @@ $$
   - `X` 与 `residual` 形状必须完全一致，最后一维大小 $C$ 须满足 `cols >= 64` 且 `cols % 4 == 0`（底层 `AT_ASSERT` 校验）。
   - 当 `cols <= 16384` 且 `cols % 16 == 0` 时启用高吞吐向量化路径，否则回退至 `VEC=4` 循环核函数。
 - **设备要求**：
-  - `X`、`residual`、`weight` 必须位于同一 DCU/HCU（CUDA/ROCm）设备，不支持 CPU。
+  - `X`、`residual`、`weight` 必须位于同一 HCU 设备（PyTorch 使用 `cuda` 设备类型，底层为 ROCm/HIP），不支持 CPU。
 - **原地修改行为**：
   - 仅在 `model.eval()` 且 `inplace=True` 时原地覆盖 `X`（`residual` 始终保持不变）；若后续仍需使用原 `X`，请设 `inplace=False`。
 - **数值精度**：
@@ -26775,7 +26777,7 @@ $$
 - **参数范围**：
   - `droprate` 须严格满足 `0.0 <= droprate < 1.0`（不能等于 `1.0`）。
 - **设备要求**：
-  - 输入与权重必须位于同一 DCU/HCU 设备，不支持 CPU。
+  - 输入与权重必须位于同一 HCU 设备，不支持 CPU。
 - **随机性与精度验证**：
   - 训练模式下使用 `hiprandStatePhilox4_32_10_t`（Philox RNG）与默认 CUDA/HIP Generator 同步状态，固定相同 `torch.manual_seed` 可与 `torch.nn.Dropout` 逐元素比对；FP32 建议容差 `rtol=1e-5, atol=1e-5`（权重梯度 `1e-4`），FP16/BF16 建议容差 `rtol=2e-2, atol=2e-2`。
 - **数据类型支持**
@@ -26922,7 +26924,7 @@ $$
 - **推理模式副作用（源码实测注意）**：
   - 在推理模式（`training=False`）下，当 `1024 <= cols <= 8192` 且 `cols % 16 == 0` 时，快速推理核 `fused_rn_add_dropout_kernel_val_fast` 会将残差和 `X + residual` **原地写回 `residual` 张量**；而在其他列宽或训练模式下不会修改 `residual`。若推理阶段需保留原 `residual`，调用前请显式 `.clone()`。
 - **设备与数值精度**：
-  - 须位于同一 DCU/HCU 设备，不支持 CPU。FP32 建议容差 `rtol=1e-5, atol=1e-5`（权重梯度 `1e-4`）；FP16/BF16 建议容差 `rtol=2e-2, atol=2e-2`。
+  - 须位于同一 HCU 设备，不支持 CPU。FP32 建议容差 `rtol=1e-5, atol=1e-5`（权重梯度 `1e-4`）；FP16/BF16 建议容差 `rtol=2e-2, atol=2e-2`。
 - **数据类型支持**
 
 | 参数 | 支持数据类型 |
@@ -27074,7 +27076,7 @@ $$
 - **参数范围**：
   - `droprate` 须满足 `0.0 <= droprate < 1.0`。
 - **设备与内存布局**：
-  - 所有张量必须位于同一 DCU/HCU 设备；`bias` 须为连续张量。
+  - 所有张量必须位于同一 HCU 设备；`bias` 须为连续张量。
 - **数值精度**：
   - FP32 下前向与输入/残差梯度推荐 `rtol=1e-5, atol=1e-5`，`bias` 与 `weight` 梯度推荐 `rtol=1e-4, atol=1e-4`；FP16/BF16 推荐 `rtol=2e-2, atol=2e-2`。
 - **数据类型支持**
@@ -27236,7 +27238,7 @@ $$
 - **参数范围**：
   - `limit` 必须为 `-1.0` 或有限非负数（`limit >= 0.0`），传入其他负数、`inf` 或 `nan` 会触发 `RuntimeError`。
 - **设备与架构要求**：
-  - 所有张量须位于同一 DCU/HCU 设备且为连续张量；`gfx936` 下 `bfloat16` `[512, 4096]` 32 字节对齐场景有专用向量化路径，`gfx938` 下启用硬件 BF16 转换内建指令。
+  - 所有张量须位于同一 HCU 设备且为连续张量；`gfx936` 下 `bfloat16` `[512, 4096]` 32 字节对齐场景有专用向量化路径，`gfx938` 下启用硬件 BF16 转换内建指令。
 - **数值精度**：
   - `float32` 推荐容差 `rtol=1e-4, atol=1e-4`；`float16`/`bfloat16` 推荐容差 `rtol=2e-2, atol=2e-2`。
 - **数据类型支持**
@@ -27365,7 +27367,7 @@ $$
 - **参数校验**：
   - `limit` 须为 `-1.0` 或有限非负数，否则抛出 `RuntimeError`。
 - **设备与内存布局**：
-  - 须位于同一 DCU/HCU 设备；快路径内部调用 `expect_contiguous()`，非快路径要求 `input`、`out`、`weight` 连续。
+  - 须位于同一 HCU 设备；快路径内部调用 `expect_contiguous()`，非快路径要求 `input`、`out`、`weight` 连续。
 - **数值精度**：
   - `float32` 推荐 `rtol=1e-4, atol=1e-4`；`float16`/`bfloat16` 推荐 `rtol=2e-2, atol=2e-2`。
 - **数据类型支持**
@@ -27469,7 +27471,7 @@ $$
 | 参数名 | 类型 | 形状 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
 | `out` | `torch.Tensor \| None` | `(*, H)` | 必填（可传 `None`） | 输出缓冲区；传 `None` 时原地更新 `input`，否则须与 `input` 同设备、同形状、同 dtype 且连续 |
-| `input` | `torch.Tensor` | `(*, H)` | 必填 | 输入张量（须至少 1 维、连续且位于 GPU/DCU）；当 `out=None` 时被原地覆盖 |
+| `input` | `torch.Tensor` | `(*, H)` | 必填 | 输入张量（须至少 1 维、连续且位于 GPU/HCU）；当 `out=None` 时被原地覆盖 |
 | `weight` | `torch.Tensor \| None` | `(H,)` | 必填（可传 `None`） | 可选缩放权重；传 `None` 执行无权重 RMSNorm，非空时元素总数须等于 $H$，允许与 `input` 使用不同浮点 dtype |
 | `epsilon` | `float` | - | 必填 | 数值稳定项 $\varepsilon$ |
 | **返回值** | `None` | - | - | 无返回值，结果写入 `out` 或原地写入 `input` |
@@ -27482,7 +27484,7 @@ $$
 - **C++ 绑定参数要求**：
   - `export.cpp` 未为该接口绑定默认参数值，调用时须按位置传入全部 4 个参数 `(out, input, weight, epsilon)`。
 - **设备与精度**：
-  - 所有非空张量必须位于同一 DCU/HCU 设备。FP32 建议容差 `rtol=1e-4, atol=1e-4`，FP16/BF16 建议容差 `rtol=2e-2, atol=2e-2`。
+  - 所有非空张量必须位于同一 HCU 设备。FP32 建议容差 `rtol=1e-4, atol=1e-4`，FP16/BF16 建议容差 `rtol=2e-2, atol=2e-2`。
 - **数据类型支持**
 
 | 参数 | 支持数据类型 |
@@ -27599,7 +27601,7 @@ $$
   - 只有当 `H % 16 == 0`、`H <= 16384` 且 `input.data_ptr()` 与 `weight.data_ptr()` 均 16 字节对齐时，才进入支持非连续行步长 `input.stride(0)` 的向量化快路径；且该路径按 `VEC`（4/8/16）向量加载，要求行步长 `input.stride(0)` 按字节也满足 16 字节对齐（例如 FP16/BF16 下 `stride(0) % 8 == 0` 且列步长 `stride(-1) == 1`）。
   - 若不满足上述条件而进入 `else` 通用回退分支 `rms_norm_kernel`，回退核会按 `blockIdx.x * hidden_size + idx` 寻址（**忽略非连续行步长**），且回退分支仅支持 `float32`/`float16`/`bfloat16`（不支持 `float64`）。因此处理非连续输入时请务必保证满足快路径对齐条件！
 - **设备要求**：
-  - `out`、`input`、`weight` 必须位于同一 DCU/HCU 设备。
+  - `out`、`input`、`weight` 必须位于同一 HCU 设备。
 - **数值精度**：
   - BF16/FP16 下推荐容差 `rtol=1e-2, atol=1e-3`；FP32 下推荐 `rtol=1e-5, atol=1e-5`。
 - **数据类型支持**
@@ -27812,7 +27814,7 @@ if __name__ == "__main__":
 
 - **算子功能：**
   - 与 `fused_add_rms_norm` 计算公式完全一致，但作为底层原生绑定，直接原地修改 `input` 与 `residual` 并返回 `None`，避免构造 Python 返回元组；同时额外开放 `use_aligned_loads` 开关，用于针对 `H=6144` 的 BF16 模型（如部分千亿参数大模型隐藏维）启用专用对齐向量化加载路径。
-  - 在 `use_aligned_loads=False` 时，自动根据 `hidden_size`、数据类型与内存对齐情况分派 ROCm/DCU 专用分块核（`H in {64, 128, 256, 512, 4096, 8192}`）、通用向量化核（`H % 16 == 0 && H <= 16384`）或标量回退核。
+  - 在 `use_aligned_loads=False` 时，自动根据 `hidden_size`、数据类型与内存对齐情况分派 ROCm/HCU 专用分块核（`H in {64, 128, 256, 512, 4096, 8192}`）、通用向量化核（`H % 16 == 0 && H <= 16384`）或标量回退核。
 
 - **计算公式：**
 
@@ -27845,7 +27847,7 @@ $$
 ## 约束与限制
 
 - **常规模式（`use_aligned_loads=False`）**：
-  - `input`、`residual`、`weight` 须位于同一 DCU/HCU 设备且连续，`input` 与 `residual` 形状和 dtype 一致，`weight.numel() == H`；支持 `num_tokens == 0` 空输入安全返回。
+  - `input`、`residual`、`weight` 须位于同一 HCU 设备且连续，`input` 与 `residual` 形状和 dtype 一致，`weight.numel() == H`；支持 `num_tokens == 0` 空输入安全返回。
   - `limit` 必须为 `-1.0` 或有限非负数；截断仅作用于 `input`，不影响 `residual`。
 - **对齐加载专核模式（`use_aligned_loads=True`，严格源码校验）**：
   - 三个张量必须全部为连续、同设备的 **`bfloat16`** 张量；
@@ -27974,7 +27976,7 @@ $$
 ## 约束与限制
 
 - **输入输出形状与连续性**：
-  - `x`、`weight` 与非空 `out` 必须位于同一 DCU/HCU 设备且连续，`weight.numel() == H`；支持 `num_tokens == 0` 空批安全返回。
+  - `x`、`weight` 与非空 `out` 必须位于同一 HCU 设备且连续，`weight.numel() == H`；支持 `num_tokens == 0` 空批安全返回。
   - 当 `H % 16 == 0`、`H <= 16384` 且指针均 16 字节对齐时走向量化快路径，否则回退至通用标量核。
 - **原地修改与反向支持**：
   - `out=None` 会原地覆盖 `x`；如需保留原输入请显式传入 `out = torch.empty_like(x)`。本接口仅支持推理前向。
@@ -28089,7 +28091,7 @@ $$
 ## 约束与限制
 
 - **输入输出形状与连续性**：
-  - `x`、`residual`、`weight` 必须位于同一 DCU/HCU 设备且连续，`x.shape == residual.shape`，`weight.numel() == H`。支持 `num_tokens == 0` 空批。
+  - `x`、`residual`、`weight` 必须位于同一 HCU 设备且连续，`x.shape == residual.shape`，`weight.numel() == H`。支持 `num_tokens == 0` 空批。
   - 当 `H % 16 == 0`、`H <= 16384` 且指针 16 字节对齐时进入向量化融合快路径；否则回退通用核。
 - **原地语义与反向支持**：
   - `x` 与 `residual` 均会被原地覆写，不支持自动求导与反向传播。
@@ -28219,7 +28221,7 @@ $$
 - **`positions` 类型要求**：
   - 内核直接通过 `positions.data_ptr<int64_t>()` 读取索引，因此 `positions` 必须为连续的 1D `torch.int64` GPU 张量，且长度至少为 $M$。
 - **设备与数值精度**：
-  - 全部 6 个张量必须位于同一 DCU/HCU 设备；除 `positions` 外其余 5 个张量 dtype 必须一致。BF16/FP16 建议容差 `rtol=1e-2, atol=1e-2`，FP32 建议 `rtol=1e-4, atol=1e-4`。
+  - 全部 6 个张量必须位于同一 HCU 设备；除 `positions` 外其余 5 个张量 dtype 必须一致。BF16/FP16 建议容差 `rtol=1e-2, atol=1e-2`，FP32 建议 `rtol=1e-4, atol=1e-4`。
 - **数据类型支持**
 
 | 参数 | 支持数据类型 |
@@ -30323,7 +30325,7 @@ $$
   - `gelu` 会对 `x` 调用 `.contiguous()`；若传入 `out`，仅当 `out` 为 CUDA/HIP 连续张量、与 `x` 同设备/同形状/同 dtype 且 dtype 属于 `float16/bfloat16/float32`、且 `approximate` 为 `"none"` 或 `"tanh"` 时走原生快路径，否则回退 PyTorch。
   - `gelu_out` 直接调用 C++ `op.gelu_opt_out`，严格要求 `x` 和 `out` 均在同个 CUDA/HIP 设备上、均为连续张量、形状与数据类型完全一致，且 dtype 仅限 `float16`/`bfloat16`/`float32`。
 - **设备与架构要求**
-  - 原生加速内核运行于海光 DCU/HCU（ROCm/HIP）或 CUDA 设备；`gelu` 在 CPU 或 `float64` 等其他 dtype 下自动回退至 PyTorch 实现，`gelu_out` 不支持 CPU。
+  - 原生加速内核运行于海光 HCU（ROCm/HIP）或 CUDA 设备；`gelu` 在 CPU 或 `float64` 等其他 dtype 下自动回退至 PyTorch 实现，`gelu_out` 不支持 CPU。
 - **内存对齐与性能**
   - 输入和输出指针均满足 16 字节对齐时启用 `VEC=8`（FP16/BF16）或 `VEC=4`（FP32）向量化加载/写回，否则自动切换标量内核保证正确性。
 - **数值精度与反向支持**
@@ -30448,7 +30450,7 @@ $$
   - 支持任意维度张量及空张量（`numel() == 0` 直接返回）。
   - `silu_out` 严格要求 `x`、`out` 位于同一 CUDA/HIP 设备，均连续、同形状、同 dtype，且 dtype 属于 `float16`/`bfloat16`/`float32`。
 - **设备与架构要求**
-  - 原生内核针对 ROCm/HIP（海光 DCU/HCU）通过 `__builtin_amdgcn_exp2f` 加速；`silu` 在 CPU 或不支持的 dtype 上自动回退 PyTorch。
+  - 原生内核针对 ROCm/HIP（海光 HCU）通过 `__builtin_amdgcn_exp2f` 加速；`silu` 在 CPU 或不支持的 dtype 上自动回退 PyTorch。
 - **数值精度与反向支持**
   - 仅支持前向推理，无 autograd 反向实现。
   - 由于采用快速 `exp2f` 近似，对比 PyTorch `F.silu` 时 FP32 容差推荐 `atol=1e-4, rtol=1e-4`，FP16/BF16 推荐 `atol=1e-2, rtol=1e-2`。
@@ -33027,7 +33029,7 @@ $$
 ## 约束与限制
 
 - **形状、布局、量化精度：** 二维连续 BF16[M,2H]，1<=H<=8192；alpha>0、limit>0 且参数有限。零行 scale=0、q=0。H 可被 8 整除且输入 16 字节对齐时走向量核；仅新分配输出。
-- **设备和反向：** 张量位于同一 GPU/DCU；原生融合量化核无训练反向绑定。
+- **设备和反向：** 张量位于同一 GPU/HCU；原生融合量化核无训练反向绑定。
 - **缩放布局：** 每个 token 的完整 H 维共享一个 float32 scale，最后维长度为 1；接口无 group_size 参数，也不按 128 列生成 scale。
 - **数据类型支持**
 
@@ -33120,7 +33122,7 @@ $$
 ## 约束与限制
 
 - **形状、布局、量化精度：** 连续 BF16[E,M,2H]，8<=H<=4096 且 H%8=0；设备 int32 counts[E] 裁剪到 [0,M]。输入与输出分别需 16/8 字节对齐；缓冲不得别名。仅写有效行，padding 保持预分配值或在新分配张量中未定义；E=16 选 flat 核；alpha 和 limit 必须为正且有限。
-- **设备和反向：** 张量位于同一 GPU/DCU；原生融合量化核无训练反向绑定。
+- **设备和反向：** 张量位于同一 GPU/HCU；原生融合量化核无训练反向绑定。
 - **缩放布局：** 每个 token 的完整 H 维共享一个 float32 scale，最后维长度为 1；接口无 group_size 参数，也不按 128 列生成 scale。
 - **数据类型支持**
 
@@ -33222,7 +33224,7 @@ vLLM 兼容路径使用 $s=\|z_b\|_\infty/127$，零行 scale=0；普通 INT8 �
 ## 约束与限制
 
 - **形状、布局、量化精度：** 二维连续 BF16[M,2H]，1<=H<=8192。普通模式 scale=max(absmax,1e-10)/127；vllm_compatible=True 时仅支持 2H=6144/12288，scale=absmax/127，零行 scale=0。6144 宽度可用查表核；首次使用参数组合应在 CUDA graph 捕获前预热。vllm_compatible=True 时要求输入/输出分别 16/8 字节对齐，block_threads 可取 64、128、256、384、512；普通模式忽略此参数。
-- **设备和反向：** 张量位于同一 GPU/DCU；原生融合量化核无训练反向绑定。
+- **设备和反向：** 张量位于同一 GPU/HCU；原生融合量化核无训练反向绑定。
 - **缩放布局：** 每个 token 的完整 H 维共享一个 float32 scale，最后维长度为 1；接口无 group_size 参数，也不按 128 列生成 scale。
 - **数据类型支持**
 
@@ -33318,7 +33320,7 @@ vLLM 兼容路径使用 $s=\|z_b\|_\infty/127$，零行 scale=0；普通 INT8 �
 ## 约束与限制
 
 - **形状、布局、量化精度：** 列主序 BF16[M,2H]：stride(0)=1，stride(1)>=M；2H 为 6144 或 12288，config∈[0,3]，输出需 8 字节对齐。scale=absmax/127，零行为 0。首次使用参数组合应在 graph 捕获前预热。输出和 scale 可预分配，需连续且不与输入及彼此别名。
-- **设备和反向：** 张量位于同一 GPU/DCU；原生融合量化核无训练反向绑定。
+- **设备和反向：** 张量位于同一 GPU/HCU；原生融合量化核无训练反向绑定。
 - **缩放布局：** 每个 token 的完整 H 维共享一个 float32 scale，最后维长度为 1；接口无 group_size 参数，也不按 128 列生成 scale。
 - **数据类型支持**
 
@@ -33413,7 +33415,7 @@ $$
 ## 约束与限制
 
 - **形状、布局、量化精度：** 连续 BF16[E,M,2H]，1<=H<=8192；tokens_per_expert 必须是设备连续 int32[E]。padding 写 q=0、scale=1；各缓冲不能与输入/tokens_per_expert 或彼此别名。
-- **设备和反向：** 张量位于同一 GPU/DCU；原生融合量化核无训练反向绑定。
+- **设备和反向：** 张量位于同一 GPU/HCU；原生融合量化核无训练反向绑定。
 - **缩放布局：** 每个 token 的完整 H 维共享一个 float32 scale，最后维长度为 1；接口无 group_size 参数，也不按 128 列生成 scale。
 - **数据类型支持**
 
@@ -33513,7 +33515,7 @@ $$
 ## 约束与限制
 
 - **形状、布局、量化精度：** E=16、H%8=0、H<=8192 且输入/输出按 16/8 字节对齐时走只处理有效行的查表 flat 核，padding 原样保留；不满足时回退 masked 核并写 q=0、scale=1。首次查表构建需在 graph 捕获前预热。flat 核的 block_threads 为 64/128/256，grid_blocks 范围为 1..512。
-- **设备和反向：** 张量位于同一 GPU/DCU；原生融合量化核无训练反向绑定。
+- **设备和反向：** 张量位于同一 GPU/HCU；原生融合量化核无训练反向绑定。
 - **缩放布局：** 每个 token 的完整 H 维共享一个 float32 scale，最后维长度为 1；接口无 group_size 参数，也不按 128 列生成 scale。
 - **数据类型支持**
 
@@ -33618,7 +33620,7 @@ $$
 ## 约束与限制
 
 - **形状、布局、量化精度：** 二维连续[M,2H]，limit>0；默认 gate 上界截断、up 双侧截断，再 SiLU×up；use_gelu=True 改为 GELU×up 后截断结果。smooth_scale 为同设备连续 float32[H]；round_silu=False 只在乘积后按输入 dtype 舍入。num_local_tokens_tensor 控制二维有效行数，expect_m 提示网格规模。
-- **设备和反向：** 张量位于同一 GPU/DCU；原生融合量化核无训练反向绑定。
+- **设备和反向：** 张量位于同一 GPU/HCU；原生融合量化核无训练反向绑定。
 - **缩放布局：** 每个 token 的完整 H 维共享一个 float32 scale，最后维长度为 1；接口无 group_size 参数，也不按 128 列生成 scale。
 - **数据类型支持**
 
@@ -33714,7 +33716,7 @@ $$
 ## 约束与限制
 
 - **形状、布局、量化精度：** 三维连续[E,M,2H]，limit>0；mask_m 是同设备连续 int32[E]，裁剪到 [0,M]。仅写有效行，padding 保留预分配缓冲值或在新分配缓冲中未定义。smooth_scale 为 float32[H]；expect_m 是网格提示。
-- **设备和反向：** 张量位于同一 GPU/DCU；原生融合量化核无训练反向绑定。
+- **设备和反向：** 张量位于同一 GPU/HCU；原生融合量化核无训练反向绑定。
 - **缩放布局：** 每个 token 的完整 H 维共享一个 float32 scale，最后维长度为 1；接口无 group_size 参数，也不按 128 列生成 scale。
 - **数据类型支持**
 
@@ -33817,7 +33819,7 @@ FP8 的 $Q_{\max}$ 分别为 E4M3FN 的 448 和 E5M2 的 57344；原生核另设
 ## 约束与限制
 
 - **形状、布局、量化精度：** 二维[M,2H]；fp8type=0 为 E4M3FN，1 为 E5M2。limit=-1/None 禁用截断，正数在输入 dtype 中截断 gate 上界和 up 双侧。per_token_scale=True 仅适用于未掩码、未截断 BF16[M,4096]；跳过行结果不保证。
-- **设备和反向：** 张量位于同一 GPU/DCU；原生融合量化核无训练反向绑定。
+- **设备和反向：** 张量位于同一 GPU/HCU；原生融合量化核无训练反向绑定。
 - **缩放布局：** 每个 token 的完整 H 维共享一个 float32 scale，最后维长度为 1；接口无 group_size 参数，也不按 128 列生成 scale。
 - **数据类型支持**
 
@@ -33910,7 +33912,7 @@ FP8 的 $Q_{\max}$ 分别为 E4M3FN 的 448 和 E5M2 的 57344；原生核另设
 ## 约束与限制
 
 - **形状、布局、量化精度：** 三维[E,M,2H]；tokens_per_expert 为设备 int32[E]。仅有效行参与量化，padding 未定义。limit=None 不截断，正数在输入 dtype 中截断 gate 上界和 up 双侧。
-- **设备和反向：** 张量位于同一 GPU/DCU；原生融合量化核无训练反向绑定。
+- **设备和反向：** 张量位于同一 GPU/HCU；原生融合量化核无训练反向绑定。
 - **缩放布局：** 每个 token 的完整 H 维共享一个 float32 scale，最后维长度为 1；接口无 group_size 参数，也不按 128 列生成 scale。
 - **数据类型支持**
 
@@ -34008,7 +34010,7 @@ FP8 的 $Q_{\max}$ 分别为 E4M3FN 的 448 和 E5M2 的 57344；原生核另设
 ## 约束与限制
 
 - **形状、布局、量化精度：** 二维[M,2H]；输出缓冲存在时按 output.dtype 分派，否则按 dtype 分派。limit 仅允许 FP8：-1/None 禁用，正数启用截断；INT8 路径传正值报错。跳过行结果未定义。
-- **设备和反向：** 张量位于同一 GPU/DCU；原生融合量化核无训练反向绑定。
+- **设备和反向：** 张量位于同一 GPU/HCU；原生融合量化核无训练反向绑定。
 - **缩放布局：** 每个 token 的完整 H 维共享一个 float32 scale，最后维长度为 1；接口无 group_size 参数，也不按 128 列生成 scale。
 - **数据类型支持**
 
@@ -34099,7 +34101,7 @@ $$
 ## 约束与限制
 
 - **形状、布局、量化精度：** 二维[M,2H]；num_local_tokens_tensor[0]*topk 控制有效行，expert_ids=-1 的行跳过；expect_m 控制调度。跳过行保留预分配缓冲原值，新分配结果未定义；原生不同分派对极小 scale 可能应用 1.19209e-7 下限。
-- **设备和反向：** 张量位于同一 GPU/DCU；原生融合量化核无训练反向绑定。
+- **设备和反向：** 张量位于同一 GPU/HCU；原生融合量化核无训练反向绑定。
 - **缩放布局：** 每个 token 的完整 H 维共享一个 float32 scale，最后维长度为 1；接口无 group_size 参数，也不按 128 列生成 scale。
 - **数据类型支持**
 
@@ -34188,7 +34190,7 @@ $$
 ## 约束与限制
 
 - **形状、布局、量化精度：** 三维[E,M,2H]；tokens_per_expert 为设备 int32[E]，与 num_local_tokens_tensor/topk/expect_m 配合调度。仅有效行具数值意义，padding 未定义；接口不接受预分配输出。
-- **设备和反向：** 张量位于同一 GPU/DCU；原生融合量化核无训练反向绑定。
+- **设备和反向：** 张量位于同一 GPU/HCU；原生融合量化核无训练反向绑定。
 - **缩放布局：** 每个 token 的完整 H 维共享一个 float32 scale，最后维长度为 1；接口无 group_size 参数，也不按 128 列生成 scale。
 - **数据类型支持**
 
@@ -34280,7 +34282,7 @@ $$
 ## 约束与限制
 
 - **形状、布局、量化精度：** 二维连续[M,2H]，situ_beta、situ_linear_beta 均为正数；输入可为 FP32/FP16/BF16。scale=absmax/127，零行 scale=1；可传预分配缓冲。
-- **设备和反向：** 张量位于同一 GPU/DCU；原生融合量化核无训练反向绑定。
+- **设备和反向：** 张量位于同一 GPU/HCU；原生融合量化核无训练反向绑定。
 - **缩放布局：** 每个 token 的完整 H 维共享一个 float32 scale，最后维长度为 1；接口无 group_size 参数，也不按 128 列生成 scale。
 - **数据类型支持**
 
@@ -34372,7 +34374,7 @@ $$
 ## 约束与限制
 
 - **形状、布局、量化精度：** 三维连续[E,M,2H]，masked_m 为连续 int32[E]。仅写有效行，padding output 保留原值；未提供 scales 时预填 1，提供时 padding scale 保留原值。expect_m 是调度提示，并非有效行数上界；betas 为正。
-- **设备和反向：** 张量位于同一 GPU/DCU；原生融合量化核无训练反向绑定。
+- **设备和反向：** 张量位于同一 GPU/HCU；原生融合量化核无训练反向绑定。
 - **缩放布局：** 每个 token 的完整 H 维共享一个 float32 scale，最后维长度为 1；接口无 group_size 参数，也不按 128 列生成 scale。
 - **数据类型支持**
 
@@ -34464,7 +34466,7 @@ $$
 ## 约束与限制
 
 - **形状、布局、量化精度：** 二维[M,2H]；通过 torch.ops.lmslim.lo_lm_fuse_silu_mul_quant 注册入口复用基础 INT8 核。fake 实现返回 int8[M,H] 和 float32[M,1]；无独立反向实现。
-- **设备和反向：** 张量位于同一 GPU/DCU；原生融合量化核无训练反向绑定。
+- **设备和反向：** 张量位于同一 GPU/HCU；原生融合量化核无训练反向绑定。
 - **缩放布局：** 每个 token 的完整 H 维共享一个 float32 scale，最后维长度为 1；接口无 group_size 参数，也不按 128 列生成 scale。
 - **数据类型支持**
 
@@ -34591,7 +34593,7 @@ Q_{t,g,j} &= \operatorname{fp8\_e4m3fn}\!\left(\begin{cases} 0, & A_{t,g} = 0 \\
   - `rope_dim` 必须为正偶数且 `rope_dim <= D`，且 `frequencies.shape[1] == rope_dim // 2`。
   - 当 `T == 0` 时直接返回空张量且不启动 Kernel；总行数 `T * G` 不得超过 `INT32_MAX`。
 - **设备与架构要求**
-  - 全部张量必须在同一 GPU / DCU（HIP/CUDA）设备上，不支持 CPU。
+  - 全部张量必须在同一 GPU / HCU 设备上（分别使用 CUDA / HIP 后端），不支持 CPU。
   - `threads=None` 时在 `gfx936`（INT8、`T ∈ [87, 105]`）和 `gfx938`（FP8 `group_major=True`、`T ∈ [64, 128]`）针对 `BF16 [T, 64, 512], G=8, rope_dim=64` 自动启用标定线程数（`64`/`128`），其余架构与形状使用通用的 `256` 线程配置；`gfx936`/`gfx938` 上内部使用 AMD DPP 寄存器归约加速。
 - **内存布局与连续性**
   - `input` 允许带步长视图，但必须满足 `stride(2) == 1`、`stride(1) >= D`、`stride(0) >= H * stride(1)`（非重叠正向行/头步长）。
@@ -34752,7 +34754,7 @@ Q_{t,c} = \operatorname{clip}\!\left(\operatorname{nearbyint}\!\left(Y_{t, \lflo
   - `tokens <= INT32_MAX`；当 `T == 0` 时直接返回空张量且不启动 Kernel。
   - `splits` 仅允许取值 `{1, 2, 4, 8}` 且不得超过 `W`；`threads` 仅允许取值 `{128, 256, 512, 1024}`。
 - **设备与架构要求**
-  - 所有张量必须位于同一 GPU / DCU 设备，不支持 CPU。
+  - 所有张量必须位于同一 GPU / HCU 设备，不支持 CPU。
   - 当 `W == 8192`、`R == 1024`、`group_major=False` 且指针满足 16 字节对齐（`output` 满足 `4*sizeof(Scalar)` 对齐、`quantized` 满足 4 字节对齐）时，启用 4-元素向量化快速路径（`scale_quant_vector`）。
 - **内存布局与连续性**
   - `accum`、`input_scale`、`weight_scale` 均必须连续；所有输入输出张量存储空间必须相互独立不可重叠。
@@ -34894,7 +34896,7 @@ $$P_{i,\, 0:512} = Q^K_{i,\, 0:512}, \qquad P_{i,\, 512:1024} = Q^V_{i,\, 0:512}
 - **固定特征维度**
   - `k`、`v`、`index_k` 均必须为 2D 张量且行数 `rows` 相同，最后一维固定为 `k.size(1) == 512`、`v.size(1) == 512`、`index_k.size(1) == 128`；支持 `rows == 0`（返回空 `[0, 1280]` 张量，但仍先校验 scale 合法性）。
 - **设备与架构要求**
-  - 全部张量必须在同一 GPU / DCU 设备，不支持 CPU；针对 `gfx938` 优化（基于 Wave64 向量化打包，每个线程块处理 4 行）。
+  - 全部张量必须在同一 GPU / HCU 设备，不支持 CPU；针对 `gfx938` 优化（基于 Wave64 向量化打包，每个线程块处理 4 行）。
 - **内存布局与对齐**
   - `k`、`v`、`index_k` 均必须满足：`stride(1) == 1`、`stride(0) >= size(1)`、`stride(0) % 8 == 0` 且起始地址 `data_ptr() % 16 == 0`（16 字节对齐）。
 - **缩放因子校验**
@@ -35043,7 +35045,7 @@ s_{i,b_c} &= \begin{cases} 1, & a_{i,b_c} \in \{0, \infty, \text{NaN}\} \\ \oper
   - 支持非 128 整数倍的 `M` 和 `N`（内核内部区分 `kAligned` 完整 tile 与边界保护路径）；当 `input.numel() == 0` 时直接返回。
   - `scale_inv` 与 `scale_inv_t` 必须为 2D `float32` 张量；在 GEMM-ready 模式下（`all_gather_usage=False`），内维需向上对齐到 4 的倍数（`align4(x) = ((x + 3) // 4) * 4`）。
 - **设备与架构要求**
-  - 必须运行在 GPU / DCU 上；原生 `__hip_fp8_e4m3` / `__hip_fp8_e5m2` 转换在 `gfx928` / `gfx92a` / `gfx936` 架构启用硬件/ROCm FP8 类型，其他架构中 FP8 输出类型退化为 `uint8_t` 占位，建议使用 `torch.int8` 或在上述架构使用 FP8。
+  - 必须运行在 GPU / HCU 上；原生 `__hip_fp8_e4m3` / `__hip_fp8_e5m2` 转换在 `gfx928` / `gfx92a` / `gfx936` 架构启用硬件/ROCm FP8 类型，其他架构中 FP8 输出类型退化为 `uint8_t` 占位，建议使用 `torch.int8` 或在上述架构使用 FP8。
 - **数据类型支持**
 
 | 参数 | 支持数据类型 |
@@ -35191,7 +35193,7 @@ Q_{b,h,d} &= \operatorname{int8}\!\left(\operatorname{clamp}\!\left(\operatornam
   - 底层 HIP Kernel `quantize_int8_large_kernel<WARP_SIZE=4, VEC=16>` 将每个量化组长度硬编码为 `64`（`thread_dim = 64 / 16 = 4`），因此 `head_dim` **必须严格等于 `64`**。
   - 每个线程块处理 `4 * 64 * 16 = 4096` 个元素（即 `64` 个头），且内核源码为避免线程束分化已注释掉越界检查；因此总元素数 `bs_seq * head_num * 64` **建议为 `4096` 的整数倍**（即 `bs_seq * head_num` 为 `64` 的整数倍），否则尾部线程块可能发生越界读写！
 - **设备与内存布局**
-  - 仅支持 GPU / DCU，不支持 CPU；`input`、`scale_zero`、`output` 必须位于同一设备且为连续张量，建议指针满足 16 字节对齐（内核使用 16 字节/32 字节向量化访存）。
+  - 仅支持 GPU / HCU，不支持 CPU；`input`、`scale_zero`、`output` 必须位于同一设备且为连续张量，建议指针满足 16 字节对齐（内核使用 16 字节/32 字节向量化访存）。
 - **参数顺序注意**
   - 接口参数顺序为 `(input, scale_zero, output)`，其中第二参数为 `scale_zero`、第三参数为 `output`。
 - **数据类型支持**
@@ -35305,7 +35307,7 @@ $$Y_{b,h,d} = \operatorname{bf16}\!\left(\left(\operatorname{int}(Q_{b,h,d}) + 1
   - 底层 HIP Kernel `dequantize_int8_large_kernel<WARP_SIZE=4, VEC=8>` 硬编码每个头长度为 `64`，因此 `head_dim` **必须严格等于 `64`**。
   - 每个线程块处理 `4 * 64 * 8 = 2048` 个元素（即 `32` 个头），且内核无尾部越界判断，因此 `bs_seq * head_num` **建议为 `32` 的整数倍**（即总元素数为 `2048` 的整数倍），同时 `scale_size = 64` 个 BF16 元素按 `VEC=8` 批量载入 Shared Memory，要求 `scale_zero` 总元素数为 `64` 的整数倍。
 - **设备与内存布局**
-  - 仅支持 GPU / DCU，不支持 CPU；全部张量须位于同一设备、内存连续且 16 字节对齐。
+  - 仅支持 GPU / HCU，不支持 CPU；全部张量须位于同一设备、内存连续且 16 字节对齐。
 - **数据类型支持**
 
 | 参数 | 支持数据类型 |
@@ -35414,7 +35416,7 @@ $$Y_{i,j} = \operatorname{cast}_{\text{out\_dtype}}\!\left(\operatorname{fp8e4m3
   - `intput` 与 `out` 必须为 2D 连续张量且形状 `(M, N)` 完全一致；列数 `N` **必须为 `128` 的正整数倍**（内核以 `blocks_per_line = n / 128` 整除寻址）；行数 `M` 可为任意正整数（非 128 倍数时按 `ceil(M/128)` 分配行块，越界访问由 `offset + offset2 > m * n` 拦截，建议 `M` 也为 128 倍数以避免最后一块部分线程写越界边界）。
   - `scale` 必须为 `torch.float32`，总元素数不少于 `ceil(M / 128) * (N // 128)`。
 - **设备与内存布局**
-  - 所有张量必须位于同一 GPU / DCU 设备且内存连续，不支持 CPU。
+  - 所有张量必须位于同一 GPU / HCU 设备且内存连续，不支持 CPU。
   - 注意参数顺序为 `(out, intput, scale)`，输出张量位于第一位，且若使用关键字传参须注意源码第二参数名为 `intput`。
 - **数据类型支持**
 
@@ -35534,7 +35536,7 @@ Q_{t,\; gG + j} &= \operatorname{cast}_{\text{fp8}}\!\left(\frac{X_{t,\; gG + j}
 - **列主序 Scale 限制**
   - `lightop.quant.per_token_group_quant_fp8` 仅支持行主序缩放因子，传入 `column_major_scales=True` 会直接抛出 `NotImplementedError`。
 - **设备与架构要求**
-  - 仅支持 GPU / DCU，不支持 CPU；`gfx938` 架构自动使用硬件打包转换指令 `__builtin_hcu_cvt_pk_fp8_f32` / `__builtin_hcu_cvt_pk_bf8_f32` 加速。
+  - 仅支持 GPU / HCU，不支持 CPU；`gfx938` 架构自动使用硬件打包转换指令 `__builtin_hcu_cvt_pk_fp8_f32` / `__builtin_hcu_cvt_pk_bf8_f32` 加速。
 - **数值精度**
   - Scale 与参考实现误差在 `rtol=1e-5, atol=1e-5` 内；FP8 量化字节受舍入边界影响与 Triton/PyTorch 基线误差不超过 `1 ULP`。
 - **数据类型支持**
@@ -35655,7 +35657,7 @@ Q_{t,j} &= \operatorname{cast}_{\text{fp8}}\!\left(\begin{cases} 0, & A_t = 0 \\
   - **连续 `quant_ndim=1` 路径**：支持 `x.ndim >= 1`、`x.shape[-1] > 0`，输入支持 `float32`/`float16`/`bfloat16`，输出支持 `float8_e4m3fn` 与 `float8_e5m2`，无最大列宽限制（超过 `32768` 或未 16 字节对齐时自动走通用 Kernel）。
   - **Strided 路径（`quant_ndim=2` 或非连续 2D `quant_ndim=1`）**：输入仅支持 `bfloat16`/`float16`，输出仅支持 `float8_e4m3fn`；要求 `stride(-1) == 1`、非重叠正向 token-major 或 head-major 步长、内维为正偶数且整行宽度 `<= 16384`，`threads ∈ {128, 256, 512, 1024}`，且输出缓冲区不得与输入共享存储。
 - **设备与版本要求**
-  - 仅支持 GPU / DCU，不支持 CPU；`quant_ndim=2` 或非连续 2D 路径要求底层扩展 `PER_TOKEN_QUANT_FP8_VERSION >= 2`（本仓库导出为 `2`）。
+  - 仅支持 GPU / HCU，不支持 CPU；`quant_ndim=2` 或非连续 2D 路径要求底层扩展 `PER_TOKEN_QUANT_FP8_VERSION >= 2`（本仓库导出为 `2`）。
 - **空张量行为**
   - 当行数为 0（`num_tokens == 0`）时安全返回空张量且不启动 Kernel；但行宽度必须严格大于 0。
 - **数据类型支持**
@@ -35788,7 +35790,7 @@ $$\text{k\_rope\_bf16}_{t,j} = K_{t,\; 448 + j}$$
 - **必填参数注意**
   - 该符号直接绑定自 `export.cpp` 的 `m.def("quantize_nope_fp8_rope_bf16_pack", ...)` 且未声明 `py::arg` 默认值，因此调用时必须以位置参数同时传入 `(k_bf16, eps)`。
 - **设备与架构要求**
-  - 仅支持 GPU / DCU，不支持 CPU；在 `gfx938` 上内部自动使用硬件指令 `__builtin_hcu_cvt_pk_fp8_f32` 完成 4-元素打包 FP8 转换。
+  - 仅支持 GPU / HCU，不支持 CPU；在 `gfx938` 上内部自动使用硬件指令 `__builtin_hcu_cvt_pk_fp8_f32` 完成 4-元素打包 FP8 转换。
 - **数值精度**
   - `k_rope_bf16` 与输入逐比特一致；`scale_k_nope` 与基于 `ceil(log2(max(absmax, eps)/448)) + 127` 的参考实现完全一致；`k_nope_fp8` 反量化后与参考实现差异在 FP8 舍入误差（1 ULP）以内。
 - **数据类型支持**
@@ -35931,7 +35933,7 @@ $$\text{adjusted\_weights} = \text{weights} \odot \operatorname{reshape}(S, \tex
 - **Gate 融合快速路径条件**
   - 当 `weights is not None`、`round_after_smooth=False`、`limit < 0`、`x` 为 16B 对齐连续 BF16 且 `H == 128`、`smooth_scale` 为 32B 对齐 FP32、`weights` 为连续 FP32 时，自动融合到单次 `per_token_quant_int8_out` Kernel 中完成；其他情形在内核后执行 `weights * scales.reshape_as(weights)`。
 - **设备要求与空输入**
-  - 所有张量必须位于同一 GPU / DCU 设备，不支持 CPU；当 `num_tokens == 0` 时安全返回空输出。
+  - 所有张量必须位于同一 GPU / HCU 设备，不支持 CPU；当 `num_tokens == 0` 时安全返回空输出。
 - **数据类型支持**
 
 | 参数 | 支持数据类型 |
@@ -36058,7 +36060,7 @@ Q_{t,\; gG + j} &= \operatorname{int8}\!\left(\operatorname{clamp}\!\left(\frac{
   - 虽然函数签名接收 `group_size` 参数并断言 `x.shape[-1] % group_size == 0`，但底层 Triton 内核 `_per_token_group_quant_int8` 内部硬编码了 `tl.reshape(y, (s_num, 128))` 与 `BLOCK = 128 * s_num`，因此实际调用时 **`group_size` 必须为 `128`**，且当 `m > 16` 时建议总元素数 `x.numel()` 为 `BLOCK`（1024 或 2048）的整数倍，以免尾部 `s_cols` 写出越界 `x_s`（因为 `tl.store(y_s_ptr + s_cols, ...)` 无掩码）。
   - 内核按线性偏移 `g_id * BLOCK + cols` 直接读取 `y_ptr`，因此输入张量 `x` **必须为内存连续（`x.is_contiguous()`）**。
 - **设备与依赖要求**
-  - 仅支持 GPU / DCU，依赖 Triton 运行时环境；不支持 CPU。
+  - 仅支持 GPU / HCU，依赖 Triton 运行时环境；不支持 CPU。
 - **数值精度说明**
   - 内核对浮点除法结果直接执行 `.to(tl.int8)`（向零截断，而非四舍五入），与采用 `torch.trunc` 的参考实现逐元素对齐。
 - **数据类型支持**
@@ -36172,11 +36174,11 @@ Q_{t,j} &= \operatorname{clip}\!\left(\operatorname{nearbyint}\!\left(\operatorn
 - **路由与环境变量控制**
   - 可通过环境变量 `LIGHTOP_PER_TOKEN_INT8_NATIVE`（`"1"`/`"0"`，默认 `"1"`）开关宽行优化，通过 `LIGHTOP_PER_TOKEN_INT8_METHOD`（`"segments"` / `"native"` / `"triton"`，默认 `"segments"`）选择 MiniMax 宽行策略（在模块导入时读取并校验）。
 - **`use_native=True` 严格限制**
-  - 输入必须为 GPU/DCU 上连续、16 字节对齐的 `torch.bfloat16` 张量；宽度须为 `128`（任意 `ndim >= 1`）或在 `gfx936` Wave64 设备上为 2D 且宽度属于 `{1792, 2048, 4096, 14336}`；不符合条件将抛出 `RuntimeError`。
+  - 输入必须为 GPU/HCU 上连续、16 字节对齐的 `torch.bfloat16` 张量；宽度须为 `128`（任意 `ndim >= 1`）或在 `gfx936` Wave64 设备上为 2D 且宽度属于 `{1792, 2048, 4096, 14336}`；不符合条件将抛出 `RuntimeError`。
 - **通用 Triton 路径限制**
   - 通用路径调用 `x.stride(-2)`，因此输入张量 `x.ndim` 至少为 2，且最后一维步长需为 1（`stride(-1) == 1`）。
 - **设备要求**
-  - 仅支持 GPU / DCU，不支持 CPU。
+  - 仅支持 GPU / HCU，不支持 CPU。
 - **数据类型支持**
 
 | 参数 | 支持数据类型 |
@@ -36299,7 +36301,7 @@ A_t &= \max\!\left(\max_{0 \le j < 4096,\; \neg\text{NaN}(X_{t,j})} \left|\opera
 - **内存无重叠要求**
   - 四个输出缓冲区 `out`、`scales`、`out_ids`、`out_weights` 相互之间以及与三个输入张量之间不得有任何字节范围重叠（`overlaps` 检查失败将返回 `False`）。
 - **设备与架构要求**
-  - 全部 7 个张量必须位于同一 GPU / DCU 设备且内存连续；基于 Wave64 规约，面向海光 DCU/HCU 环境。
+  - 全部 7 个张量必须位于同一 GPU / HCU 设备且内存连续；基于 Wave64 规约，面向海光 HCU 环境。
 - **数据类型支持**
 
 | 参数 | 支持数据类型 |
@@ -36426,7 +36428,7 @@ W_{n, 8p+r} &= \operatorname{fp16}(u_{n, 8p+r}) \cdot s_n + z_n
 - **仿射公式符号约定**
   - 该算子使用 `nibble * scale_n + zero_n`（加法偏移），而非 `(nibble - zero) * scale`；构造 `zero_n` 时需注意与上游量化格式匹配。
 - **设备要求**
-  - 仅支持 GPU / DCU，不支持 CPU。
+  - 仅支持 GPU / HCU，不支持 CPU。
 - **数据类型支持**
 
 | 参数 | 支持数据类型 |
@@ -36502,7 +36504,7 @@ if __name__ == "__main__":
 
 ## 算子组成
 
-`batch_linear_assignment` 在 GPU / DCU 上实现了经典 Jonker-Volgenant 最短增广路（Shortest Augmenting Path）算法，用于求解二分图最小权线性指派问题（Linear Sum Assignment）：
+`batch_linear_assignment` 在 GPU / HCU 上实现了经典 Jonker-Volgenant 最短增广路（Shortest Augmenting Path）算法，用于求解二分图最小权线性指派问题（Linear Sum Assignment）：
 
 - **矩形矩阵自适应转置**
   - Python 封装自动检测二维代价矩阵 `(worker, task)` 形状：当 `task < worker` 时先转置使列数不少于行数，再送入底层 `op.batch_linear_assignment` 求解。
@@ -36542,7 +36544,7 @@ $$\min_{X \in \{0,1\}^{W \times T}} \sum_{i=0}^{W-1} \sum_{j=0}^{T-1} C_{i,j} X_
 - **返回索引排序说明**
   - Python 封装内部使用 `torch.topk(mask, k=..., largest=True, sorted=False)` 提取有效匹配索引，因此在 `worker > task` 等情形下 `row_ind` 的排列顺序不保证单调递增（若需与 `scipy.optimize.linear_sum_assignment` 按行号升序逐项对齐，可对 `row_ind` 排序并同步重排 `col_ind`）。
 - **设备与数据类型要求**
-  - 仅支持 GPU / DCU，不支持 CPU；底层 `AT_DISPATCH_FLOATING_TYPES` 仅支持 `torch.float32` 与 `torch.float64`（不支持 `float16` / `bfloat16`）。
+  - 仅支持 GPU / HCU，不支持 CPU；底层 `AT_DISPATCH_FLOATING_TYPES` 仅支持 `torch.float32` 与 `torch.float64`（不支持 `float16` / `bfloat16`）。
 - **数据类型支持**
 
 | 参数 | 支持数据类型 |
@@ -36655,7 +36657,7 @@ B_{m, n, k - K_A}, & K_A \le k < K_A + K_B
   - 内核按 16 字节向量（BF16/FP16 为 8 元素，FP8/UINT8 为 16 元素）读写，要求 `K_A`、`K_B` 分别为 `16 / sizeof(T)` 的整数倍（BF16/FP16 下为 8 的倍数，且每节线程数能整除 64 或为 64 倍数，如常见的 `64 / 128 / 256 / 512`），并且每行起始地址满足 16 字节对齐、`stride(2) == 1`。
   - `output` 必须为内存连续张量。
 - **设备与架构要求**
-  - 仅支持 GPU / DCU（内部使用了 AMD `__builtin_amdgcn_readfirstlane` 与 Wave64 假设），不支持 CPU。
+  - 仅支持 GPU / HCU（内部使用了 AMD `__builtin_amdgcn_readfirstlane` 与 Wave64 假设），不支持 CPU。
 - **数据类型支持**
 
 | 参数 | 支持数据类型 |
@@ -36733,7 +36735,7 @@ if __name__ == "__main__":
 
 ## 功能描述
 
-- **算子功能：** 在 GPU / DCU 上快速分配并返回一个元素全为 0 的二维浮点张量，语义等价于 `torch.zeros(shape, dtype=dtype, device=device)`，针对常见大语言模型隐层尺寸（`hidden_size <= 16384`）通过宽向量存储提升清零带宽。
+- **算子功能：** 在 GPU / HCU 上快速分配并返回一个元素全为 0 的二维浮点张量，语义等价于 `torch.zeros(shape, dtype=dtype, device=device)`，针对常见大语言模型隐层尺寸（`hidden_size <= 16384`）通过宽向量存储提升清零带宽。
 - **计算公式：**
 
 给定二维目标形状 $(B, H)$，输出张量 $Y \in \mathbb{R}^{B \times H}$ 满足：
@@ -36748,7 +36750,7 @@ $$Y_{i, j} = 0, \qquad \forall\, 0 \le i < B,\; 0 \le j < H$$
 | :--- | :--- | :--- | :--- | :--- |
 | `shape` | `tuple[int, int]` | 长度为 2 的元组 `(bs, hidden_size)` | 必填 | 目标二维张量形状（源码直接索引 `shape[0]` 与 `shape[1]`） |
 | `dtype` | `torch.dtype` | 标量 | 必填 | 目标浮点数据类型（`float32`、`float16`、`bfloat16`、`float64`） |
-| `device` | `torch.device \| str` | 标量 | `"cuda"` | 目标 GPU / DCU 设备 |
+| `device` | `torch.device \| str` | 标量 | `"cuda"` | 目标 GPU / HCU 设备 |
 | 返回值 `out` | `torch.Tensor` | `shape` | - | 新分配的全零连续张量 |
 
 ## 约束与限制
@@ -36758,7 +36760,7 @@ $$Y_{i, j} = 0, \qquad \forall\, 0 \le i < B,\; 0 \le j < H$$
   - 对于 `float16` / `bfloat16`（及 `float64`）：`hidden_size` **不得超过 `16384`**（最大配置为 `block=1024, vec=16`，超出部分不会被清零！），且 `hidden_size` **必须为 `8` 的倍数**（当 `hidden_size > 8192` 时须为 `16` 的倍数），因为向量存储 `*(LoadT*)(out + idx)` 无尾部逐元素掩码保护。
   - 对于 `float32`：总元素数 `bs * hidden_size` **必须为 `8` 的倍数**以避免末尾线程越界写入。
 - **设备要求**
-  - 仅支持 GPU / DCU（底层在 HIP 流上启动 Kernel），不支持 CPU。
+  - 仅支持 GPU / HCU（底层在 HIP 流上启动 Kernel），不支持 CPU。
 - **数据类型支持**
 
 | 参数 | 支持数据类型 |
@@ -38442,7 +38444,7 @@ $$Y_{n,c,h,w}=(1-b)(1-a)X_{n,c,y_0,x_0}+(1-b)aX_{n,c,y_0,x_0+1}+b(1-a)X_{n,c,y_0
 
 ## 约束与限制
 
-- **设备与布局**：只实现 2D NCHW 输入与 NHW2 网格，须在同一 GPU/DCU 上；Autograd 前向会将 `x`、`grid` 转为连续布局。网格与输入应使用相同浮点 dtype。
+- **设备与布局**：只实现 2D NCHW 输入与 NHW2 网格，须在同一 GPU/HCU 上；Autograd 前向会将 `x`、`grid` 转为连续布局。网格与输入应使用相同浮点 dtype。
 - **插值模式**：前反向代码仅实现模式 `0`；模式 `1`/`2` 对应内核分支被注释，不能作为有效采样结果使用。
 - **反向确定性**：输入梯度使用原子累加，比较结果时应采用容差。
 - **数据类型支持**
@@ -38455,7 +38457,7 @@ $$Y_{n,c,h,w}=(1-b)(1-a)X_{n,c,y_0,x_0}+(1-b)aX_{n,c,y_0,x_0+1}+b(1-a)X_{n,c,y_0
 ## 调用示例
 
 ```python
-# 参照 test/test_grid_sample.py；在安装 LightOp 的 GPU/DCU 环境运行。
+# 参照 test/test_grid_sample.py；在安装 LightOp 的 GPU/HCU 环境运行。
 import time
 import torch
 import torch.nn.functional as F
@@ -38499,7 +38501,7 @@ if __name__ == "__main__":
 
 # grid_sample_forward
 
-> **接口入口**：`from lightop.vision import grid_sample_forward`（顶层兼容：`lightop.grid_sample_forward`；有效原生入口：`lightop.op.grid_sample_forward`；可微替代：`GridSample`）｜**推理(前向)**：支持（原生入口；Python 同名包装有缺陷）｜**训练(反向)**：原生前向不注册自定义反向；`GridSample` 支持
+> **推荐入口**：`lightop.op.grid_sample_forward`（分类包装：`lightop.vision.grid_sample_forward`、顶层包装：`lightop.grid_sample_forward`，目前均错误转发；可微替代：`GridSample`）｜**推理(前向)**：支持（原生入口）｜**训练(反向)**：原生前向不注册自定义反向；`GridSample` 支持
 
 ## 算子组成
 
@@ -38535,7 +38537,7 @@ $$Y=(1-b)(1-a)X_{y_0,x_0}+(1-b)aX_{y_0,x_0+1}+b(1-a)X_{y_0+1,x_0}+baX_{y_0+1,x_0
 ## 约束与限制
 
 - **调用缺陷**：分类入口及顶层兼容入口都引用有误的 Python 函数。`lightop.op.grid_sample_forward` 才是五参数原生入口；`GridSample` / `lightop.op.grid_sample_forward_autograd` 才是训练自动微分入口。
-- **形状和模式**：原生网格采样仅实现 2D NCHW、NHW2 和双线性模式 `0`。输入和网格须在同一 GPU/DCU，类型一致。
+- **形状和模式**：原生网格采样仅实现 2D NCHW、NHW2 和双线性模式 `0`。输入和网格须在同一 GPU/HCU，类型一致。
 - **数据类型支持**
 
 | 参数 | 支持数据类型 |
@@ -38592,7 +38594,7 @@ if __name__ == "__main__":
 
 # grid_sample_backward
 
-> **接口入口**：`from lightop.vision import grid_sample_backward`（顶层兼容：`lightop.grid_sample_backward`；有效原生入口：`lightop.op.grid_sample_backward`；可微替代：`GridSample`）｜**推理(前向)**：支持（显式梯度函数可独立调用）｜**训练(反向)**：原生入口支持输入与网格梯度
+> **推荐入口**：`lightop.op.grid_sample_backward`（分类包装：`lightop.vision.grid_sample_backward`、顶层包装：`lightop.grid_sample_backward`，目前均错误转发；可微替代：`GridSample`）｜**推理(前向)**：支持（显式梯度函数可独立调用）｜**训练(反向)**：原生入口支持输入与网格梯度
 
 ## 算子组成
 
@@ -38717,7 +38719,7 @@ $$Y_{n,c,h,w}=(1-\alpha)(1-\beta)X_{00}+(1-\alpha)\beta X_{01}+\alpha(1-\beta)X_
 
 ## 约束与限制
 
-- **布局与通道**：仅四维 NCHW；任意由输入形状决定的通道数 `C`，输出 `N`/`C` 不变。非连续输入会复制成连续布局；GPU/DCU 设备执行。
+- **布局与通道**：仅四维 NCHW；任意由输入形状决定的通道数 `C`，输出 `N`/`C` 不变。非连续输入会复制成连续布局；GPU/HCU 设备执行。
 - **坐标模式**：固定 `align_corners=False`，接口没有该参数；与 `align_corners=True` 的 PyTorch 输出不同。
 - **训练接口**：直接 `bilinear_upsample(x, output_size)` 未在 Python 包装中注册反向；必须显式使用独立反向函数，或按测试文件 `test/test_blinear_sample.py` 封装 `torch.autograd.Function`。
 - **反向宽度**：独立反向核按 2 元素向量读取输出宽度；特殊输入 `(H_in,W_in)=(16,31)` 使用 4 元素向量。为避免末尾向量越界，使用反向时应选择匹配的输出宽度倍数（通常为 2；该特殊形状为 4）。
@@ -38803,7 +38805,7 @@ $$\frac{\partial L}{\partial X_{n,c,i,j}}=\sum_{h,w}\sum_{q\in\mathcal N(h,w):q=
 
 ## 约束与限制
 
-- **设备与布局**：仅 NCHW 2D 空间缩放的反向；须在 GPU/DCU 上。`input_size` 应与真实前向输入一致，尤其 `N`/`C` 须匹配 `grad_output`；原生函数只显式检查 4D、`input_size` 长度与 dtype，并未核实所有形状关系。
+- **设备与布局**：仅 NCHW 2D 空间缩放的反向；须在 GPU/HCU 上。`input_size` 应与真实前向输入一致，尤其 `N`/`C` 须匹配 `grad_output`；原生函数只显式检查 4D、`input_size` 长度与 dtype，并未核实所有形状关系。
 - **宽度向量化**：常规路径按 `vec=2` 读取，特殊输入 `(16,31)` 按 `vec=4` 读取；核中只检查向量起点，未逐元素检查尾部，故应使用对应倍数的 `W_out`。
 - **自动微分**：前向和反向是两个独立包装。示例展示如何用 `torch.autograd.Function` 把显式反向接到前向训练图；梯度累加使用原子加，可能有微小非确定性。
 - **数据类型支持**
@@ -38915,7 +38917,7 @@ $$\ell_n=-\log\sum_{\pi\in\mathcal B^{-1}(y_n)}\prod_{t=1}^{T_n}p_{t,n,\pi_t},\q
 
 ## 约束与限制
 
-- **张量条件**：四个输入均须在 GPU/DCU 且连续；`logits` 为 3D。推荐将 `targets`、两种长度张量都设为 `torch.int32`。C++ 的 dtype 检查也接受 `int64`，但其 `.to(int32)` 结果未赋回，后续仍以 `data_ptr<int>()` 读取，因此不能依赖 `int64` 路径。
+- **张量条件**：四个输入均须在 GPU/HCU 且连续；`logits` 为 3D。推荐将 `targets`、两种长度张量都设为 `torch.int32`。C++ 的 dtype 检查也接受 `int64`，但其 `.to(int32)` 结果未赋回，后续仍以 `data_ptr<int>()` 读取，因此不能依赖 `int64` 路径。
 - **长度与标签**：`blank` 必须在类别范围内；目标标签应排除 blank。默认长度检查要求 `max(logit_lengths)==T`，`max(target_lengths)` 与目标工作区一致；输入时间步需足以容纳 CTC 对齐。
 - **梯度行为**：原生 C++ `backward` 未使用上游 `gradOutput`，而梯度核无论归约方式都先除以批次大小。因此 `reduction='sum'`/`'none'` 的梯度及额外缩放损失后的梯度，不能按标准链式法则依赖；本例只验证 `mean` 和直接 `backward()`。
 - **参数差异**：不提供 PyTorch `zero_infinity` 或可配置的 `fused_log_softmax`；`clamp` 默认关闭。FP16 分支存在，但仓库的 PyTorch 梯度对照使用 FP32；BF16 未在入口允许。
@@ -39016,7 +39018,7 @@ $$\alpha_{t,u}=\operatorname{logaddexp}\!\left(\alpha_{t-1,u}+q_{b,t-1,u,\mathrm
 
 ## 约束与限制
 
-- **设备、布局与 dtype**：四个输入均须在 GPU/DCU 且连续；`logits` 只接受 FP32/FP16，`targets` 与两种长度张量**只接受 `torch.int32`**；BF16 不支持。`targets` 只接受二维。`blank` 在 `[0,C)` 内。
+- **设备、布局与 dtype**：四个输入均须在 GPU/HCU 且连续；`logits` 只接受 FP32/FP16，`targets` 与两种长度张量**只接受 `torch.int32`**；BF16 不支持。`targets` 只接受二维。`blank` 在 `[0,C)` 内。
 - **形状关系**：`logits` 的标签维应为最大目标长度加一；`check_lengths=True` 时还检查 `max(logit_lengths)==T`、`max(target_lengths)+1==U+1` 与 `targets.size(1)==max(target_lengths)`。有效长度必须落在各自维度范围内。
 - **梯度行为**：C++ 自定义 `backward` 直接返回预计算梯度，未乘传入的上游 `gradOutput`。默认 `mean` 直接 `.backward()` 已由仓库测试和本例对照；若再乘标量或对 `none` 输出做加权归约，梯度不会按权重缩放。
 - **参数差异**：log softmax 在内核内部处理，不能用 `fused_log_softmax` 开关关闭；不支持 `fastemit_lambda`。`clamp` 默认关闭；开启后梯度不再是未裁剪损失的严格数学导数。
