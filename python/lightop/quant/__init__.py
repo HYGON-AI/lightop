@@ -18,6 +18,7 @@ from .int8 import (
     per_token_dynamic_quant_int8,
     per_token_group_quant_int8,
     per_token_quant_int8,
+    per_token_quant_int8_x3_decode,
     try_stage_moe_int8_out,
 )
 from .transforms import rope_per_token_quant, scale_per_token_quant_int8
@@ -36,6 +37,7 @@ __all__ = [
     "per_token_dynamic_quant_int8",
     "per_token_group_quant_int8",
     "per_token_quant_int8",
+    "per_token_quant_int8_x3_decode",
     "try_stage_moe_int8_out",
     "w4tow16",
 ]

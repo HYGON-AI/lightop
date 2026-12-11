@@ -66,6 +66,15 @@ def build_interleaved_prefill_indices(
     )
 
 
+def build_interleaved_swa_prefill_indices(
+    positions, request, prefix, valid, floor, table, swa_base, scratch_base, cp_rank, cp_size,
+):
+    return build_interleaved_prefill_indices(
+        positions.new_empty((len(positions), 0)), positions, request, prefix, valid,
+        floor, table, 0, swa_base, scratch_base, cp_rank, cp_size,
+    )
+
+
 def combine_topk_swa_indices_hcu(
     topk_indices: torch.Tensor,
     query_start_loc: torch.Tensor,

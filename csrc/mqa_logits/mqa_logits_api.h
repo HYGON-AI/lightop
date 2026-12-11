@@ -35,6 +35,7 @@ torch::Tensor mqa_logits_topk_sampled_int8(
 } // namespace lightop::mqa_int8
 
 namespace lightop::mqa_bf16 {
+torch::Tensor pack_ordered_mqa_keys(const torch::Tensor& k);
 std::vector<torch::Tensor> x3_decode_paged_mqa_logits(
     const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& weights,
     const torch::Tensor& positions, const torch::Tensor& requests, const torch::Tensor& valid,
@@ -42,7 +43,7 @@ std::vector<torch::Tensor> x3_decode_paged_mqa_logits(
 torch::Tensor ordered_mqa_logits(
     const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& weights,
     const torch::Tensor& lengths, int64_t width, const std::optional<torch::Tensor>& slots,
-    const std::optional<torch::Tensor>& blocks);
+    const std::optional<torch::Tensor>& blocks, const std::optional<torch::Tensor>& packed_keys = std::nullopt);
 
 // Internal Tensor adapter; unsupported architectures keep the original backend.
 torch::optional<torch::Tensor> mqa_logits_bf16(

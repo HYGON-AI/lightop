@@ -557,6 +557,13 @@ static std::vector<torch::Tensor> route_sqrtsoftplus_512(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {weights, ids};
 }
+
+std::vector<torch::Tensor> moe_fused_gate_sqrtsoftplus_x3_hcu(
+    torch::Tensor& input, torch::Tensor& bias, bool renormalize,
+    double routed_scaling_factor, bool apply_scale, torch::optional<torch::Tensor> valid) {
+  return route_sqrtsoftplus_512(input, bias, renormalize, routed_scaling_factor,
+                               apply_scale, valid, /*int32_ids=*/true);
+}
 #endif
 
 }  // namespace native

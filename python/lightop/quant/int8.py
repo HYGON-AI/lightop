@@ -90,6 +90,18 @@ def per_token_quant_int8(x, *, use_native: bool = False):
     return _per_token_quant_int8_triton(x)
 
 
+def per_token_quant_int8_x3_decode(x):
+    """Quantize a supported X3 FFN activation matrix on gfx936."""
+    native = getattr(lightop_native, "x3_per_token_int8", None)
+    if (native is not None and x.is_cuda and torch.version.hip is not None
+            and x.dtype == torch.bfloat16 and x.ndim == 2 and x.is_contiguous()
+            and x.shape[-1] in (1792, 2048, 4096, 14336) and x.data_ptr() % 16 == 0
+            and torch.cuda.get_device_properties(x.device).gcnArchName.split(":")[0] == "gfx936"):
+        values, scales = native(x)
+        return values, scales
+    return per_token_quant_int8(x)
+
+
 def per_token_dynamic_quant_int8(
     x: torch.Tensor,
     smooth_scale: torch.Tensor,
@@ -144,4 +156,5 @@ __all__ = [
     "per_token_dynamic_quant_int8",
     "per_token_group_quant_int8",
     "per_token_quant_int8",
+    "per_token_quant_int8_x3_decode",
 ]

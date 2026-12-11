@@ -302,6 +302,18 @@ if __name__ == "__main__":
     unittest.main()
 
 
+@unittest.skipUnless(torch.cuda.is_available(), "requires a GPU")
+class DecodePhysicalIdsTest(unittest.TestCase):
+    def test_invalid_and_strided(self):
+        from lightop.attention.sparse import physical_ids
+
+        for dtype in (torch.int32, torch.int64):
+            indices = torch.tensor([[-2, -1, 0, 7], [8, 9, 2, 1]], dtype=dtype, device="cuda")
+            for value in (indices, indices.T, indices[:, :0]):
+                expected = torch.where((value >= 0) & (value < 8), value, -1).int()
+                self.assertTrue(torch.equal(physical_ids(value, 8), expected))
+
+
 class X3AttentionRowsTest(unittest.TestCase):
     def test_address_metadata_and_dequant(self):
         from lightop.kvcache import x3_dequantize_attention_rows

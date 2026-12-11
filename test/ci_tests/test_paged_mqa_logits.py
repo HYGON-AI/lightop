@@ -637,7 +637,7 @@ def test_x3_decode_request_table_scores(width):
     assert torch.equal(scores.view(torch.int32), reference.view(torch.int32))
 
 @pytest.mark.parametrize("bs", [1, 2, 4, 5])
-@pytest.mark.parametrize("layout", ["views", "separate"])
+@pytest.mark.parametrize("layout", ["packed", "views", "separate"])
 def test_x3_flat_int8_full_visible_graph(bs, layout, monkeypatch):
     """Compare gfx936 full-range decode to the deployed INT8 P kernel and its sorted Top256."""
     if not torch.cuda.is_available() or not torch.version.hip:
@@ -646,9 +646,8 @@ def test_x3_flat_int8_full_visible_graph(bs, layout, monkeypatch):
         pytest.skip("requires gfx936")
     monkeypatch.setenv("LIGHTOP_MQA_LOGITS_BETA", "1")
     from lightop import op
-    from lightop.attention import (
-        adaptive_top256_logical_ids, x3_paged_mqa_logits_int8, x3_filter_paged_top256,
-    )
+    from lightop.attention.flat_index import direct_scores
+    from lightop.attention import flat_paged_mqa_top256_int8 as select_flat_int8
     from lightop.gemmopt import mqa_logits
 
     device = torch.device("cuda")
@@ -669,16 +668,14 @@ def test_x3_flat_int8_full_visible_graph(bs, layout, monkeypatch):
     keys, scales = cache[:, :128], cache[:, 128:].view(torch.float32)[:, 0]
     assert keys.data_ptr() == cache.data_ptr() and keys.stride() == (132, 1)
     assert scales.data_ptr() == cache.data_ptr() + 128 and scales.stride() == (33,)
-    if layout == "separate":
-        keys, scales = keys.contiguous(), scales.contiguous()
-    args = (q, keys, scales, gates, positions, requests, valid, table, width)
-    x3_paged_mqa_logits_int8(*args)
+    kv_arg = {"packed": cache, "views": (keys, scales), "separate": (keys.contiguous(), scales.contiguous())}[layout]
+    args = (q, kv_arg, gates, positions, requests, valid, table, width)
+    direct_scores(*args)
+    select_flat_int8(*args)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        scores, lengths = x3_paged_mqa_logits_int8(*args)
-        chosen = x3_filter_paged_top256(
-            adaptive_top256_logical_ids(scores, lengths, sort_indices=True), scores, lengths,
-        )
+        scores, lengths = direct_scores(*args)
+        chosen = select_flat_int8(*args)
     for cycle, length in enumerate((0, 1, 63, 65, 255, 256, 257, width, width)):
         positions.copy_((4 * length - 1 - torch.arange(bs, device=device)).clamp_min(-1))
         requests.copy_((torch.arange(bs, device=device) + cycle) % rows)
