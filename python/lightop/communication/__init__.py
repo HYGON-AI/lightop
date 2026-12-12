@@ -5,23 +5,19 @@
 
 from .ipc_peer_buffer import IpcPeerBuffer
 from .moe_int8_combine import MoeInt8Combine
-from .multinode_all_gather import MultinodeAllGather, TwoNodePrefillGather
+from .multinode_all_gather import MultinodeAllGather, TwoNodeAllGather
 from .vocab_embedding_exchange import VocabEmbeddingExchange
 
-# Existing SGLang deployments import these names from lightop.communication.
+__all__ = [
+    "IpcPeerBuffer",
+    "MoeInt8Combine",
+    "MultinodeAllGather",
+    "VocabEmbeddingExchange",
+]
+
+# Preserve explicit imports used by earlier SGLang deployments.
 PrefillPeerBuffer = IpcPeerBuffer
 Int8RankPartials = MoeInt8Combine
 MultinodePrefillGather = MultinodeAllGather
 PrefillVocabExchange = VocabEmbeddingExchange
-
-__all__ = [
-    "Int8RankPartials",
-    "IpcPeerBuffer",
-    "MoeInt8Combine",
-    "MultinodeAllGather",
-    "MultinodePrefillGather",
-    "PrefillPeerBuffer",
-    "PrefillVocabExchange",
-    "TwoNodePrefillGather",
-    "VocabEmbeddingExchange",
-]
+TwoNodePrefillGather = TwoNodeAllGather

@@ -21,6 +21,15 @@ import torch.multiprocessing as mp
 def test_communication_exports():
     from lightop import communication as comm
 
+    assert {
+        "IpcPeerBuffer",
+        "MoeInt8Combine",
+        "MultinodeAllGather",
+        "VocabEmbeddingExchange",
+    } <= set(comm.__all__)
+    assert all("prefill" not in name.lower() for name in comm.__all__)
+    assert callable(comm.VocabEmbeddingExchange.embed)
+    assert callable(comm.MoeInt8Combine.combine)
     assert comm.IpcPeerBuffer.gather is comm.IpcPeerBuffer.all_gather
     assert comm.MultinodeAllGather.gather is comm.MultinodeAllGather.all_gather
     assert comm.PrefillPeerBuffer is comm.IpcPeerBuffer
@@ -264,17 +273,16 @@ def test_multinode_all_gather():
         pytest.skip("requires torchrun on multiple hosts with four or eight ranks per host")
     if not torch.version.hip or torch.cuda.device_count() < local_size:
         pytest.skip("requires peer-connected HCU devices")
-    from lightop.communication import MultinodeAllGather, TwoNodePrefillGather
+    from lightop.communication import MultinodeAllGather
 
-    cls = TwoNodePrefillGather if world == 2 * local_size else MultinodeAllGather
-    assert cls.is_available(), "LightOp must be built with RCCL"
+    assert MultinodeAllGather.is_available(), "LightOp must be built with RCCL"
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
     dist.init_process_group("nccl", device_id=device)
     try:
         rank = dist.get_rank()
         control = dist.new_group(backend="gloo")
-        gather = cls(control, device, 4 << 20)
+        gather = MultinodeAllGather(control, device, 4 << 20)
         try:
             for rows in (1, 16, 128, 512, 1024):
                 shard = torch.arange(rows * 1024, dtype=torch.int32, device=device)

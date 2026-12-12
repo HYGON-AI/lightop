@@ -72,7 +72,7 @@ __global__ void ipc_all_gather_pull_kernel(const int64_t* peers, uint32_t* outpu
 void check_words(const at::Tensor& tensor) {
     TORCH_CHECK(tensor.is_cuda() && tensor.is_contiguous() && tensor.scalar_type() == at::kInt &&
                     tensor.numel() > 0,
-                "Prefill IPC requires a nonempty contiguous device int32 tensor");
+                "IPC requires a nonempty contiguous device int32 tensor");
 }
 
 bool aligned4(const void* ptr) { return reinterpret_cast<uintptr_t>(ptr) % alignof(Words4) == 0; }
@@ -80,7 +80,7 @@ bool aligned4(const void* ptr) { return reinterpret_cast<uintptr_t>(ptr) % align
 int num_tiles(int64_t count, int64_t block) {
     TORCH_CHECK(block > 0 && block <= std::numeric_limits<int>::max() &&
                     (count - 1) / block < std::numeric_limits<int>::max(),
-                "Invalid Prefill IPC tile size or grid");
+                "Invalid IPC tile size or grid");
     return (count - 1) / block + 1;
 }
 
@@ -90,7 +90,7 @@ void ipc_all_gather_stage(const at::Tensor& input, int64_t local_address, int64_
                           int64_t block) {
     check_words(input);
     TORCH_CHECK(local_address > 0 && local_address % 4 == 0 && slot_words >= 0,
-                "Invalid Prefill IPC staging address or slot");
+                "Invalid IPC staging address or slot");
     const auto* source = reinterpret_cast<const uint32_t*>(input.data_ptr<int32_t>());
     auto* target = reinterpret_cast<uint32_t*>(local_address) + slot_words;
     const auto count = input.numel();
@@ -116,12 +116,12 @@ void ipc_all_gather_pull(const at::Tensor& peers, const at::Tensor& output, int6
     TORCH_CHECK(peers.device() == output.device() && peers.is_contiguous() && peers.dim() == 1 &&
                     peers.scalar_type() == at::kLong && (ranks == 2 || ranks == 4 || ranks == 8) &&
                     local_rank >= 0 && local_rank < ranks,
-                "Invalid Prefill IPC peer addresses or rank");
+                "Invalid IPC peer addresses or rank");
     TORCH_CHECK(slot_words >= 0 && words > 0 && row_words >= 0 &&
                     output.numel() / (ranks * (expand_bf16 ? 2 : 1)) == words &&
                     output.numel() % (ranks * (expand_bf16 ? 2 : 1)) == 0 &&
                     (!expand_bf16 || row_words > 0) && (!row_words || words % row_words == 0),
-                "Invalid Prefill IPC output layout");
+                "Invalid IPC output layout");
     const auto tiles = num_tiles(words, block);
     const c10::cuda::CUDAGuard guard(output.device());
     const auto stream = at::cuda::getCurrentCUDAStream(output.get_device());
@@ -150,7 +150,7 @@ void ipc_all_gather_pull(const at::Tensor& peers, const at::Tensor& output, int6
 
 void ipc_copy_local(int64_t local_address, const at::Tensor& output) {
     check_words(output);
-    TORCH_CHECK(local_address > 0 && local_address % 4 == 0, "Invalid Prefill IPC local address");
+    TORCH_CHECK(local_address > 0 && local_address % 4 == 0, "Invalid IPC local address");
     constexpr int block = 2048;
     const auto count = output.numel();
     const auto tiles = num_tiles(count, block);

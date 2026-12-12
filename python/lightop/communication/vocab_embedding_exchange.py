@@ -54,9 +54,7 @@ class VocabEmbeddingExchange:
             or not 0 <= vocab_start <= vocab_end <= vocab_size
             or vocab_end - vocab_start > weight.shape[0]
         ):
-            raise ValueError(
-                "Invalid tokens, vocabulary shard, or device for Prefill IPC embedding"
-            )
+            raise ValueError("Invalid tokens, vocabulary shard, or device for IPC embedding")
         output = torch.empty((rows, self.width), device=weight.device, dtype=torch.bfloat16)
         self.buffer.start()
         # Complete local copies from the preceding chunk on all ranks before

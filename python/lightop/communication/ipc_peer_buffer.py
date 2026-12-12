@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Opt-in, single-host peer buffers for HCU prefill communication."""
+"""Opt-in, single-host peer buffers for HCU communication."""
 
 import ctypes
 import socket
@@ -36,7 +36,7 @@ class IpcPeerBuffer:
         self.rank = group.rank()
         if group.size() not in (2, 4, 8) or size <= 0 or size % 4:
             raise ValueError(
-                "Prefill IPC requires 2, 4, or 8 ranks and a positive word-aligned capacity"
+                "HIP IPC requires 2, 4, or 8 ranks and a positive word-aligned capacity"
             )
         self.size = size
         self.device = device
@@ -45,7 +45,7 @@ class IpcPeerBuffer:
         hosts = [None] * group.size()
         dist.all_gather_object(hosts, socket.gethostname(), group=self.control_group)
         if len(set(hosts)) != 1:
-            raise ValueError("Prefill HIP IPC requires a process group on one host")
+            raise ValueError("HIP IPC requires a process group on one host")
 
         self.hip = ctypes.CDLL("libamdhip64.so")
         self.storage, self.peers = self._allocate(
@@ -93,7 +93,7 @@ class IpcPeerBuffer:
 
     def _check(self, code):
         if code:
-            raise RuntimeError(f"Prefill HIP IPC operation failed with HIP status {code}")
+            raise RuntimeError(f"HIP IPC operation failed with HIP status {code}")
 
     def start(self) -> None:
         self.completed.wait()
@@ -139,7 +139,7 @@ class IpcPeerBuffer:
             or (expand_bf16 and not row_words)
             or (row_words and words % row_words)
         ):
-            raise ValueError("Invalid word layout for the Prefill IPC buffer")
+            raise ValueError("Invalid word layout for the HIP IPC buffer")
         slot_words = self._slot * (self.size // 4)
         self.start()
         op.ipc_all_gather_stage(input, self.storage.value, slot_words, block)

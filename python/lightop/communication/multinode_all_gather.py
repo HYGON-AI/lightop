@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Cross-node RCCL exchange and node-local HIP IPC gather for Prefill."""
+"""Cross-node RCCL exchange and node-local HIP IPC gather."""
 
 import socket
 
@@ -122,7 +122,10 @@ class MultinodeAllGather:
             self._comm = 0
 
 
-class TwoNodePrefillGather(MultinodeAllGather):
+class TwoNodeAllGather(MultinodeAllGather):
     """Compatibility entry point for an exact two-host topology."""
 
     _required_nodes = 2
+
+
+TwoNodePrefillGather = TwoNodeAllGather

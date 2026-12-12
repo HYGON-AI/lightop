@@ -38,7 +38,7 @@ void ipc_barrier(const at::Tensor& peers, int64_t local_address, int64_t rank) {
                 "peer addresses must be a contiguous device int64 vector");
     TORCH_CHECK((ranks == 2 || ranks == 4 || ranks == 8) && rank >= 0 && rank < ranks &&
                     local_address != 0 && local_address % alignof(uint32_t) == 0,
-                "invalid Prefill IPC barrier rank or local address");
+                "invalid IPC barrier rank or local address");
     const c10::cuda::CUDAGuard guard(peers.device());
     auto stream = at::cuda::getCurrentCUDAStream(peers.get_device());
     hipLaunchKernelGGL(ipc_barrier_kernel, dim3(1), dim3(64), 0, stream.stream(),

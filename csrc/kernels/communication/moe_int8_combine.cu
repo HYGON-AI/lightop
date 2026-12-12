@@ -337,7 +337,7 @@ void moe_int8_combine_send(const at::Tensor& peers, const at::Tensor& inverse,
                     contiguous_on(weights, device, at::kFloat) &&
                     contiguous_on(down, device, at::kBFloat16) && down.dim() == 2 &&
                     down.size(1) == hidden,
-                "Invalid Prefill INT8 combine send buffers");
+                "Invalid INT8 combine send buffers");
     TORCH_CHECK(cap > 0 && cap <= 65535 && hidden > 0 && hidden % kGroup == 0 &&
                     (!per_token || hidden == kRowHidden) &&
                     hidden <= std::numeric_limits<int>::max() && rank >= 0 && rank < kRanks &&
@@ -345,9 +345,9 @@ void moe_int8_combine_send(const at::Tensor& peers, const at::Tensor& inverse,
                     weights.numel() >= kRanks * cap * topk &&
                     (waves == 1 || waves == 2 || waves == 4 || waves == 8 || waves == 16) &&
                     groups_per_cta > 0 && groups_per_cta <= std::numeric_limits<int>::max(),
-                "Invalid Prefill INT8 combine send layout or launch size");
+                "Invalid INT8 combine send layout or launch size");
     const auto groups = per_token ? 1 : (hidden / kGroup - 1) / groups_per_cta + 1;
-    TORCH_CHECK(groups <= 65535, "Prefill INT8 combine send grid exceeds HIP limits");
+    TORCH_CHECK(groups <= 65535, "INT8 combine send grid exceeds HIP limits");
     const dim3 grid(kRanks, cap, groups);
     const c10::cuda::CUDAGuard guard(device);
     const auto stream = at::cuda::getCurrentCUDAStream(peers.get_device());
@@ -386,7 +386,7 @@ void moe_int8_combine_receive(int64_t local_address, const at::Tensor& ids,
                     (ids.scalar_type() == at::kInt || ids.scalar_type() == at::kLong) &&
                     (!shared_output || (contiguous_on(*shared_output, device, at::kBFloat16) &&
                                         shared_output->sizes() == output.sizes())),
-                "Invalid Prefill INT8 combine receive buffers");
+                "Invalid INT8 combine receive buffers");
     const auto tokens = output.size(0);
     const auto hidden = output.size(1);
     TORCH_CHECK(local_address > 0 && local_address % 4 == 0 && cap > 0 && cap <= 65535 &&
@@ -396,13 +396,13 @@ void moe_int8_combine_receive(int64_t local_address, const at::Tensor& ids,
                     experts_per_rank <= std::numeric_limits<int>::max() && topk > 0 &&
                     topk <= kWave && ids.numel() >= tokens * topk && receive_block > 0 &&
                     receive_block <= std::numeric_limits<int>::max(),
-                "Invalid Prefill INT8 combine receive layout or launch size");
+                "Invalid INT8 combine receive layout or launch size");
     if (tokens == 0) {
         return;
     }
     const int groups = (receive_block - 1) / kGroup + 1;
     const auto tiles = (hidden / kGroup - 1) / groups + 1;
-    TORCH_CHECK(tiles <= 65535, "Prefill INT8 combine receive grid exceeds HIP limits");
+    TORCH_CHECK(tiles <= 65535, "INT8 combine receive grid exceeds HIP limits");
     const c10::cuda::CUDAGuard guard(device);
     const auto stream = at::cuda::getCurrentCUDAStream(output.get_device());
     const auto* bytes = reinterpret_cast<const uint8_t*>(local_address);

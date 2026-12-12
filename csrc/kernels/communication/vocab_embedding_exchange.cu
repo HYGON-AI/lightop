@@ -82,14 +82,14 @@ void vocab_embedding_scatter(const at::Tensor& ids, const at::Tensor& weight,
                     weight.dim() == 2 && weight.scalar_type() == at::kInt &&
                     weight.size(1) == kEmbeddingWords && peers.device() == ids.device() &&
                     peers.is_contiguous() && peers.dim() == 1 && peers.scalar_type() == at::kLong,
-                "Invalid Prefill vocabulary buffers");
+                "Invalid vocabulary buffers");
     TORCH_CHECK((world == 2 || world == 4 || world == 8) && rank >= 0 && rank < world &&
                     ids.numel() > 0 && ids.numel() % world == 0 &&
                     ids.numel() / world <= std::numeric_limits<int>::max() && vocab_start >= 0 &&
                     vocab_end >= vocab_start && vocab_end <= vocab_size &&
                     vocab_end - vocab_start <= weight.size(0) &&
                     (waves == 1 || waves == 2 || waves == 4 || waves == 8 || waves == 16),
-                "Invalid Prefill vocabulary layout or launch size");
+                "Invalid vocabulary layout or launch size");
     const c10::cuda::CUDAGuard guard(ids.device());
     const auto stream = at::cuda::getCurrentCUDAStream(ids.get_device());
     const dim3 grid(ids.numel() / world, world);
