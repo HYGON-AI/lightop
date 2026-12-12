@@ -18,6 +18,7 @@ def test_communication_exports():
 
     assert comm.IpcPeerBuffer.gather is comm.IpcPeerBuffer.all_gather
     assert comm.PrefillPeerBuffer is comm.IpcPeerBuffer
+    assert comm.PrefillVocabExchange is comm.VocabEmbeddingExchange
 
 
 def _gather(tensor, world):
@@ -26,8 +27,8 @@ def _gather(tensor, world):
     return rows
 
 
-def _check_ipc_all_gather(rank, world, control):
-    from lightop.communication import IpcPeerBuffer
+def _check_ipc_all_gather_and_vocab_embedding(rank, world, control):
+    from lightop.communication import IpcPeerBuffer, VocabEmbeddingExchange
 
     device = torch.device("cuda", rank)
     peer = IpcPeerBuffer(
@@ -68,6 +69,28 @@ def _check_ipc_all_gather(rank, world, control):
         expected = torch.stack(_gather(values, world), dim=1).flatten(0, 1).float()
         assert torch.equal(actual.view(torch.int32), expected.view(torch.int32)), (rank, step)
 
+    rows_per_shard = 8
+    vocab = rows_per_shard * world
+    width = 5120
+    full = ((torch.arange(vocab * width, device=device).reshape(vocab, width) % 251) - 125).to(
+        torch.bfloat16
+    )
+    full[0, :2] = -0.0
+    start = rank * rows_per_shard
+    end = start + rows_per_shard
+    exchange = VocabEmbeddingExchange(dist.group.WORLD, device, max_rows=16, control_group=control)
+    for offset, dtype in ((0, torch.int32), (3, torch.int64)):
+        ids = (torch.arange(16 * world, device=device, dtype=dtype) + offset) % vocab
+        ids[1] = -1
+        ids[-1] = vocab
+        result = exchange.embed(ids, full[start:end], start, end, vocab)
+        local_ids = ids[rank::world].to(torch.int64)
+        expected = full[local_ids.clamp(0, vocab - 1)].clone()
+        expected[(local_ids < 0) | (local_ids >= vocab)] = 0
+        expected[expected == 0] = 0
+        assert torch.equal(result.view(torch.int16), expected.view(torch.int16)), rank
+
+
 def _run_rank(rank, world, init_file, case):
     torch.cuda.set_device(rank)
     dist.init_process_group("nccl", init_method=f"file://{init_file}", rank=rank, world_size=world)
@@ -81,7 +104,7 @@ def _run_rank(rank, world, init_file, case):
 
 
 @pytest.mark.parametrize(
-    "world, case", [(2, _check_ipc_all_gather)]
+    "world, case", [(2, _check_ipc_all_gather_and_vocab_embedding)]
 )
 def test_ipc_communication(tmp_path, world, case):
     if not torch.version.hip or torch.cuda.device_count() < world:

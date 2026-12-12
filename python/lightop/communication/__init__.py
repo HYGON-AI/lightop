@@ -4,11 +4,15 @@
 """HCU collectives and communication kernels for model inference."""
 
 from .ipc_peer_buffer import IpcPeerBuffer
+from .vocab_embedding_exchange import VocabEmbeddingExchange
 
 # Existing SGLang deployments import these names from lightop.communication.
 PrefillPeerBuffer = IpcPeerBuffer
+PrefillVocabExchange = VocabEmbeddingExchange
 
 __all__ = [
     "IpcPeerBuffer",
     "PrefillPeerBuffer",
+    "PrefillVocabExchange",
+    "VocabEmbeddingExchange",
 ]

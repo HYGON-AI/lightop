@@ -20,4 +20,8 @@ void ipc_all_gather_pull(const at::Tensor& peers, const at::Tensor& output, int6
                          bool expand_bf16);
 void ipc_copy_local(int64_t local_address, const at::Tensor& output);
 
+void vocab_embedding_scatter(const at::Tensor& ids, const at::Tensor& weight,
+                             const at::Tensor& peers, int64_t vocab_start, int64_t vocab_end,
+                             int64_t vocab_size, int64_t rank, int64_t waves);
+
 }  // namespace lightop::communication

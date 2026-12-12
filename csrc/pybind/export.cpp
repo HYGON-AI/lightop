@@ -2492,6 +2492,9 @@ m.def("mimo_v2_split_rope_vscale_kv_store", &at::native::mimo_v2_split_rope_vsca
         py::arg("block"), py::arg("local_rank"), py::arg("row_words"), py::arg("expand_bf16"));
   m.def("ipc_copy_local", &lightop::communication::ipc_copy_local,
         py::arg("local_address"), py::arg("output"));
+  m.def("vocab_embedding_scatter", &lightop::communication::vocab_embedding_scatter,
+        py::arg("ids"), py::arg("weight"), py::arg("peers"), py::arg("vocab_start"),
+        py::arg("vocab_end"), py::arg("vocab_size"), py::arg("rank"), py::arg("waves"));
   m.def("ipc_barrier", &lightop::communication::ipc_barrier,
         py::arg("peers"), py::arg("local_address"), py::arg("rank"));
   m.def("interleave_rows_", &lightop::cp_output::interleave_rows_,
