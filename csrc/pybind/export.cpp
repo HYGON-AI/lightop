@@ -2495,6 +2495,14 @@ m.def("mimo_v2_split_rope_vscale_kv_store", &at::native::mimo_v2_split_rope_vsca
   m.def("vocab_embedding_scatter", &lightop::communication::vocab_embedding_scatter,
         py::arg("ids"), py::arg("weight"), py::arg("peers"), py::arg("vocab_start"),
         py::arg("vocab_end"), py::arg("vocab_size"), py::arg("rank"), py::arg("waves"));
+  m.def("moe_int8_combine_send", &lightop::communication::moe_int8_combine_send,
+        py::arg("peers"), py::arg("inverse"), py::arg("weights"), py::arg("down"),
+        py::arg("cap"), py::arg("hidden"), py::arg("rank"), py::arg("topk"),
+        py::arg("groups_per_cta"), py::arg("waves"), py::arg("per_token") = false);
+  m.def("moe_int8_combine_receive", &lightop::communication::moe_int8_combine_receive,
+        py::arg("local_address"), py::arg("ids"), py::arg("output"), py::arg("shared_output"),
+        py::arg("routed_scaling_factor"), py::arg("cap"), py::arg("experts_per_rank"),
+        py::arg("topk"), py::arg("receive_block"), py::arg("per_token") = false);
   m.def("ipc_barrier", &lightop::communication::ipc_barrier,
         py::arg("peers"), py::arg("local_address"), py::arg("rank"));
   m.def("interleave_rows_", &lightop::cp_output::interleave_rows_,

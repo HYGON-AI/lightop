@@ -20,6 +20,16 @@ void ipc_all_gather_pull(const at::Tensor& peers, const at::Tensor& output, int6
                          bool expand_bf16);
 void ipc_copy_local(int64_t local_address, const at::Tensor& output);
 
+void moe_int8_combine_send(const at::Tensor& peers, const at::Tensor& inverse,
+                           const at::Tensor& weights, const at::Tensor& down, int64_t cap,
+                           int64_t hidden, int64_t rank, int64_t topk, int64_t groups_per_cta,
+                           int64_t waves, bool per_token = false);
+void moe_int8_combine_receive(int64_t local_address, const at::Tensor& ids,
+                              const at::Tensor& output,
+                              const std::optional<at::Tensor>& shared_output,
+                              double routed_scaling_factor, int64_t cap, int64_t experts_per_rank,
+                              int64_t topk, int64_t receive_block, bool per_token = false);
+
 void vocab_embedding_scatter(const at::Tensor& ids, const at::Tensor& weight,
                              const at::Tensor& peers, int64_t vocab_start, int64_t vocab_end,
                              int64_t vocab_size, int64_t rank, int64_t waves);
