@@ -5,7 +5,12 @@
 
 The tests use independent collective, vocabulary lookup, and quantization
 references. Run on a single host with visible peer-connected HCU devices.
+
+For the multinode test, run torchrun with two or more hosts, with the same
+number of workers (four or eight) per host, and pass -m pytest with -k multinode.
 """
+
+import os
 
 import pytest
 import torch
@@ -17,9 +22,13 @@ def test_communication_exports():
     from lightop import communication as comm
 
     assert comm.IpcPeerBuffer.gather is comm.IpcPeerBuffer.all_gather
+    assert comm.MultinodeAllGather.gather is comm.MultinodeAllGather.all_gather
     assert comm.PrefillPeerBuffer is comm.IpcPeerBuffer
     assert comm.PrefillVocabExchange is comm.VocabEmbeddingExchange
     assert comm.Int8RankPartials is comm.MoeInt8Combine
+    assert comm.MultinodePrefillGather is comm.MultinodeAllGather
+    assert issubclass(comm.TwoNodePrefillGather, comm.MultinodeAllGather)
+    assert comm.TwoNodePrefillGather._required_nodes == 2
 
 
 def _gather(tensor, world):
@@ -223,3 +232,77 @@ def test_ipc_communication(tmp_path, world, case):
     if not torch.version.hip or torch.cuda.device_count() < world:
         pytest.skip(f"requires {world} peer-connected HCU devices")
     mp.spawn(_run_rank, args=(world, str(tmp_path / "rendezvous"), case), nprocs=world, join=True)
+
+
+@pytest.mark.parametrize(
+    "counts, topology",
+    [
+        ((4, 4), (2, 4)),
+        ((8, 8), (2, 8)),
+        ((4, 4, 4), (3, 4)),
+        ((8, 8, 8, 8), (4, 8)),
+        ((4, 8), None),
+        ((4, 4, 8), None),
+        ((8,), None),
+    ],
+)
+def test_multinode_all_gather_topology(counts, topology):
+    from lightop.communication.multinode_all_gather import _all_gather_topology
+
+    hosts = [str(host) for host, count in enumerate(counts) for _ in range(count)]
+    if topology is not None:
+        assert _all_gather_topology(hosts) == topology
+        hosts[0], hosts[-1] = hosts[-1], hosts[0]
+    with pytest.raises(ValueError):
+        _all_gather_topology(hosts)
+
+
+def test_multinode_all_gather():
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    local_size = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
+    if local_size not in (4, 8) or world < 2 * local_size or world % local_size:
+        pytest.skip("requires torchrun on multiple hosts with four or eight ranks per host")
+    if not torch.version.hip or torch.cuda.device_count() < local_size:
+        pytest.skip("requires peer-connected HCU devices")
+    from lightop.communication import MultinodeAllGather, TwoNodePrefillGather
+
+    cls = TwoNodePrefillGather if world == 2 * local_size else MultinodeAllGather
+    assert cls.is_available(), "LightOp must be built with RCCL"
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    torch.cuda.set_device(device)
+    dist.init_process_group("nccl", device_id=device)
+    try:
+        rank = dist.get_rank()
+        control = dist.new_group(backend="gloo")
+        gather = cls(control, device, 4 << 20)
+        try:
+            for rows in (1, 16, 128, 512, 1024):
+                shard = torch.arange(rows * 1024, dtype=torch.int32, device=device)
+                shard = shard.view(rows, 1024).add_(rank * 2000000)
+                output = shard.new_empty((world * rows, 1024))
+                for interleave in (False, True):
+                    gathered = _gather(shard, world)
+                    expected = (
+                        torch.stack(gathered, dim=1).reshape_as(output)
+                        if interleave
+                        else torch.cat(gathered)
+                    )
+                    matched = torch.ones((), dtype=torch.bool, device=device)
+                    for _ in range(25):
+                        shard.add_(1)
+                        expected.add_(1)
+                        gather.all_gather(output, shard, interleave=interleave)
+                        matched.logical_and_((output == expected).all())
+                    assert matched.item(), (rank, rows, interleave)
+            for rows, cols in ((2048, 256), (17, 12), (2048, 48)):
+                shard = torch.arange(rows * cols, dtype=torch.int32, device=device)
+                shard = shard.view(rows, cols).add_(rank * 2000000)
+                output = shard.new_empty((world * rows, cols))
+                gather.all_gather(output, shard, interleave=True)
+                expected = torch.stack(_gather(shard, world), dim=1).reshape_as(output)
+                assert torch.equal(output, expected)
+        finally:
+            dist.barrier(group=control)
+            gather.close()
+    finally:
+        dist.destroy_process_group()

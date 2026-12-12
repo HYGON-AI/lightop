@@ -30,6 +30,17 @@ void moe_int8_combine_receive(int64_t local_address, const at::Tensor& ids,
                               double routed_scaling_factor, int64_t cap, int64_t experts_per_rank,
                               int64_t topk, int64_t receive_block, bool per_token = false);
 
+#ifdef LIGHTOP_HAS_RCCL
+std::string multinode_all_gather_unique_id();
+int64_t multinode_all_gather_init(const std::string& encoded_id, int64_t node, int64_t device,
+                                  int64_t nodes = 2);
+void multinode_all_gather_destroy(int64_t communicator);
+void multinode_all_gather(const at::Tensor& output, const at::Tensor& shard,
+                          const at::Tensor& peers, const at::Tensor& flags, int64_t communicator,
+                          int64_t staging_address, int64_t flag_address, int64_t slot_bytes,
+                          int64_t local_rank, bool interleave, int64_t nodes = 2);
+#endif
+
 void vocab_embedding_scatter(const at::Tensor& ids, const at::Tensor& weight,
                              const at::Tensor& peers, int64_t vocab_start, int64_t vocab_end,
                              int64_t vocab_size, int64_t rank, int64_t waves);

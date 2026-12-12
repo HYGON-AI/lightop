@@ -2505,6 +2505,20 @@ m.def("mimo_v2_split_rope_vscale_kv_store", &at::native::mimo_v2_split_rope_vsca
         py::arg("topk"), py::arg("receive_block"), py::arg("per_token") = false);
   m.def("ipc_barrier", &lightop::communication::ipc_barrier,
         py::arg("peers"), py::arg("local_address"), py::arg("rank"));
+#ifdef LIGHTOP_HAS_RCCL
+  m.def("multinode_all_gather_unique_id", [] {
+    return py::bytes(lightop::communication::multinode_all_gather_unique_id());
+  });
+  m.def("multinode_all_gather_init", &lightop::communication::multinode_all_gather_init,
+        py::arg("encoded_id"), py::arg("node"), py::arg("device"), py::arg("nodes") = 2);
+  m.def("multinode_all_gather_destroy", &lightop::communication::multinode_all_gather_destroy,
+        py::arg("communicator"));
+  m.def("multinode_all_gather", &lightop::communication::multinode_all_gather,
+        py::arg("output"), py::arg("shard"), py::arg("peers"), py::arg("flags"),
+        py::arg("communicator"), py::arg("staging_address"), py::arg("flag_address"),
+        py::arg("slot_bytes"), py::arg("local_rank"), py::arg("interleave") = false,
+        py::arg("nodes") = 2);
+#endif
   m.def("interleave_rows_", &lightop::cp_output::interleave_rows_,
         py::arg("gathered"), py::arg("cp_size"), py::arg("cycle_leaders"));
   m.def("make_interleave_plan_", &lightop::cp_output::make_interleave_plan_,

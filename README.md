@@ -8,7 +8,7 @@ LightOp 是面向海光 HCU 的高性能算子库，为 PyTorch 模型的推理�
 | --- | --- | --- |
 | GEMM | 通用矩阵乘、Grouped GEMM、W8A8 / W4A8 / W4A16 量化计算 | [gemm_ops](python/lightop/gemm_ops/) |
 | MoE | 专家路由、融合专家计算、数据重排与专家并行辅助算子 | [moe](python/lightop/moe/) |
-| 通信 | 单机 IPC AllGather、词表 Embedding 交换、MoE INT8 Combine 和卡间同步 | [communication](python/lightop/communication/) |
+| 通信 | 单机 IPC 与多机 AllGather、词表 Embedding 交换、MoE INT8 Combine 和卡间同步 | [communication](python/lightop/communication/) |
 | Attention / KV Cache | MQA Logits、分页与稀疏索引、RoPE、KV Cache 读写 | [attention](python/lightop/attention/)、[kvcache](python/lightop/kvcache/) |
 | 归一化 | RMSNorm、LayerNorm、GroupNorm 及残差融合 | [norm](python/lightop/norm/) |
 | 激活与量化 | GELU、SiLU、SwiGLU 融合、INT8 / FP8 量化与反量化 | [activation](python/lightop/activation/)、[quant](python/lightop/quant/) |
