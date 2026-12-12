@@ -53,6 +53,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
 }
 
 #elif defined(LIGHTOP_CP_OUTPUT_ONLY)
+#include "../kernels/communication/communication.h"
 namespace lightop::cp_output {
 void interleave_rows_(at::Tensor, int64_t, const at::Tensor&);
 void make_interleave_plan_(at::Tensor, int64_t, int64_t);
@@ -2484,6 +2485,15 @@ m.def("hcu_alloc_extend_kernel", &at::native::lightop_hcu_alloc_extend_kernel,
        py::arg("bs"),
        py::arg("page_size"));
 m.def("mimo_v2_split_rope_vscale_kv_store", &at::native::mimo_v2_split_rope_vscale_kv_store, "mimo_v2_split_rope_vscale_kv_store");            
+  m.def("ipc_all_gather_stage", &lightop::communication::ipc_all_gather_stage,
+        py::arg("input"), py::arg("local_address"), py::arg("slot_words"), py::arg("block"));
+  m.def("ipc_all_gather_pull", &lightop::communication::ipc_all_gather_pull,
+        py::arg("peers"), py::arg("output"), py::arg("slot_words"), py::arg("words"),
+        py::arg("block"), py::arg("local_rank"), py::arg("row_words"), py::arg("expand_bf16"));
+  m.def("ipc_copy_local", &lightop::communication::ipc_copy_local,
+        py::arg("local_address"), py::arg("output"));
+  m.def("ipc_barrier", &lightop::communication::ipc_barrier,
+        py::arg("peers"), py::arg("local_address"), py::arg("rank"));
   m.def("interleave_rows_", &lightop::cp_output::interleave_rows_,
         py::arg("gathered"), py::arg("cp_size"), py::arg("cycle_leaders"));
   m.def("make_interleave_plan_", &lightop::cp_output::make_interleave_plan_,

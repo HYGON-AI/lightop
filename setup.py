@@ -563,6 +563,7 @@ def get_extensions():
         ('kernels/blockwise_scaling', '*.cu'),
         ('kernels/bmm_scale', '*.cu'),
         ('kernels/concat', '*.cu'),
+        ('kernels/communication', '*.cu'),
         ('kernels/cp_output', '*.cu'),
         ('kernels/gated_activation', '*.cu'),
         ('kernels/grid_sample', '*.cu'),
