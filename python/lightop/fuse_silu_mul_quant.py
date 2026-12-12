@@ -189,8 +189,17 @@ def fuse_silu_mul_clamp_quant_ep(
     use_gelu: bool = False,
     smooth_scale: Optional[torch.Tensor] = None,
     round_silu: bool = True,
+    *,
+    prefill_fast: Optional[bool] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run masked EP clamp + activation + optional smooth + INT8 quant."""
+    """Run masked EP clamp, activation, optional smoothing and INT8 quant.
+
+    By default, preallocated flat workspaces with at least 8192 rows and
+    expect_m >= 8192 can use the gfx936 BF16 lookup kernel. Set prefill_fast
+    to True to allow smaller workspaces, or False to force the regular path.
+    Other layouts and graph capture use the regular path. Supplied output
+    and scales are filled in place for valid rows only.
+    """
     if input.dim() != 3 or input.shape[-1] % 2 != 0:
         raise ValueError(
             "input must have shape [experts, tokens, 2 * hidden]"
@@ -203,6 +212,15 @@ def fuse_silu_mul_clamp_quant_ep(
     experts, tokens, doubled_hidden = input.shape
     hidden = doubled_hidden // 2
     _validate_clamp_quant_smooth_scale(input, smooth_scale, hidden)
+    if prefill_fast is None:
+        # The flat Prefill workspace is supplied by the caller. Decode passes
+        # a small grid hint and lets the wrapper allocate its per-expert output.
+        prefill_fast = (
+            expect_m >= 8192
+            and tokens >= 8192
+            and output is not None
+            and scales is not None
+        )
     if output is None:
         output = torch.empty(
             (experts, tokens, hidden),
@@ -215,20 +233,21 @@ def fuse_silu_mul_clamp_quant_ep(
             dtype=torch.float32,
             device=input.device,
         )
-    _run_clamp_quant(
-        op.fuse_silu_mul_clamp_quant_ep,
-        (
-            input,
-            output,
-            scales,
-            float(limit),
-            mask_m,
-            expect_m,
-            use_gelu,
-            smooth_scale,
-        ),
-        round_silu=round_silu,
-    )
+    args = (input, output, scales, float(limit), mask_m, expect_m, use_gelu, smooth_scale)
+    if (
+        prefill_fast
+        and experts == 1
+        and hidden == 2304
+        and round_silu
+        and not use_gelu
+        and smooth_scale is None
+        and input.is_cuda
+        and input.device.index == torch.cuda.current_device()
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        op.fuse_silu_mul_clamp_quant_ep(*args, prefill_fast=True)
+    else:
+        _run_clamp_quant(op.fuse_silu_mul_clamp_quant_ep, args, round_silu=round_silu)
     return output, scales
 
 
