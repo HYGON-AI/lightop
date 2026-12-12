@@ -214,6 +214,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #include "../lmslimquant_native/hipblaslt/blaslt_w8a8_gemm_v2.hpp"
 #include "../kernels/sampling/sampling.h"
 #include "../kernels/sampling/markov_gemv_argmax.h"
+#include "../kernels/communication/communication.h"
 namespace lightop::cp_output {
 void interleave_rows_(at::Tensor, int64_t, const at::Tensor&);
 void make_interleave_plan_(at::Tensor, int64_t, int64_t);
@@ -631,7 +632,7 @@ std::vector<Tensor> moe_fuse_gate_per_gourp_topk(torch::Tensor& input, torch::Te
 
 void fuse_silu_mul_quant(torch::Tensor& input, torch::Tensor& output, torch::Tensor& scales, torch::optional<torch::Tensor> &num_local_tokens_tensor, int topK, int expert_m, torch::optional<torch::Tensor> &expert_ids) ;
 void fuse_silu_mul_clamp_quant(torch::Tensor& input, torch::Tensor& output, torch::Tensor& scales, double limit, bool use_gelu, const c10::optional<torch::Tensor>& smooth_scale, const c10::optional<torch::Tensor>& num_local_tokens_tensor = c10::nullopt, int expect_m = -1, bool round_silu = true);
-void fuse_silu_mul_clamp_quant_ep(torch::Tensor& input, torch::Tensor& output, torch::Tensor& scales, double limit, const torch::Tensor& mask_m, int expect_m, bool use_gelu, const c10::optional<torch::Tensor>& smooth_scale, bool round_silu);
+void fuse_silu_mul_clamp_quant_ep(torch::Tensor& input, torch::Tensor& output, torch::Tensor& scales, double limit, const torch::Tensor& mask_m, int expect_m, bool use_gelu, const c10::optional<torch::Tensor>& smooth_scale, bool round_silu, bool prefill_fast);
 void fuse_silu_mul_quant_ep(torch::Tensor& input, torch::Tensor& output, torch::Tensor& scales, torch::optional<torch::Tensor> &tokens_per_expert, torch::optional<torch::Tensor> &num_local_tokens_tensor,int topK,int expert_m);
 void fuse_situ_mul_quant_contiguous(torch::Tensor& input, torch::Tensor& out, torch::Tensor& scales, double situ_beta, double situ_linear_beta);
 void fuse_situ_mul_quant_ep(torch::Tensor& input, torch::Tensor& out, torch::Tensor& scales, torch::Tensor& masked_m, double situ_beta, double situ_linear_beta, int64_t expect_m);
@@ -1710,7 +1711,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("expect_m") = -1,
       py::arg("use_gelu") = false,
       py::arg("smooth_scale") = py::none(),
-      py::arg("round_silu") = true);
+      py::arg("round_silu") = true,
+      py::arg("prefill_fast") = false);
   m.def("fuse_silu_mul_quant_ep",&at::native::fuse_silu_mul_quant_ep,"fuse_silu_mul_quant_ep");
   m.def("fuse_situ_mul_quant_contiguous",&at::native::fuse_situ_mul_quant_contiguous,"fuse_situ_mul_quant_contiguous (kimi k3 softcap-glu + per-token int8 quant, contiguous)");
   m.def("fuse_situ_mul_quant_ep",(void (*)(torch::Tensor&, torch::Tensor&, torch::Tensor&, torch::Tensor&, double, double, int64_t))&at::native::fuse_situ_mul_quant_ep,"fuse_situ_mul_quant_ep (kimi k3 softcap-glu + per-token int8 quant, ep-masked; expect_m grid clamp)",py::arg("input"), py::arg("output"), py::arg("scales"), py::arg("masked_m"),py::arg("situ_beta"), py::arg("situ_linear_beta"),py::arg("expect_m") = -1);
@@ -2484,6 +2486,40 @@ m.def("hcu_alloc_extend_kernel", &at::native::lightop_hcu_alloc_extend_kernel,
        py::arg("bs"),
        py::arg("page_size"));
 m.def("mimo_v2_split_rope_vscale_kv_store", &at::native::mimo_v2_split_rope_vscale_kv_store, "mimo_v2_split_rope_vscale_kv_store");            
+  m.def("ipc_all_gather_stage", &lightop::communication::ipc_all_gather_stage,
+        py::arg("input"), py::arg("local_address"), py::arg("slot_words"), py::arg("block"));
+  m.def("ipc_all_gather_pull", &lightop::communication::ipc_all_gather_pull,
+        py::arg("peers"), py::arg("output"), py::arg("slot_words"), py::arg("words"),
+        py::arg("block"), py::arg("local_rank"), py::arg("row_words"), py::arg("expand_bf16"));
+  m.def("ipc_copy_local", &lightop::communication::ipc_copy_local,
+        py::arg("local_address"), py::arg("output"));
+  m.def("vocab_embedding_scatter", &lightop::communication::vocab_embedding_scatter,
+        py::arg("ids"), py::arg("weight"), py::arg("peers"), py::arg("vocab_start"),
+        py::arg("vocab_end"), py::arg("vocab_size"), py::arg("rank"), py::arg("waves"));
+  m.def("moe_int8_combine_send", &lightop::communication::moe_int8_combine_send,
+        py::arg("peers"), py::arg("inverse"), py::arg("weights"), py::arg("down"),
+        py::arg("cap"), py::arg("hidden"), py::arg("rank"), py::arg("topk"),
+        py::arg("groups_per_cta"), py::arg("waves"), py::arg("per_token") = false);
+  m.def("moe_int8_combine_receive", &lightop::communication::moe_int8_combine_receive,
+        py::arg("local_address"), py::arg("ids"), py::arg("output"), py::arg("shared_output"),
+        py::arg("routed_scaling_factor"), py::arg("cap"), py::arg("experts_per_rank"),
+        py::arg("topk"), py::arg("receive_block"), py::arg("per_token") = false);
+  m.def("ipc_barrier", &lightop::communication::ipc_barrier,
+        py::arg("peers"), py::arg("local_address"), py::arg("rank"));
+#ifdef LIGHTOP_HAS_RCCL
+  m.def("multinode_all_gather_unique_id", [] {
+    return py::bytes(lightop::communication::multinode_all_gather_unique_id());
+  });
+  m.def("multinode_all_gather_init", &lightop::communication::multinode_all_gather_init,
+        py::arg("encoded_id"), py::arg("node"), py::arg("device"), py::arg("nodes") = 2);
+  m.def("multinode_all_gather_destroy", &lightop::communication::multinode_all_gather_destroy,
+        py::arg("communicator"));
+  m.def("multinode_all_gather", &lightop::communication::multinode_all_gather,
+        py::arg("output"), py::arg("shard"), py::arg("peers"), py::arg("flags"),
+        py::arg("communicator"), py::arg("staging_address"), py::arg("flag_address"),
+        py::arg("slot_bytes"), py::arg("local_rank"), py::arg("interleave") = false,
+        py::arg("nodes") = 2);
+#endif
   m.def("interleave_rows_", &lightop::cp_output::interleave_rows_,
         py::arg("gathered"), py::arg("cp_size"), py::arg("cycle_leaders"));
   m.def("make_interleave_plan_", &lightop::cp_output::make_interleave_plan_,
