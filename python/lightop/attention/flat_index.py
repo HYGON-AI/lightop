@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
 """Single-stage INT8 MQA scoring for interleaved compressed index cache."""
 import functools
 
