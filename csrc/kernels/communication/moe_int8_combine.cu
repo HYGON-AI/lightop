@@ -1,0 +1,439 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+
+#include "communication.h"
+
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <hip/hip_runtime.h>
+
+#include <cmath>
+#include <limits>
+#include <type_traits>
+
+namespace lightop::communication {
+namespace {
+
+constexpr int kRanks = 8;
+constexpr int kWave = 64;
+constexpr int kGroup = 256;
+constexpr int kItems = kGroup / kWave;
+constexpr int kRowHidden = 5120;
+constexpr int kRowWaves = 4;
+constexpr int kRowThreads = kRowWaves * kWave;
+constexpr int kRowPacks = kRowHidden / (kRowThreads * kItems);
+static_assert(kRowThreads * kItems * kRowPacks == kRowHidden);
+using Bf16x4 = uint16_t __attribute__((ext_vector_type(4)));
+
+__device__ __forceinline__ uint16_t bf16_bits(float value) {
+    const uint32_t bits = __float_as_uint(value);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return 0x7fc0;
+    }
+    return (bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16;
+}
+
+__device__ __forceinline__ float bf16_float(uint16_t bits) {
+    return __uint_as_float(static_cast<uint32_t>(bits) << 16);
+}
+
+template <bool aligned>
+__global__ void moe_int8_combine_send_groupwise_kernel(const int64_t* peers, const int32_t* inverse,
+                                                       const float* weights, const uint16_t* down,
+                                                       int cap, int hidden, int rank, int topk,
+                                                       int groups_per_cta) {
+    const int origin = (blockIdx.x + rank) & (kRanks - 1);
+    const int token = blockIdx.y;
+    const int lane = threadIdx.x % kWave;
+    const int wave = threadIdx.x / kWave;
+    const int tile_begin = blockIdx.z * groups_per_cta;
+    const int tiles = hidden / kGroup;
+    const int tile_end = min(tile_begin + groups_per_cta, tiles);
+    const int64_t entry = (static_cast<int64_t>(origin) * cap + token) * topk;
+    const int local_row = lane < topk ? inverse[entry + lane] : -1;
+    if (__ballot(local_row >= 0) == 0) {
+        return;
+    }
+    const float local_weight = local_row >= 0 ? weights[entry + lane] : 0.0f;
+    auto* bytes = reinterpret_cast<uint8_t*>(peers[origin]);
+    auto* scales = reinterpret_cast<float*>(bytes + static_cast<int64_t>(kRanks) * cap * hidden);
+    const int64_t destination = static_cast<int64_t>(rank) * cap + token;
+
+    for (int tile = tile_begin + wave; tile < tile_end; tile += blockDim.x / kWave) {
+        const int h = tile * kGroup + lane * kItems;
+        float partial[kItems] = {};
+        for (int slot = 0; slot < topk; ++slot) {
+            const int row = __shfl(local_row, slot, kWave);
+            if (row >= 0) {
+                const float weight = __shfl(local_weight, slot, kWave);
+                const auto* source = down + static_cast<int64_t>(row) * hidden + h;
+                if constexpr (aligned) {
+                    const Bf16x4 values = *reinterpret_cast<const Bf16x4*>(source);
+#pragma unroll
+                    for (int i = 0; i < kItems; ++i) {
+                        partial[i] = fmaf(bf16_float(values[i]), weight, partial[i]);
+                    }
+                } else {
+#pragma unroll
+                    for (int i = 0; i < kItems; ++i) {
+                        partial[i] = fmaf(bf16_float(source[i]), weight, partial[i]);
+                    }
+                }
+            }
+        }
+        float maximum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kItems; ++i) {
+            partial[i] = bf16_float(bf16_bits(partial[i]));
+            maximum = fmaxf(maximum, fabsf(partial[i]));
+        }
+        for (int offset = kWave / 2; offset > 0; offset /= 2) {
+            maximum = fmaxf(maximum, __shfl_xor(maximum, offset, kWave));
+        }
+        const float scale = fmaxf(maximum / 127.0f, 1.0e-20f);
+        const float inverse_scale = 1.0f / scale;
+        uint32_t packed = 0;
+#pragma unroll
+        for (int i = 0; i < kItems; ++i) {
+            const float absolute = fabsf(partial[i]);
+            float shifted = fmaf(absolute, inverse_scale, 0.5f);
+            // Only values close to an integer can move across a quantization
+            // boundary when replacing the division with the group reciprocal.
+            // This margin exceeds the FP32 error throughout [0, 127.5].
+            if (fabsf(shifted - nearbyintf(shifted)) <= 0x1p-14f) {
+                shifted = absolute / scale + 0.5f;
+            }
+            const int magnitude = static_cast<int>(fminf(floorf(shifted), 127.0f));
+            const auto quantized = static_cast<uint8_t>(partial[i] < 0 ? -magnitude : magnitude);
+            packed |= static_cast<uint32_t>(quantized) << (i * 8);
+        }
+        *reinterpret_cast<uint32_t*>(bytes + destination * hidden + h) = packed;
+        if (lane == 0) {
+            scales[destination * tiles + tile] = scale;
+        }
+    }
+}
+
+template <bool aligned>
+__global__ void moe_int8_combine_send_per_token_kernel(const int64_t* peers, const int32_t* inverse,
+                                                       const float* weights, const uint16_t* down,
+                                                       int cap, int rank, int topk) {
+    const int origin = (blockIdx.x + rank) & (kRanks - 1);
+    const int token = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int lane = tid % kWave;
+    const int wave = tid / kWave;
+    const int64_t entry = (static_cast<int64_t>(origin) * cap + token) * topk;
+    const int local_row = lane < topk ? inverse[entry + lane] : -1;
+    // All waves read the same route slots before any wave can enter the block reduction.
+    if (__ballot(local_row >= 0) == 0) {
+        return;
+    }
+    const float local_weight = local_row >= 0 ? weights[entry + lane] : 0.0f;
+    float partial[kRowPacks][kItems] = {};
+    for (int slot = 0; slot < topk; ++slot) {
+        const int row = __shfl(local_row, slot, kWave);
+        if (row >= 0) {
+            const float weight = __shfl(local_weight, slot, kWave);
+            const uint16_t* row_data = down + static_cast<int64_t>(row) * kRowHidden;
+#pragma unroll
+            for (int pack = 0; pack < kRowPacks; ++pack) {
+                const int h = (tid + pack * kRowThreads) * kItems;
+                Bf16x4 values;
+                if constexpr (aligned) {
+                    values = *reinterpret_cast<const Bf16x4*>(row_data + h);
+                } else {
+#pragma unroll
+                    for (int i = 0; i < kItems; ++i) {
+                        values[i] = row_data[h + i];
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < kItems; ++i) {
+                    partial[pack][i] = fmaf(bf16_float(values[i]), weight, partial[pack][i]);
+                }
+            }
+        }
+    }
+
+    float maximum = 0.0f;
+#pragma unroll
+    for (int pack = 0; pack < kRowPacks; ++pack) {
+#pragma unroll
+        for (int i = 0; i < kItems; ++i) {
+            partial[pack][i] = bf16_float(bf16_bits(partial[pack][i]));
+            maximum = fmaxf(maximum, fabsf(partial[pack][i]));
+        }
+    }
+    for (int offset = kWave / 2; offset > 0; offset /= 2) {
+        maximum = fmaxf(maximum, __shfl_xor(maximum, offset, kWave));
+    }
+    __shared__ float wave_max[kRowWaves];
+    if (lane == 0) {
+        wave_max[wave] = maximum;
+    }
+    __syncthreads();
+    maximum = fmaxf(fmaxf(wave_max[0], wave_max[1]), fmaxf(wave_max[2], wave_max[3]));
+    const float scale = fmaxf(maximum / 127.0f, 1.0e-20f);
+    const float inverse_scale = 1.0f / scale;
+
+    auto* bytes = reinterpret_cast<uint8_t*>(peers[origin]);
+    auto* scales =
+        reinterpret_cast<float*>(bytes + static_cast<int64_t>(kRanks) * cap * kRowHidden);
+    const int64_t destination = static_cast<int64_t>(rank) * cap + token;
+#pragma unroll
+    for (int pack = 0; pack < kRowPacks; ++pack) {
+        uint32_t packed = 0;
+#pragma unroll
+        for (int i = 0; i < kItems; ++i) {
+            const float value = partial[pack][i];
+            const float absolute = fabsf(value);
+            float shifted = fmaf(absolute, inverse_scale, 0.5f);
+            if (fabsf(shifted - nearbyintf(shifted)) <= 0x1p-14f) {
+                shifted = absolute / scale + 0.5f;
+            }
+            const int magnitude = static_cast<int>(fminf(floorf(shifted), 127.0f));
+            const auto quantized = static_cast<uint8_t>(value < 0 ? -magnitude : magnitude);
+            packed |= static_cast<uint32_t>(quantized) << (i * 8);
+        }
+        const int h = (tid + pack * kRowThreads) * kItems;
+        *reinterpret_cast<uint32_t*>(bytes + destination * kRowHidden + h) = packed;
+    }
+    if (tid == 0) {
+        scales[destination] = scale;
+    }
+}
+
+template <typename Id, bool aligned, bool fuse_epilogue, bool per_token>
+__global__ void moe_int8_combine_receive_kernel(const uint8_t* bytes, const Id* ids,
+                                                uint16_t* output, const uint16_t* shared,
+                                                float routed_scaling_factor, int cap, int hidden,
+                                                int experts_per_rank, int topk,
+                                                int groups_per_cta) {
+    const int token = blockIdx.x;
+    const int lane = threadIdx.x % kWave;
+    const int wave = threadIdx.x / kWave;
+    const int tiles = hidden / kGroup;
+    const int tile_begin = blockIdx.y * groups_per_cta;
+    const int tile_end = min(tile_begin + groups_per_cta, tiles);
+    const auto* scales =
+        reinterpret_cast<const float*>(bytes + static_cast<int64_t>(kRanks) * cap * hidden);
+    const int64_t entry = static_cast<int64_t>(token) * topk;
+    unsigned mask = 0;
+    if (lane == 0) {
+        for (int slot = 0; slot < topk; ++slot) {
+            const Id expert = ids[entry + slot];
+            if (expert >= 0 && expert < static_cast<int64_t>(kRanks) * experts_per_rank) {
+                const int rank = expert / experts_per_rank;
+                mask |= 1u << rank;
+            }
+        }
+    }
+    mask = __shfl(mask, 0, kWave);
+
+    float rank_scale = 0.0f;
+    if constexpr (per_token) {
+        if (lane < kRanks && (mask & (1u << lane))) {
+            rank_scale = scales[static_cast<int64_t>(lane) * cap + token];
+        }
+    }
+
+    for (int tile = tile_begin + wave; tile < tile_end; tile += blockDim.x / kWave) {
+        const int h = tile * kGroup + lane * kItems;
+        float result[kItems] = {};
+#pragma unroll
+        for (int rank = 0; rank < kRanks; ++rank) {
+            if (mask & (1u << rank)) {
+                const int64_t source = static_cast<int64_t>(rank) * cap + token;
+                const uint32_t packed =
+                    *reinterpret_cast<const uint32_t*>(bytes + source * hidden + h);
+                float scale;
+                if constexpr (per_token) {
+                    scale = __shfl(rank_scale, rank, kWave);
+                } else {
+                    const float local_scale = lane == 0 ? scales[source * tiles + tile] : 0.0f;
+                    scale = __shfl(local_scale, 0, kWave);
+                }
+#pragma unroll
+                for (int i = 0; i < kItems; ++i) {
+                    const int8_t q = static_cast<int8_t>(packed >> (i * 8));
+                    result[i] = fmaf(static_cast<float>(q), scale, result[i]);
+                }
+            }
+        }
+        const int64_t out = static_cast<int64_t>(token) * hidden + h;
+        Bf16x4 stored{};
+#pragma unroll
+        for (int i = 0; i < kItems; ++i) {
+            stored[i] = bf16_bits(result[i]);
+        }
+        if constexpr (fuse_epilogue) {
+            // Preserve BF16 rounding at each boundary of the unfused epilogue.
+            Bf16x4 shared_values{};
+            if constexpr (aligned) {
+                shared_values = *reinterpret_cast<const Bf16x4*>(shared + out);
+            } else {
+#pragma unroll
+                for (int i = 0; i < kItems; ++i) {
+                    shared_values[i] = shared[out + i];
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < kItems; ++i) {
+                const uint16_t scaled = bf16_bits(bf16_float(stored[i]) * routed_scaling_factor);
+                stored[i] = bf16_bits(bf16_float(scaled) + bf16_float(shared_values[i]));
+            }
+        }
+        if constexpr (aligned) {
+            *reinterpret_cast<Bf16x4*>(output + out) = stored;
+        } else {
+#pragma unroll
+            for (int i = 0; i < kItems; ++i) {
+                output[out + i] = stored[i];
+            }
+        }
+    }
+}
+
+bool contiguous_on(const at::Tensor& tensor, c10::Device device, at::ScalarType dtype) {
+    return tensor.device() == device && tensor.scalar_type() == dtype && tensor.is_contiguous();
+}
+
+bool aligned_bf16(const void* ptr) {
+    return reinterpret_cast<uintptr_t>(ptr) % alignof(Bf16x4) == 0;
+}
+
+const uint16_t* bf16_data(const at::Tensor& tensor) {
+    return reinterpret_cast<const uint16_t*>(tensor.data_ptr<at::BFloat16>());
+}
+
+template <typename Id, bool aligned, bool per_token>
+void launch_receive(const uint8_t* bytes, const at::Tensor& ids, uint16_t* output,
+                    const uint16_t* shared, float factor, int cap, int hidden, int experts_per_rank,
+                    int topk, int groups, dim3 grid, hipStream_t stream) {
+    constexpr int threads = 4 * kWave;
+    if (shared) {
+        moe_int8_combine_receive_kernel<Id, aligned, true, per_token>
+            <<<grid, threads, 0, stream>>>(bytes, ids.data_ptr<Id>(), output, shared, factor, cap,
+                                           hidden, experts_per_rank, topk, groups);
+    } else {
+        moe_int8_combine_receive_kernel<Id, aligned, false, per_token>
+            <<<grid, threads, 0, stream>>>(bytes, ids.data_ptr<Id>(), output, nullptr, factor, cap,
+                                           hidden, experts_per_rank, topk, groups);
+    }
+}
+
+}  // namespace
+
+void moe_int8_combine_send(const at::Tensor& peers, const at::Tensor& inverse,
+                           const at::Tensor& weights, const at::Tensor& down, int64_t cap,
+                           int64_t hidden, int64_t rank, int64_t topk, int64_t groups_per_cta,
+                           int64_t waves, bool per_token) {
+    const auto device = peers.device();
+    TORCH_CHECK(peers.is_cuda() && peers.is_contiguous() && peers.dim() == 1 &&
+                    peers.scalar_type() == at::kLong && peers.numel() == kRanks &&
+                    contiguous_on(inverse, device, at::kInt) &&
+                    contiguous_on(weights, device, at::kFloat) &&
+                    contiguous_on(down, device, at::kBFloat16) && down.dim() == 2 &&
+                    down.size(1) == hidden,
+                "Invalid INT8 combine send buffers");
+    TORCH_CHECK(cap > 0 && cap <= 65535 && hidden > 0 && hidden % kGroup == 0 &&
+                    (!per_token || hidden == kRowHidden) &&
+                    hidden <= std::numeric_limits<int>::max() && rank >= 0 && rank < kRanks &&
+                    topk > 0 && topk <= kWave && inverse.numel() >= kRanks * cap * topk &&
+                    weights.numel() >= kRanks * cap * topk &&
+                    (waves == 1 || waves == 2 || waves == 4 || waves == 8 || waves == 16) &&
+                    groups_per_cta > 0 && groups_per_cta <= std::numeric_limits<int>::max(),
+                "Invalid INT8 combine send layout or launch size");
+    const auto groups = per_token ? 1 : (hidden / kGroup - 1) / groups_per_cta + 1;
+    TORCH_CHECK(groups <= 65535, "INT8 combine send grid exceeds HIP limits");
+    const dim3 grid(kRanks, cap, groups);
+    const c10::cuda::CUDAGuard guard(device);
+    const auto stream = at::cuda::getCurrentCUDAStream(peers.get_device());
+    const auto* values = bf16_data(down);
+    if (per_token) {
+        if (aligned_bf16(values)) {
+            moe_int8_combine_send_per_token_kernel<true><<<grid, kRowThreads, 0, stream.stream()>>>(
+                peers.data_ptr<int64_t>(), inverse.data_ptr<int32_t>(), weights.data_ptr<float>(),
+                values, cap, rank, topk);
+        } else {
+            moe_int8_combine_send_per_token_kernel<false>
+                <<<grid, kRowThreads, 0, stream.stream()>>>(
+                    peers.data_ptr<int64_t>(), inverse.data_ptr<int32_t>(),
+                    weights.data_ptr<float>(), values, cap, rank, topk);
+        }
+    } else if (aligned_bf16(values)) {
+        moe_int8_combine_send_groupwise_kernel<true><<<grid, waves * kWave, 0, stream.stream()>>>(
+            peers.data_ptr<int64_t>(), inverse.data_ptr<int32_t>(), weights.data_ptr<float>(),
+            values, cap, hidden, rank, topk, groups_per_cta);
+    } else {
+        moe_int8_combine_send_groupwise_kernel<false><<<grid, waves * kWave, 0, stream.stream()>>>(
+            peers.data_ptr<int64_t>(), inverse.data_ptr<int32_t>(), weights.data_ptr<float>(),
+            values, cap, hidden, rank, topk, groups_per_cta);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void moe_int8_combine_receive(int64_t local_address, const at::Tensor& ids,
+                              const at::Tensor& output,
+                              const std::optional<at::Tensor>& shared_output,
+                              double routed_scaling_factor, int64_t cap, int64_t experts_per_rank,
+                              int64_t topk, int64_t receive_block, bool per_token) {
+    const auto device = output.device();
+    TORCH_CHECK(output.is_cuda() && contiguous_on(output, device, at::kBFloat16) &&
+                    output.dim() == 2 && ids.device() == device && ids.is_contiguous() &&
+                    (ids.scalar_type() == at::kInt || ids.scalar_type() == at::kLong) &&
+                    (!shared_output || (contiguous_on(*shared_output, device, at::kBFloat16) &&
+                                        shared_output->sizes() == output.sizes())),
+                "Invalid INT8 combine receive buffers");
+    const auto tokens = output.size(0);
+    const auto hidden = output.size(1);
+    TORCH_CHECK(local_address > 0 && local_address % 4 == 0 && cap > 0 && cap <= 65535 &&
+                    tokens <= cap && hidden > 0 && hidden % kGroup == 0 &&
+                    (!per_token || hidden == kRowHidden) &&
+                    hidden <= std::numeric_limits<int>::max() && experts_per_rank > 0 &&
+                    experts_per_rank <= std::numeric_limits<int>::max() && topk > 0 &&
+                    topk <= kWave && ids.numel() >= tokens * topk && receive_block > 0 &&
+                    receive_block <= std::numeric_limits<int>::max(),
+                "Invalid INT8 combine receive layout or launch size");
+    if (tokens == 0) {
+        return;
+    }
+    const int groups = (receive_block - 1) / kGroup + 1;
+    const auto tiles = (hidden / kGroup - 1) / groups + 1;
+    TORCH_CHECK(tiles <= 65535, "INT8 combine receive grid exceeds HIP limits");
+    const c10::cuda::CUDAGuard guard(device);
+    const auto stream = at::cuda::getCurrentCUDAStream(output.get_device());
+    const auto* bytes = reinterpret_cast<const uint8_t*>(local_address);
+    auto* target = reinterpret_cast<uint16_t*>(output.data_ptr<at::BFloat16>());
+    const auto* shared = shared_output ? bf16_data(*shared_output) : nullptr;
+    const bool aligned = aligned_bf16(target) && aligned_bf16(shared);
+    const dim3 grid(tokens, tiles);
+    auto launch = [&](auto id, auto is_aligned) {
+        auto launch_layout = [&](auto layout) {
+            launch_receive<decltype(id), decltype(is_aligned)::value, decltype(layout)::value>(
+                bytes, ids, target, shared, static_cast<float>(routed_scaling_factor), cap, hidden,
+                experts_per_rank, topk, groups, grid, stream.stream());
+        };
+        if (per_token) {
+            launch_layout(std::true_type{});
+        } else {
+            launch_layout(std::false_type{});
+        }
+    };
+    if (ids.scalar_type() == at::kInt) {
+        if (aligned) {
+            launch(int32_t{}, std::true_type{});
+        } else {
+            launch(int32_t{}, std::false_type{});
+        }
+    } else if (aligned) {
+        launch(int64_t{}, std::true_type{});
+    } else {
+        launch(int64_t{}, std::false_type{});
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+}  // namespace lightop::communication
