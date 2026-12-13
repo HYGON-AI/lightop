@@ -13,6 +13,50 @@ namespace lightop::dsv41 {
 namespace {
 constexpr int kThreads = 256;
 
+__global__ void cp_sparse_query_metadata_bs2(
+    const int* starts, const int* lengths, const int* pos, int* physical,
+    int* real, int* sanitized, int rows, int cp_size, int rank) {
+    __shared__ int local[2];
+    int lane = threadIdx.x;
+    if (lane < 2) {
+        int64_t start = starts[lane];
+        int64_t end = start + lengths[lane];
+        int64_t shift = cp_size - 1 - rank;
+        local[lane] = (end + shift) / cp_size - (start + shift) / cp_size;
+    }
+    __syncthreads();
+    if (blockIdx.x == 0 && lane < 2) {
+        real[lane] = local[lane];
+        physical[lane] = lane == 0 ? local[0] : rows - local[0];
+    }
+    int64_t row = static_cast<int64_t>(blockIdx.x) * blockDim.x + lane;
+    if (row < rows) sanitized[row] = row < local[0] + local[1] ? pos[row] : -1;
+}
+
+template <typename Page>
+__global__ void pack_compact_pages_bs2(
+    const Page* table, const int* seq, const int* swa, int* ids, int* bases,
+    int* swa_bases, int64_t row_stride, int64_t col_stride, int64_t cols,
+    int total, int ratio, unsigned page_shift) {
+    const int request = blockIdx.y;
+    const int first = max(1, seq[0] / ratio);
+    const int base = request == 0 ? 0 : first;
+    const int len = request == 0 ? first : max(1, seq[1] / ratio);
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        bases[request] = base;
+        swa_bases[request] = static_cast<int>(static_cast<int64_t>(total) + swa[request]);
+    }
+    const int64_t page_size = int64_t{1} << page_shift;
+    for (int64_t token = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         token < len && token + base < total;
+         token += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        const int64_t col = token >> page_shift;
+        const int64_t page = col < cols ? table[request * row_stride + col * col_stride] : -1;
+        ids[base + token] = page < 0 ? 0 : static_cast<int>(page * page_size + (token & (page_size - 1)));
+    }
+}
+
+
 __global__ void build_swa_token_ids_kernel(
     const int32_t* seq, const int32_t* extend, const int32_t* req,
     const int32_t* table, const int64_t* full_to_swa,
@@ -57,6 +101,53 @@ __global__ void build_swa_token_ids_kernel(
     }
 }
 }  // namespace
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> cp_sparse_query_bs2(
+    const torch::Tensor& starts, const torch::Tensor& lengths, const torch::Tensor& pos,
+    int64_t cp_size, int64_t rank) {
+    TORCH_CHECK(pos.is_cuda() && pos.dim() == 1 && pos.is_contiguous() &&
+                pos.scalar_type() == torch::kInt32 && pos.numel() > 0 && pos.numel() <= INT32_MAX);
+    for (const auto& t : {starts, lengths})
+        TORCH_CHECK(t.device() == pos.device() && t.dim() == 1 && t.numel() == 2 &&
+                    t.scalar_type() == torch::kInt32 && t.is_contiguous());
+    TORCH_CHECK(cp_size > 1 && cp_size <= INT32_MAX && rank >= 0 && rank < cp_size);
+    const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(pos.device());
+    auto real = torch::empty_like(lengths), physical = torch::empty_like(lengths);
+    auto sanitized = torch::empty_like(pos);
+    cp_sparse_query_metadata_bs2<<<(pos.numel() + 255) / 256, 256, 0, at::hip::getCurrentHIPStream()>>>(
+        starts.data_ptr<int>(), lengths.data_ptr<int>(), pos.data_ptr<int>(),
+        physical.data_ptr<int>(), real.data_ptr<int>(), sanitized.data_ptr<int>(),
+        pos.numel(), cp_size, rank);
+    TORCH_CHECK(hipGetLastError() == hipSuccess, "cp_sparse_query_metadata_bs2 launch failed");
+    return {physical, real, sanitized};
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> compact_sparse_pages_bs2(
+    const torch::Tensor& table, const torch::Tensor& seq, const torch::Tensor& swa,
+    int64_t total, int64_t ratio, int64_t page_size) {
+    TORCH_CHECK(table.is_cuda() && table.dim() == 2 && table.size(0) == 2 &&
+                (table.scalar_type() == torch::kInt32 || table.scalar_type() == torch::kInt64));
+    TORCH_CHECK(seq.device() == table.device() && seq.dim() == 1 && seq.numel() == 2 &&
+                seq.scalar_type() == torch::kInt32 && seq.is_contiguous());
+    TORCH_CHECK(swa.device() == table.device() && swa.dim() == 1 && swa.numel() >= 2 &&
+                swa.scalar_type() == torch::kInt32 && swa.is_contiguous());
+    TORCH_CHECK(total >= 2 && total <= INT32_MAX && (ratio == 1 || ratio == 2) &&
+                page_size > 0 && page_size <= INT32_MAX && !(page_size & (page_size - 1)));
+    const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(table.device());
+    auto ids = torch::empty({total}, seq.options());
+    auto bases = torch::empty_like(seq), swa_bases = torch::empty_like(seq);
+    const dim3 grid(std::min<int64_t>((total + 255) / 256, 1024), 2);
+    auto launch = [&](auto* pages) {
+        pack_compact_pages_bs2<<<grid, 256, 0, at::hip::getCurrentHIPStream()>>>(
+            pages, seq.data_ptr<int>(), swa.data_ptr<int>(), ids.data_ptr<int>(),
+            bases.data_ptr<int>(), swa_bases.data_ptr<int>(), table.stride(0), table.stride(1),
+            table.size(1), total, ratio, __builtin_ctz(static_cast<unsigned>(page_size)));
+    };
+    if (table.scalar_type() == torch::kInt32) launch(table.data_ptr<int>());
+    else launch(table.data_ptr<int64_t>());
+    TORCH_CHECK(hipGetLastError() == hipSuccess, "pack_compact_pages_bs2 launch failed");
+    return {ids, bases, swa_bases};
+}
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 build_swa_token_ids(const torch::Tensor& seq, const torch::Tensor& extend,

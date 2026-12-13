@@ -302,9 +302,21 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class X3AttentionRowsTest(unittest.TestCase):
+@unittest.skipUnless(torch.cuda.is_available(), "requires a GPU")
+class DecodePhysicalIdsTest(unittest.TestCase):
+    def test_invalid_and_strided(self):
+        from lightop.attention.sparse import physical_ids
+
+        for dtype in (torch.int32, torch.int64):
+            indices = torch.tensor([[-2, -1, 0, 7], [8, 9, 2, 1]], dtype=dtype, device="cuda")
+            for value in (indices, indices.T, indices[:, :0]):
+                expected = torch.where((value >= 0) & (value < 8), value, -1).int()
+                self.assertTrue(torch.equal(physical_ids(value, 8), expected))
+
+
+class SelectedAttentionRowsTest(unittest.TestCase):
     def test_address_metadata_and_dequant(self):
-        from lightop.kvcache import x3_dequantize_attention_rows
+        from lightop.kvcache import dequantize_selected_attention_rows
         from lightop.kvcache.dequantize_k_cache_paged import dsv4_dequantize_k_cache_paged_indices_out
 
         cache, _ = make_cache(256, exhaustive=True, padding=3)
@@ -328,7 +340,7 @@ class X3AttentionRowsTest(unittest.TestCase):
             [-1, -1, -1, 25, -1, 25, -1, -1],
             [-1] * 8,
         ], torch.int32)
-        kv, compact = x3_dequantize_attention_rows(
+        kv, compact = dequantize_selected_attention_rows(
             cache, positions, requests, prefixes, valid, floors, selection, table, **kw,
         )
         ref = torch.empty_like(kv)

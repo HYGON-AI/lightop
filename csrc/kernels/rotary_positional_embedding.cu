@@ -2026,3 +2026,46 @@ void rotary_embedding_deepseek_fuse(
 
 }
 }
+
+#ifdef USE_ROCM
+#include <hip/hip_bf16.h>
+namespace {
+template <class Index>
+__global__ void inverse_rope_tail_in_place_kernel(
+    ushort2* __restrict__ values,
+    const float2* __restrict__ freq,
+    const Index* __restrict__ pos,
+    int rows) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= rows * 64 * 32) return;
+  int head = i / 32;
+  int lane = i % 32;
+  auto phase = freq[static_cast<long>(pos[head / 64]) * 32 + lane];
+  auto* dest = values + static_cast<long>(head) * 256 + 224 + lane;
+  ushort2 src = *dest;
+  float x = __uint_as_float(static_cast<unsigned>(src.x) << 16);
+  float y = __uint_as_float(static_cast<unsigned>(src.y) << 16);
+  unsigned bits = __float_as_uint(x * phase.y);
+  float ns = __uint_as_float((bits & 0x7fffffffU) == 0 ? 0U : (bits ^ 0x80000000U));
+  *dest = make_ushort2(
+      __bfloat16_as_ushort(__float2bfloat16(fmaf(x, phase.x, y * phase.y))),
+      __bfloat16_as_ushort(__float2bfloat16(fmaf(y, phase.x, ns))));
+}
+}  // namespace
+
+extern "C" __attribute__((visibility("default"))) int lightop_inverse_rope_tail(
+    void* v, const float2* f, const void* p, int rows, int wide, void* stream_ptr) {
+  auto s = reinterpret_cast<hipStream_t>(stream_ptr);
+  int blocks = (rows * 64 * 32 + 255) / 256;
+  if (wide) {
+    hipLaunchKernelGGL(
+        (inverse_rope_tail_in_place_kernel<long>), dim3(blocks), dim3(256), 0, s,
+        reinterpret_cast<ushort2*>(v), f, reinterpret_cast<const long*>(p), rows);
+  } else {
+    hipLaunchKernelGGL(
+        (inverse_rope_tail_in_place_kernel<int>), dim3(blocks), dim3(256), 0, s,
+        reinterpret_cast<ushort2*>(v), f, reinterpret_cast<const int*>(p), rows);
+  }
+  return static_cast<int>(hipGetLastError());
+}
+#endif

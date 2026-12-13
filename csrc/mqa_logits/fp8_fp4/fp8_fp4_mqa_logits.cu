@@ -2,10 +2,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
 #include "fp8_fp4_mqa_logits.h"
+#include <ATen/MemoryOverlap.h>
 
 #include <ATen/hip/HIPContext.h>
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
 #include <hip/hip_runtime.h>
+#include <hipcub/hipcub.hpp>
 
 #include <algorithm>
 #include <climits>
@@ -624,6 +626,395 @@ void launch(const bf16_t* q, const uint8_t* k_payload, const int32_t* k_scale,
         q, k_payload, k_scale, weights, ks, ke, out, t, l, h, width, q_splits);
 }
 
+// Keep sampled candidate emission separate from the dense logits schedule.
+namespace sampled_emit {
+
+// Keep four independent M16xN16 accumulators in flight. For each K32
+// fragment, issue the first BF16 MMAC for every dot before its dependent
+// second MMAC. This follows m64.cu's independent-dot latency coverage while
+// retaining the even-wrap Q stage.
+template <int NTiles>
+__device__ __forceinline__ void bf16_mmac_head_interleaved(
+    bf16_t q_lds[][Tile32x128::M * Tile32x128::PanelK],
+    const uint32x4_t* b_reg, floatx4 (&dot)[2][NTiles], int wave,
+    floatx4 zero_c, const uint32x4_t (&first_a)[2]) {
+    uint32x4_t a_reg[2][2];
+    a_reg[0][0] = first_a[0];
+    a_reg[0][1] = first_a[1];
+#pragma unroll
+    for (int frag = 1; frag < 4; ++frag) {
+        const int stage = frag & 1;
+        const int panel = frag >> 1;
+        const int k_base = (frag & 1) * 32;
+#pragma unroll
+        for (int mu = 0; mu < 2; ++mu) {
+            a_reg[stage][mu] =
+                detail::even_wrap::ds_read_mmac_tile<
+                    bf16_t, Tile32x128::M, Tile32x128::K,
+                    Tile32x128::PanelK, Tile32x128::Waves>(
+                    q_lds[panel], wave, mu * 16, k_base);
+        }
+        const int previous = stage ^ 1;
+        const int previous_frag = frag - 1;
+        asm volatile("s_setprio 1" ::: "memory");
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+#pragma unroll
+            for (int nu = 0; nu < NTiles; ++nu) {
+                const uint32x4_t bv = b_reg[previous_frag * NTiles + nu];
+                const uint32_t b01[2] = {bv[2 * half], bv[2 * half + 1]};
+#pragma unroll
+                for (int mu = 0; mu < 2; ++mu) {
+                    const uint32x4_t av = a_reg[previous][mu];
+                    const uint32_t a01[2] = {av[2 * half], av[2 * half + 1]};
+                    if (previous_frag == 0 && half == 0)
+                        dot[mu][nu] = mmac_bf16_inline(a01, b01, zero_c);
+                    else
+                        dot[mu][nu] = mmac_bf16_inline(a01, b01, dot[mu][nu]);
+                }
+            }
+        }
+        asm volatile("s_setprio 0" ::: "memory");
+    }
+
+    asm volatile("s_setprio 1" ::: "memory");
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+#pragma unroll
+        for (int nu = 0; nu < NTiles; ++nu) {
+            const uint32x4_t bv = b_reg[3 * NTiles + nu];
+            const uint32_t b01[2] = {bv[2 * half], bv[2 * half + 1]};
+#pragma unroll
+            for (int mu = 0; mu < 2; ++mu) {
+                const uint32x4_t av = a_reg[1][mu];
+                const uint32_t a01[2] = {av[2 * half], av[2 * half + 1]};
+                dot[mu][nu] = mmac_bf16_inline(a01, b01, dot[mu][nu]);
+            }
+        }
+    }
+    asm volatile("s_setprio 0" ::: "memory");
+}
+
+// m64.cu's paired epilogue: expose eight independent max instructions before
+// consuming either packet in the weighted sum. The two FP32 lanes share W.
+template <int NTiles>
+__device__ __forceinline__ void accum_relu_paired(
+    floatx4 (&sum)[2][NTiles], const floatx4 (&dot)[2][NTiles], float w0, float w1) {
+    const float weights[2] = {w0, w1};
+#pragma unroll
+    for (int mu = 0; mu < 2; ++mu) {
+        const detail::floatx2 weight = {weights[mu], weights[mu]};
+#pragma unroll
+        for (int nu = 0; nu < NTiles; nu += 2) {
+            floatx4 activated0, activated1;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                activated0[j] = detail::relu0_f32(dot[mu][nu][j]);
+                activated1[j] = detail::relu0_f32(dot[mu][nu + 1][j]);
+            }
+            floatx4 s0 = sum[mu][nu];
+            floatx4 s1 = sum[mu][nu + 1];
+            s0.xy = activated0.xy * weight + s0.xy;
+            s0.zw = activated0.zw * weight + s0.zw;
+            s1.xy = activated1.xy * weight + s1.xy;
+            s1.zw = activated1.zw * weight + s1.zw;
+            sum[mu][nu] = s0;
+            sum[mu][nu + 1] = s1;
+        }
+    }
+}
+
+struct CandidateOutput {
+    const float* threshold;
+    int* counts;
+    uint64_t* packed;
+};
+
+template <bool MTail, bool NTail, typename Output>
+__global__ __launch_bounds__(256, 1) void bf16_fp4_persistent128_q16_kernel(
+    const bf16_t* __restrict__ q, const uint8_t* __restrict__ k_payload,
+    const int32_t* __restrict__ k_scale, const float* __restrict__ weights,
+    const int32_t* __restrict__ ks, const int32_t* __restrict__ ke,
+    Output destination, int num_q_tokens, int num_k_tokens,
+    int num_heads, int out_width, int q_splits) {
+#if defined(__gfx936__) || defined(__gfx938__)
+    constexpr int BM = Tile32x128::M;
+    constexpr int NTiles = std::is_same_v<Output, CandidateOutput> ? 4 : Tile32x128::NTilesPerWave;
+    constexpr int BN = NTiles * Tile32x128::KHalfN;
+    constexpr int BK = Tile32x128::K;
+    constexpr int WK = Tile32x128::PanelK;
+    constexpr int Waves = Tile32x128::Waves;
+    constexpr int MTiles = Tile32x128::MTilesPerWave;
+
+    // K staging ends before Q staging starts: both K halves are already in
+    // b_reg, and the final K-read wait/barrier protects this LDS handoff.
+    // Overlay the 16 KiB K panels with the 16 KiB double-buffered Q stages.
+    // The two Q stages remain disjoint for next-head DirectToLDS prefetch.
+    union alignas(1024) SharedLds {
+        bf16_t k[2][Tile32x128::KHalfN * WK];
+        bf16_t q[2][2][BM * WK];
+    };
+    static_assert(sizeof(SharedLds) == 2 * Tile32x128::KHalfN * WK * sizeof(bf16_t));
+    __shared__ SharedLds shared_lds;
+    auto& k_lds = shared_lds.k;
+    auto& q_lds = shared_lds.q;
+    const int k_tiles = (num_k_tokens + BN - 1) / BN;
+    const int tile_n = (blockIdx.x % k_tiles) * BN;
+    const int q_shard = blockIdx.x / k_tiles;
+    const int wave = threadIdx.x / 64;
+    const int lane = threadIdx.x % 64;
+    const int n_block = wave * 16;
+
+    uint32x4_t b_reg[(BK / 32) * NTiles];
+    const uint32x4_t k_rsrc = detail::make_buffer_rsrc(k_payload);
+
+    // Retain all decoded K fragments in VGPRs across the assigned Q tiles.
+    bool k_ready = false;
+    // Each wave checks the same 32 row predicates, so skip/load decisions
+    // agree across the CTA. Keep EXEC complete whenever a WG barrier runs.
+    for (int tile_m = q_shard * BM; tile_m < num_q_tokens; tile_m += q_splits * BM) {
+        // Every wave votes on the same 32 Q rows before staging this K tile.
+        const int probe_row = tile_m + (lane & 31);
+        const bool overlap = probe_row < num_q_tokens &&
+            tile_n < ke[probe_row] && tile_n + BN > ks[probe_row];
+        if (__ballot(overlap) == 0) continue;
+
+        // Do not decode K for CTAs whose assigned Q tiles are all masked.
+        if (!k_ready) {
+#pragma unroll
+            for (int half = 0; half < BN / Tile32x128::KHalfN; ++half) {
+                stage_k_half_tile<NTail>(k_lds, k_scale,
+                                         tile_n + half * Tile32x128::KHalfN,
+                                         num_k_tokens, k_rsrc);
+#pragma unroll
+                for (int panel = 0; panel < BK / WK; ++panel) {
+#pragma unroll
+                    for (int ku = 0; ku < WK / 32; ++ku) {
+                        const int frag = panel * (WK / 32) + ku;
+                        const int row = n_block + (lane & 15);
+                        const int col = ku * 32 + (lane >> 4) * 8;
+                        const int lds_index = k_lds_elem_index(row, col, panel);
+                        b_reg[frag * NTiles + half] =
+                            *reinterpret_cast<const uint32x4_t*>(k_lds[panel] + lds_index);
+                    }
+                }
+                asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+            }
+
+            k_ready = true;
+        }
+        const int w_addr0 = (lane & 15) * 4;
+        const int w_addr1 = ((lane & 15) + 16) * 4;
+        floatx4 zero_c = {0.f, 0.f, 0.f, 0.f};
+        // Keep one physical zero quartet live across all heads.
+        asm volatile("" : "+v"(zero_c));
+
+        const int valid_m = MTail ? min(BM, num_q_tokens - tile_m) : BM;
+
+        floatx4 c_out[MTiles][NTiles];
+#pragma unroll
+        for (int mu = 0; mu < MTiles; ++mu)
+#pragma unroll
+            for (int nu = 0; nu < NTiles; ++nu)
+                c_out[mu][nu] = {0.f, 0.f, 0.f, 0.f};
+
+        const uint32x4_t w_rsrc = detail::make_buffer_rsrc(
+            weights + static_cast<size_t>(tile_m) * num_heads);
+        const int w_row_offset = detail::weight_voff_lane<BM, MTail>(
+            lane, num_heads, 0, valid_m);
+        // Prime head 0 before the loop. After each head's weight is unpacked,
+        // issue the next head's Q and W before the current head's MMAC. The LDS
+        // stages are disjoint; wait for current Q reads and pending VMEM writes
+        // before the barrier that makes the next stage visible to every wave.
+        bf16_t* q_tile = const_cast<bf16_t*>(
+            q + static_cast<size_t>(tile_m) * num_heads * BK);
+        detail::issue_q_head<bf16_t, BM, BK, WK, Waves, MTail>(
+            q_lds[0], q_tile, num_heads * BK, 0, valid_m);
+        float w_raw;
+        issue_w_head_soffset(w_raw, w_rsrc, w_row_offset, 0);
+        detail::wait_vmcnt0_dep(w_raw);
+        asm volatile("s_barrier" ::: "memory");
+
+        // Q remains BF16 throughout the head loop and MMAC schedule.
+        auto compute_head = [&](auto prefetch_tag, int head, int stage) {
+            constexpr bool prefetch = decltype(prefetch_tag)::value;
+            float w0, w1;
+            // Independent gathers for the two M16 rows.
+            w0 = __int_as_float(__builtin_amdgcn_ds_bpermute(
+                w_addr0, __float_as_int(w_raw)));
+            w1 = __int_as_float(__builtin_amdgcn_ds_bpermute(
+                w_addr1, __float_as_int(w_raw)));
+            // Issue current-head DS reads before preparing the next head.
+            uint32x4_t first_a[2];
+#pragma unroll
+            for (int mu = 0; mu < 2; ++mu)
+                first_a[mu] = detail::even_wrap::ds_read_mmac_tile<
+                    bf16_t, BM, BK, WK, Waves>(
+                    q_lds[stage][0], wave, mu * 16, 0);
+            __builtin_amdgcn_sched_barrier(0);
+            float next_w_raw;
+            if constexpr (prefetch) {
+                detail::issue_q_head<bf16_t, BM, BK, WK, Waves, MTail>(
+                    q_lds[stage ^ 1], q_tile, num_heads * BK, head + 1,
+                    valid_m);
+                issue_w_head_soffset(next_w_raw, w_rsrc, w_row_offset, head + 1);
+            }
+            floatx4 c_head[MTiles][NTiles];
+            bf16_mmac_head_interleaved(q_lds[stage], b_reg, c_head, wave, zero_c, first_a);
+            accum_relu_paired(c_out, c_head, w0, w1);
+            if constexpr (prefetch) {
+                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                detail::wait_vmcnt0_dep(next_w_raw);
+                asm volatile("s_barrier" ::: "memory");
+                w_raw = next_w_raw;
+            }
+        };
+        int head = 0;
+        for (; head + 2 < num_heads; head += 2) {
+            compute_head(std::true_type{}, head, 0);
+            compute_head(std::true_type{}, head + 1, 1);
+        }
+        if (head + 1 < num_heads)
+            compute_head(std::true_type{}, head, 0);
+        compute_head(std::false_type{}, num_heads - 1, (num_heads - 1) & 1);
+
+        // The output has local columns, but K staging used absolute K tiles so
+        // all 32 Q rows may safely share one K panel even when their ks differ.
+        // The host initializes invalid columns to -inf; only valid values are stored.
+        auto store_tile = [&](auto full_tag) {
+            constexpr bool full = decltype(full_tag)::value;
+#pragma unroll
+            for (int mu = 0; mu < MTiles; ++mu) {
+                const int row = tile_m + mu * 16 + (lane % 16);
+                if (!full && row >= num_q_tokens) continue;
+                const int start = ks[row];
+                const int end = ke[row];
+#pragma unroll
+                for (int nu = 0; nu < NTiles; ++nu) {
+                    if constexpr (std::is_same_v<Output, CandidateOutput>) {
+                        const floatx4 scores = c_out[mu][nu];
+                        const int abs_col = tile_n + nu * Tile32x128::KHalfN + n_block + (lane / 16);
+                        const int local_col = abs_col - start;
+                        bool keep[4];
+                        int kept = 0;
+                        for (int j = 0; j < 4; ++j) {
+                            const bool valid =
+                                full || (abs_col + 4 * j >= start && abs_col + 4 * j < end && local_col + 4 * j < out_width);
+                            const float value = scores[j];
+                            if (valid && !isfinite(value))
+                                atomicOr(destination.counts + row, 1 << 29);
+                            keep[j] = valid && value >= destination.threshold[row];
+                            kept += static_cast<int>(keep[j]);
+                        }
+                        if (kept) {
+                            int slot = atomicAdd(destination.counts + row, kept);
+                            for (int j = 0; j < 4; ++j) {
+                                if (!keep[j])
+                                    continue;
+                                if (slot < 2048) {
+                                    const uint32_t bits = __float_as_uint(scores[j]);
+                                    const uint32_t key =
+                                        bits & 0x80000000u ? ~bits : bits | 0x80000000u;
+                                    destination.packed[static_cast<size_t>(row) * 2048 + slot] =
+                                        (static_cast<uint64_t>(key) << 32) |
+                                        ~static_cast<uint32_t>(abs_col + 4 * j);
+                                }
+                                ++slot;
+                            }
+                        }
+                    } else {
+                        const floatx4 scores = detail::pack_c_contig4(c_out[mu][nu], lane);
+                        const int abs_col = tile_n + nu * Tile32x128::KHalfN + n_block + (lane / 16) * 4;
+                        const int local_col = abs_col - start;
+                        if (abs_col >= start && abs_col + 3 < end && local_col + 3 < out_width &&
+                            (local_col & 3) == 0) {
+                            *reinterpret_cast<floatx4*>(destination + static_cast<size_t>(row) * out_width +
+                                                         local_col) = scores;
+                        } else {
+#pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                const int col = abs_col + j;
+                                const int local = col - start;
+                                if (col >= start && col < end && local >= 0 && local < out_width)
+                                    destination[static_cast<size_t>(row) * out_width + local] = scores[j];
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        if constexpr (std::is_same_v<Output, CandidateOutput>) {
+            const bool visible = probe_row < num_q_tokens && tile_n >= ks[probe_row] &&
+                tile_n + BN <= ke[probe_row] && tile_n + BN - ks[probe_row] <= out_width;
+            if (__ballot(visible) == ~0ull)
+                store_tile(std::true_type{});
+            else
+                store_tile(std::false_type{});
+        } else {
+            store_tile(std::false_type{});
+        }
+        // The next Q tile can overwrite stage 0, regardless of
+        // the last head's parity. Finish every wave's Q/epilogue DS reads.
+        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+    }
+#else
+    // Even-wrap dwordx4 direct-to-LDS is also architecture-specific.
+    // The host rejects unsupported devices; do not emit those instructions
+    // into Lightop's gfx928 (or older) code objects.
+    __builtin_trap();
+#endif
+}
+
+template <bool MTail, bool NTail, typename Output>
+void launch(const bf16_t* q, const uint8_t* k_payload, const int32_t* k_scale,
+            const float* weights, const int32_t* ks, const int32_t* ke,
+            Output out,
+            int t, int l, int h, int width, hipStream_t stream) {
+    const int q_tiles = (t + Tile32x128::M - 1) / Tile32x128::M;
+    const int q_splits = std::min(Tile32x128::QSplits, q_tiles);
+    constexpr int tile_n = std::is_same_v<Output, CandidateOutput> ? 256 : Tile32x128::N;
+    const dim3 grid(((l + tile_n - 1) / tile_n) * q_splits);
+    bf16_fp4_persistent128_q16_kernel<MTail, NTail><<<grid, 256, 0, stream>>>(
+        q, k_payload, k_scale, weights, ks, ke, out, t, l, h, width, q_splits);
+}
+
+__global__ void finalize_sampled_top512(const uint64_t *packed, const int *counts, int *ids,
+                                      bool* retry_mask, const int* starts, const int* ends,
+                                      int k_rows, int width) {
+    using Sort = hipcub::BlockRadixSort<uint64_t, 256, 8>;
+    __shared__ typename Sort::TempStorage storage;
+    const int row = blockIdx.x;
+    const int count = counts[row];
+    const bool rejected = count < 512 || count > 2048;
+    if (retry_mask) {
+        const int start = starts[row], end = ends[row];
+        const int64_t length = static_cast<int64_t>(end) - start;
+        const bool take_all = rejected && start >= 0 && end <= k_rows &&
+                              length >= 0 && length <= 512 && length <= width;
+        if (threadIdx.x == 0) retry_mask[row] = rejected && !take_all;
+        if (take_all) {
+            for (int col = threadIdx.x; col < 512; col += blockDim.x)
+                ids[row * 512 + col] = col < length ? start + col : -1;
+            return;
+        }
+    }
+    if (rejected) {
+        ids[row * 512 + threadIdx.x] = -1;
+        ids[row * 512 + 256 + threadIdx.x] = -1;
+        return;
+    }
+    uint64_t keys[8];
+    for (int i = 0; i < 8; ++i) {
+        int col = i * 256 + threadIdx.x;
+        keys[i] = col < count ? packed[static_cast<size_t>(row) * 2048 + col] : 0;
+    }
+    Sort(storage).SortDescendingBlockedToStriped(keys);
+    ids[row * 512 + threadIdx.x] = static_cast<int>(~static_cast<uint32_t>(keys[0]));
+    ids[row * 512 + 256 + threadIdx.x] = static_cast<int>(~static_cast<uint32_t>(keys[1]));
+}
+
+}  // namespace sampled_emit
+
 using bf16x4 = short __attribute__((ext_vector_type(4)));
 
 // Same normal-scale exponent adjustment as paged_mqa_logits_fp4::decode_fp4x4.
@@ -900,6 +1291,74 @@ torch::Tensor fp8_fp4_mqa_logits(
                              out_ptr, t, l, h, max_seqlen_k, properties.multiProcessorCount, stream);
     TORCH_CHECK(hipGetLastError() == hipSuccess, "BF16/FP4 MQA kernel launch failed");
     return out;
+}
+
+std::tuple<at::Tensor, at::Tensor> fp4_mqa_emit_top512(const at::Tensor &q, const at::Tensor &k,
+                                                       const at::Tensor &s, const at::Tensor &w,
+                                                       const at::Tensor &ks, const at::Tensor &ke,
+                                                       const at::Tensor &threshold, int64_t width,
+                                                       const std::optional<at::Tensor>& retry_mask) {
+    const int64_t t = q.size(0), l = k.size(0);
+    TORCH_CHECK(q.is_cuda() && q.scalar_type() == at::kBFloat16 && q.dim() == 3 &&
+                q.size(1) == 32 && q.size(2) == 128);
+    TORCH_CHECK(k.scalar_type() == at::kChar && k.dim() == 2 && k.size(1) == 64 && l > 0 &&
+                l <= 2097152);
+    TORCH_CHECK(s.scalar_type() == at::kInt && s.numel() == l);
+    TORCH_CHECK(w.scalar_type() == at::kFloat && w.dim() == 2 && w.size(0) == t && w.size(1) == 32);
+    TORCH_CHECK(ks.scalar_type() == at::kInt && ke.scalar_type() == at::kInt &&
+                threshold.scalar_type() == at::kFloat);
+    TORCH_CHECK(ks.numel() == t && ke.numel() == t && threshold.numel() == t && t > 0 &&
+                t <= 8192 && width > 0 && width % 4 == 0 && width <= l + 3);
+    for (const auto &tensor : {q, k, s, w, ks, ke, threshold}) {
+        TORCH_CHECK(tensor.device() == q.device() && tensor.is_contiguous(),
+                    "sampled MQA requires contiguous tensors on the query device");
+    }
+    TORCH_CHECK(s.dim() == 1 && ks.dim() == 1 && ke.dim() == 1 && threshold.dim() == 1);
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(q.data_ptr()) % 4 == 0 &&
+                reinterpret_cast<uintptr_t>(k.data_ptr()) % 4 == 0);
+    const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(q.device());
+    hipDeviceProp_t properties{};
+    int device = 0;
+    TORCH_CHECK(hipGetDevice(&device) == hipSuccess &&
+                hipGetDeviceProperties(&properties, device) == hipSuccess);
+    const std::string arch(properties.gcnArchName);
+    TORCH_CHECK(arch.rfind("gfx936", 0) == 0 || arch.rfind("gfx938", 0) == 0);
+    if (retry_mask.has_value()) {
+        const auto& mask = *retry_mask;
+        TORCH_CHECK(mask.device() == q.device() && mask.scalar_type() == at::kBool &&
+                    mask.dim() == 1 && mask.numel() == t && mask.is_contiguous(),
+                    "retry_mask must be a contiguous bool vector on the query device");
+        for (const auto& input : {q, k, s, w, ks, ke, threshold})
+            at::assert_no_overlap(mask, input);
+    }
+    auto counts = at::zeros({t}, ks.options());
+    auto packed = at::empty({t, 2048}, ks.options().dtype(at::kLong));
+    auto ids = at::empty({t, 512}, ks.options());
+    auto stream = at::hip::getCurrentHIPStream();
+    auto run = [&](auto m, auto n) {
+        sampled_emit::launch<decltype(m)::value, decltype(n)::value>(
+            reinterpret_cast<const bf16_t *>(q.data_ptr()),
+            reinterpret_cast<const uint8_t *>(k.data_ptr()), s.data_ptr<int>(), w.data_ptr<float>(),
+            ks.data_ptr<int>(), ke.data_ptr<int>(),
+            sampled_emit::CandidateOutput{threshold.data_ptr<float>(), counts.data_ptr<int>(),
+                            reinterpret_cast<uint64_t *>(packed.data_ptr())},
+            t, l, 32, width, stream);
+    };
+    if (t % 32 && l % 256)
+        run(std::true_type{}, std::true_type{});
+    else if (t % 32)
+        run(std::true_type{}, std::false_type{});
+    else if (l % 256)
+        run(std::false_type{}, std::true_type{});
+    else
+        run(std::false_type{}, std::false_type{});
+    TORCH_CHECK(hipGetLastError() == hipSuccess);
+    sampled_emit::finalize_sampled_top512<<<t, 256, 0, stream>>>(
+        reinterpret_cast<const uint64_t *>(packed.data_ptr()), counts.data_ptr<int>(),
+        ids.data_ptr<int>(), retry_mask ? retry_mask->data_ptr<bool>() : nullptr,
+        ks.data_ptr<int>(), ke.data_ptr<int>(), l, width);
+    TORCH_CHECK(hipGetLastError() == hipSuccess);
+    return {ids, counts};
 }
 
 }  // namespace lightop::fp4_mqa
