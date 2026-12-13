@@ -354,8 +354,8 @@ __all__ = [
     "get_paged_mqa_logits_fp4_metadata",
     "get_paged_sparse_mqa_logits_metadata",
     "mqa_logits",
-    "x3_paged_mqa_logits_int8",
-    "x3_filter_paged_top256",
+    "request_paged_mqa_logits_int8",
+    "filter_paged_top256",
     "gather_paged_index_rows",
     "paged_mqa_logits",
     "paged_mqa_logits_grouped_int8",
@@ -853,7 +853,7 @@ def paged_mqa_topk_sampled_int8(q, kv, weights, lengths, block_table,
     )
 
 
-def x3_paged_mqa_logits_int8(query, keys, scales, weights, positions, requests, valid, table, width):
+def request_paged_mqa_logits_int8(query, keys, scales, weights, positions, requests, valid, table, width):
     """Score paged INT8 index keys and return FP32 logits and per-query lengths.
 
     Keys and scales may be views of packed storage with independent row strides.
@@ -861,16 +861,16 @@ def x3_paged_mqa_logits_int8(query, keys, scales, weights, positions, requests, 
     """
     from .. import op
 
-    return op.x3_paged_mqa_logits_int8(
+    return op.request_paged_mqa_logits_int8(
         query, keys, scales, weights, positions, requests, valid, table, width,
     )
 
 
-def x3_filter_paged_top256(indices, scores, lengths):
+def filter_paged_top256(indices, scores, lengths):
     """Remove invalid indices from sorted Top256 selections and left-pad with -1."""
     from .. import op
 
-    return op.x3_filter_paged_top256(indices, scores, lengths)
+    return op.filter_paged_top256(indices, scores, lengths)
 
 
 def gather_paged_index_rows(keys, scales, table, requests, lengths, first, count):
@@ -912,6 +912,7 @@ def dsv41_indexer_rope_int8(
 def sparse_paged_mqa_logits(
     q, k_cache, weights, context_lens, block_table, max_context_len, *,
     is_prefill=False, table_block_size=None, candidate_blocks=None,
+    candidate_block_size=8, request_indices=None, cand_lens=None,
     schedule_meta=None, num_sms=None, paired_rows=False, clean_logits=False,
 ):
     """Score candidate blocks directly from a paged FP4 or INT8 Indexer cache.
@@ -936,6 +937,37 @@ def sparse_paged_mqa_logits(
     additional mask for this optional guarantee. No tensor values are read on
     CPU. All original public APIs stay available.
     """
+    if isinstance(k_cache, (tuple, list)):
+        if len(k_cache) != 2:
+            raise ValueError("separated K cache must be a (k_int8, k_scales) pair")
+        k_int8, k_scales = k_cache
+        if not isinstance(q, torch.Tensor) or q.dtype != torch.int8:
+            raise ValueError("separated K cache requires INT8 Q tensor")
+        if k_int8.ndim != 2 or k_int8.shape[1] != 128 or k_int8.dtype not in (torch.int8, torch.uint8):
+            raise ValueError("separated k_int8 must be INT8 [N, 128]")
+        if k_scales.ndim != 1 or k_scales.shape[0] != k_int8.shape[0] or k_scales.dtype != torch.float32:
+            raise ValueError("separated k_scales must be FP32 [N]")
+        block_size = 1 if table_block_size is None else table_block_size
+        if block_size != 1:
+            raise ValueError("separated K cache requires table_block_size == 1")
+        if candidate_block_size not in (4, 8):
+            raise ValueError("candidate_block_size must be 4 or 8")
+        if not hasattr(op, "_indexer_logits_paged_int8"):
+            raise RuntimeError("sparse INT8 Indexer requires a rebuilt LightOp extension")
+        if q.ndim == 3:
+            q = q.unsqueeze(1)
+        req_idx = None
+        if request_indices is not None:
+            req_idx = request_indices if request_indices.dtype == torch.int32 else request_indices.to(torch.int32)
+        c_lens = None
+        if cand_lens is not None:
+            c_lens = cand_lens if cand_lens.dtype == torch.int32 else cand_lens.to(torch.int32)
+        return op._indexer_logits_paged_int8(
+            q, k_int8, weights, context_lens, block_table, max_context_len,
+            block_size, candidate_blocks, candidate_block_size, clean_logits,
+            k_scales, req_idx, c_lens,
+        )
+
     if k_cache.ndim != 4 or k_cache.shape[2] != 1:
         raise ValueError("K cache must be [pages,page_size,1,packed_width]")
     block_size = (k_cache.shape[1] if is_prefill else 8) if table_block_size is None else table_block_size
@@ -951,9 +983,16 @@ def sparse_paged_mqa_logits(
             raise RuntimeError("sparse INT8 Indexer requires a rebuilt LightOp extension")
         if q.ndim == 3:
             q = q.unsqueeze(1)
+        req_idx = None
+        if request_indices is not None:
+            req_idx = request_indices if request_indices.dtype == torch.int32 else request_indices.to(torch.int32)
+        c_lens = None
+        if cand_lens is not None:
+            c_lens = cand_lens if cand_lens.dtype == torch.int32 else cand_lens.to(torch.int32)
         return op._indexer_logits_paged_int8(
             q, k_cache, weights, context_lens, block_table, max_context_len,
-            block_size, candidate_blocks, 8, clean_logits,
+            block_size, candidate_blocks, candidate_block_size, clean_logits,
+            None, req_idx, c_lens,
         )
 
     if not isinstance(q, (tuple, list)) or len(q) != 2:
@@ -991,3 +1030,67 @@ def sparse_paged_mqa_logits(
         columns = torch.arange(max_context_len, device=logits.device)
         logits.masked_fill_(columns[None, :] >= context_lens.reshape(-1, 1), -torch.inf)
     return logits
+def sampled_fp4_mqa_top512_plan(width, dense_rows):
+    sample_cols = ((width + 63) // 64 + 3) // 4 * 4
+    bytes_per_row = sample_cols * 4 + 2048 * 8 + 512 * 4 + 256
+    half_budget = max(1, dense_rows * width * 4 // 2)
+    sample_rows = max(1, min(8192, half_budget // bytes_per_row))
+    fallback_rows = max(1, dense_rows // 2)
+    return sample_rows, fallback_rows
+
+
+def sampled_fp4_mqa_top512(q, k, k_scale, weights, starts, ends, width, *, fallback_rows=None):
+    from .. import op
+    from ..fuse_topk_transform import topk_transform_ragged_v2
+
+    stride = 64
+    sample_width = ((width + stride - 1) // stride + 3) // 4 * 4
+    sample_starts = (starts + stride - 1) // stride
+    sample_ends = (ends + stride - 1) // stride
+    sample_scores = fp8_fp4_mqa_logits(
+        (q, None), (k[::stride].contiguous(), k_scale[::stride].contiguous()),
+        weights, sample_starts, sample_ends, False, sample_width,
+    )
+    rank = min(16, sample_width)
+    thresholds = sample_scores.topk(rank, dim=1).values[:, -1].contiguous()
+    retry_mask = torch.empty_like(starts, dtype=torch.bool)
+    indices, counts = op.fp4_mqa_emit_top512(
+        q, k, k_scale, weights, starts, ends, thresholds, width, retry_mask,
+    )
+    retry = torch.nonzero(retry_mask, as_tuple=True)[0]
+    if fallback_rows is None:
+        fallback_rows = max(1, retry.numel())
+    if fallback_rows < 1:
+        raise ValueError("fallback_rows must be positive")
+    for start in range(0, retry.numel(), fallback_rows):
+        rows = retry[start : start + fallback_rows]
+        retry_starts = starts.index_select(0, rows)
+        retry_ends = ends.index_select(0, rows)
+        logits = fp8_fp4_mqa_logits(
+            (q.index_select(0, rows), None), (k, k_scale),
+            weights.index_select(0, rows), retry_starts, retry_ends, False, width,
+        )
+        selected = torch.empty((rows.numel(), 512), device=q.device, dtype=torch.int32)
+        topk_transform_ragged_v2(
+            logits, retry_ends - retry_starts, out_offsets=retry_starts, out_indices=selected,
+        )
+        indices.index_copy_(0, rows, selected)
+        del logits
+    return indices, sample_scores, counts
+
+
+__all__.append("sampled_fp4_mqa_top512")
+
+
+def flat_paged_mqa_top256_int8(query, kv_cache, weights, positions, requests, valid, table, width):
+    """Compute sorted logical Top256 over the full visible ratio-4 sequence.
+
+    kv_cache accepts (signed INT8 keys [slots,128], FP32 scales [slots]) with
+    independent row strides, or the packed signed INT8 tensor [slots,132].
+    """
+    from .flat_index import select_flat_int8
+
+    return select_flat_int8(query, kv_cache, weights, positions, requests, valid, table, width)
+
+
+__all__.append("flat_paged_mqa_top256_int8")

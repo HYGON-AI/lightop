@@ -9701,3 +9701,6 @@ class gemm_w8a8_smooth_config:
             else:
                 raise ValueError(f"Unsupported GPU CUs: {gpu_cus}")
         return w8a8_smooth_quant_config_dict
+
+# Exact full-matrix checked on gfx936/80CU and this DTK build.
+_W8A8_SMOOTH_GFX936_CACHED_ALGOS[(4096, 1280, 32768)] = 11784

@@ -21,7 +21,10 @@ torch::Tensor indexer_logits_paged_int8(
     const torch::Tensor& block_table, int64_t max_context_len,
     int64_t table_block_size = 64,
     const std::optional<torch::Tensor>& candidate_blocks = std::nullopt,
-    int64_t candidate_block_size = 8, bool clean_logits = true);
+    int64_t candidate_block_size = 8, bool clean_logits = true,
+    const std::optional<torch::Tensor>& cache_scales = std::nullopt,
+    const std::optional<torch::Tensor>& request_indices = std::nullopt,
+    const std::optional<torch::Tensor>& cand_lens = std::nullopt);
 
 torch::Tensor paged_mqa_logits(const torch::Tensor& q,
                                const torch::Tensor& fused_kv_cache,
