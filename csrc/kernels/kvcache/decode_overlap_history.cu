@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
-#include "x3_decode_history.h"
+#include "decode_overlap_history.h"
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/core/DeviceGuard.h>
@@ -86,7 +86,7 @@ __device__ void commit(const Overlap& x, int row, int col, float value, float ga
 
 // A CTA owns these 64 feature columns for every row and causal lane.
 // The block barrier snapshots every cross-request/page source before any write.
-__global__ void x3_decode_overlap_history_kernel(Overlap x) {
+__global__ void decode_overlap_history_kernel(Overlap x) {
     int row = threadIdx.z, pair = threadIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
     float value, gate;
@@ -96,19 +96,19 @@ __global__ void x3_decode_overlap_history_kernel(Overlap x) {
 }
 
 // Large batches span CTAs per request; their snapshot is ordered by the stream.
-__global__ void x3_decode_overlap_gather_kernel(Overlap x) {
+__global__ void decode_overlap_gather_kernel(Overlap x) {
     int row = blockIdx.z, pair = blockIdx.y, col = blockIdx.x * blockDim.x + threadIdx.x;
     float value, gate;
     gather(x, row, pair, col, value, gate);
 }
 
-__global__ void x3_decode_overlap_commit_kernel(Overlap x) {
+__global__ void decode_overlap_commit_kernel(Overlap x) {
     int row = blockIdx.y, col = blockIdx.x * blockDim.x + threadIdx.x;
     int src = (row * 2 + 1) * x.width + col;
     commit(x, row, col, x.out_v[src], x.out_g[src]);
 }
 
-__global__ void x3_decode_index_state_kernel(
+__global__ void decode_index_state_kernel(
     const uint16_t* projected, Index pos, Index requests, const bool* valid, Index slots,
     uint16_t* state, Index state_pos, uint16_t* tails, uint16_t* blocks, Index compact,
     bool* complete, Index starts, int64_t padding, int64_t nreq, int64_t pages, int64_t page_size) {
@@ -152,27 +152,27 @@ void check_bool(const at::Tensor& t, const at::Tensor& x, int64_t size) {
 }
 void check_cache(const at::Tensor& t, const at::Tensor& x, int lanes, int width) {
     TORCH_CHECK(t.device() == x.device() && t.scalar_type() == x.scalar_type() && t.dim() == 3 &&
-                t.size(1) == lanes && t.size(2) == width && t.is_contiguous(), "invalid X3 state layout");
+                t.size(1) == lanes && t.size(2) == width && t.is_contiguous(), "invalid decode state layout");
 }
 } // namespace
 
-std::vector<at::Tensor> x3_decode_overlap_history(
+std::vector<at::Tensor> decode_overlap_history(
     const at::Tensor& x, const at::Tensor& gates, const at::Tensor& pos, const at::Tensor& slots,
     const at::Tensor& req, const at::Tensor& prefix, const at::Tensor& valid, const at::Tensor& last,
     const at::Tensor& writes, const at::Tensor& table, const at::Tensor& state_v, const at::Tensor& state_g,
     const at::Tensor& page_v, const at::Tensor& page_g, int64_t page_size, int64_t padding) {
     TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kFloat && x.dim() == 2 && x.size(1) == 1024 &&
-                x.is_contiguous() && page_size == 256, "X3 overlap requires contiguous FP32 rows and 256-token pages");
+                x.is_contiguous() && page_size == 256, "decode overlap requires contiguous FP32 rows and 256-token pages");
     int64_t n = x.size(0);
     TORCH_CHECK(n > 0 && n <= 65535 && last.numel() > 0 && last.numel() <= n &&
                 gates.device() == x.device() && gates.scalar_type() == at::kFloat && gates.sizes() == x.sizes() &&
-                gates.is_contiguous(), "invalid X3 overlap inputs");
+                gates.is_contiguous(), "invalid decode overlap inputs");
     for (auto t : {&pos, &slots, &req, &prefix}) check_index(*t, x, n);
     check_index(last, x, last.numel()); check_bool(valid, x, n); check_bool(writes, x, n);
     for (auto t : {&state_v, &state_g, &page_v, &page_g}) check_cache(*t, x, 1, 1024);
     TORCH_CHECK(state_v.sizes() == state_g.sizes() && page_v.sizes() == page_g.sizes() &&
                 table.dim() == 2 && table.stride(1) == 1 && table.device() == x.device() &&
-                (table.scalar_type() == at::kInt || table.scalar_type() == at::kLong), "invalid X3 page table or caches");
+                (table.scalar_type() == at::kInt || table.scalar_type() == at::kLong), "invalid decode page table or caches");
     c10::DeviceGuard guard(x.device());
     auto pairs = at::empty({n, 2, 1024}, x.options()), scores = at::empty_like(pairs);
     auto mask = at::empty({n, 2}, valid.options());
@@ -183,21 +183,21 @@ std::vector<at::Tensor> x3_decode_overlap_history(
                  table.size(1), table.stride(0), padding, int(n), int(last.numel()), 1024};
     auto stream = at::cuda::getCurrentCUDAStream();
     if (n <= 8) {
-        x3_decode_overlap_history_kernel<<<16, dim3(64, 2, n), 0, stream>>>(args);
+        decode_overlap_history_kernel<<<16, dim3(64, 2, n), 0, stream>>>(args);
     } else {
-        x3_decode_overlap_gather_kernel<<<dim3(4, 2, n), 256, 0, stream>>>(args);
-        x3_decode_overlap_commit_kernel<<<dim3(4, n), 256, 0, stream>>>(args);
+        decode_overlap_gather_kernel<<<dim3(4, 2, n), 256, 0, stream>>>(args);
+        decode_overlap_commit_kernel<<<dim3(4, n), 256, 0, stream>>>(args);
     }
-    TORCH_CHECK(cudaGetLastError() == cudaSuccess, "X3 overlap launch failed");
+    TORCH_CHECK(cudaGetLastError() == cudaSuccess, "decode overlap launch failed");
     return {pairs, scores, mask};
 }
 
-std::vector<at::Tensor> x3_decode_index_state(
+std::vector<at::Tensor> decode_index_state(
     const at::Tensor& x, const at::Tensor& pos, const at::Tensor& req, const at::Tensor& valid,
     const at::Tensor& slots, const at::Tensor& keys, const at::Tensor& state_pos, const at::Tensor& tails,
     int64_t padding, int64_t page_size) {
     TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.dim() == 2 && x.size(1) == 128 &&
-                x.is_contiguous() && x.size(0) > 0 && x.size(0) <= 65535 && page_size > 0, "invalid X3 index input");
+                x.is_contiguous() && x.size(0) > 0 && x.size(0) <= 65535 && page_size > 0, "invalid decode index input");
     int64_t n = x.size(0);
     for (auto t : {&pos, &req, &slots}) check_index(*t, x, n);
     check_bool(valid, x, n); check_cache(keys, x, 3, 128); check_cache(tails, x, 3, 128);
@@ -205,12 +205,12 @@ std::vector<at::Tensor> x3_decode_index_state(
     c10::DeviceGuard guard(x.device());
     auto blocks = at::empty({n,4,128}, x.options()), compact = at::empty_like(slots);
     auto complete = at::empty_like(valid), starts = at::empty_like(pos);
-    x3_decode_index_state_kernel<<<n,128,0,at::cuda::getCurrentCUDAStream()>>>(
+    decode_index_state_kernel<<<n,128,0,at::cuda::getCurrentCUDAStream()>>>(
         static_cast<const uint16_t*>(x.data_ptr()), Index(pos), Index(req), valid.data_ptr<bool>(), Index(slots),
         static_cast<uint16_t*>(keys.data_ptr()), Index(state_pos), static_cast<uint16_t*>(tails.data_ptr()),
         static_cast<uint16_t*>(blocks.data_ptr()), Index(compact), complete.data_ptr<bool>(), Index(starts),
         padding, keys.size(0), tails.size(0), page_size);
-    TORCH_CHECK(cudaGetLastError() == cudaSuccess, "X3 index state launch failed");
+    TORCH_CHECK(cudaGetLastError() == cudaSuccess, "decode index state launch failed");
     return {blocks, compact, complete, starts};
 }
 } // namespace lightop

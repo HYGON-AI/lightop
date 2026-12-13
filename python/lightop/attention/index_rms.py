@@ -1,11 +1,11 @@
-"""RMS normalization for X3 index projections, with FP32 reduction order from PyTorch."""
+"""RMS normalization for index projections, with FP32 reduction order from PyTorch."""
 
 import torch
 from lightop import op
 
 
 def index_rms(x, eps):
-    native = getattr(op, "x3_index_rms", None)
+    native = getattr(op, "exact_rms_norm", None)
     if native is not None:
         return native(x, eps)
     values = x.float()

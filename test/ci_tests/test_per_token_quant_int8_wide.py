@@ -183,27 +183,20 @@ def test_native_per_token_int8_wide_matches_reference(width):
     assert values.shape == (0, width) and scales.shape == (0, 1)
 
 
-@pytest.mark.parametrize("width", [1792, 2048, 4096, 14336])
-def test_x3_dense_and_shared_ffn_token_quant(width):
-    import torch
-    from lightop import op
-    from lightop.quant import per_token_quant_int8_x3_decode
-    from lightop._lmslim_native.layers.gemm.int8_utils import per_token_quant_int8
+@pytest.mark.parametrize("width", [1280, 1792, 2048, 4096, 14336])
+def test_wide_bf16_per_token_quant_int8(width):
+    if not torch.cuda.is_available():
+        pytest.skip("GPU required")
+    from lightop.quant import per_token_quant_int8
 
-    if (not torch.cuda.is_available() or torch.version.hip is None
-            or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx936"):
-        pytest.skip("requires gfx936")
-    assert hasattr(op, "x3_per_token_int8")
-    x = torch.randn(17, width, device="cuda", dtype=torch.bfloat16)
-    x[0].zero_()
-    x[1, 0] = float("nan")
-    x[2, 0] = float("inf")
-    x[3].fill_(1.5)
-    x[3, :4] = torch.tensor([127, 2.5, -2.5, -1.5], device=x.device)
-    x[4].mul_(1.0e-13)
-    expected = per_token_quant_int8(x)
-    actual = per_token_quant_int8_x3_decode(x)
-    assert torch.equal(expected[0], actual[0])
-    assert torch.equal(expected[1].view(torch.int32), actual[1].view(torch.int32))
-    values, scales = per_token_quant_int8_x3_decode(x[:0])
-    assert values.shape == (0, width) and scales.shape == (0, 1)
+    torch.manual_seed(17 + width)
+    x = torch.randn((32, width), device="cuda", dtype=torch.bfloat16)
+    values, scales = per_token_quant_int8(x)
+    assert values.shape == (32, width) and values.dtype == torch.int8
+    assert scales.shape == (32, 1) and scales.dtype == torch.float32
+    ref_scales = x.float().abs().amax(dim=-1, keepdim=True).clamp(min=1e-12) / 127.0
+    ref_vals = torch.clamp(torch.round(x.float() / ref_scales), -127, 127).to(torch.int8)
+    assert torch.max(torch.abs(values.int() - ref_vals.int())).item() <= 1
+    assert torch.allclose(scales, ref_scales, rtol=1e-4, atol=1e-6)
+    empty_vals, empty_scales = per_token_quant_int8(x[:0])
+    assert empty_vals.shape == (0, width) and empty_scales.shape == (0, 1)

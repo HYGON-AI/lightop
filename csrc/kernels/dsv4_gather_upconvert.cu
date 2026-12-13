@@ -1993,7 +1993,7 @@ void check_dsv4_flat_io(
       "DSV4 flat dequant: scalar tensor pointer alignment required");
 }
 
-struct X3IndexView {
+struct SelectedIndexView {
   const void* data;
   bool wide;
 
@@ -2003,8 +2003,8 @@ struct X3IndexView {
   }
 };
 
-struct X3AttentionRows {
-  X3IndexView positions, requests, prefixes, floors, selection, table;
+struct SelectedAttentionRows {
+  SelectedIndexView positions, requests, prefixes, floors, selection, table;
   const bool* valid;
   int32_t* compact;
   uint32_t width, window, ratio, selection_width;
@@ -2055,7 +2055,7 @@ struct X3AttentionRows {
 
 // Consecutive lanes resolve consecutive selected IDs before consuming the larger KV records.
 template <uint32_t Tile, bool VectorIO, typename Offset>
-__global__ void x3_dequantize_attention_tile(const uint8_t* cache, X3AttentionRows address,
+__global__ void dequantize_selected_attention_tile(const uint8_t* cache, SelectedAttentionRows address,
     uint16_t* out, Offset capacity, Offset stride) {
   constexpr uint32_t tile = Tile;
   __shared__ int32_t sources[tile];
@@ -2300,7 +2300,7 @@ void launch_counted(
 
 }  // namespace dsv4_dequant_detail
 
-std::tuple<Tensor, Tensor> x3_dequantize_attention_rows(
+std::tuple<Tensor, Tensor> dequantize_selected_attention_rows(
     const Tensor& cache, const Tensor& positions, const Tensor& requests,
     const Tensor& prefixes, const Tensor& valid, const std::optional<Tensor>& floors,
     const std::optional<Tensor>& selection, const Tensor& table,
@@ -2310,7 +2310,7 @@ std::tuple<Tensor, Tensor> x3_dequantize_attention_rows(
   TORCH_CHECK(positions.dim() == 1 && cache.is_cuda() && cache.dim() == 2,
               "expected GPU pages and a positions vector");
   const int64_t rows = positions.size(0);
-  auto index_view = [&](const Tensor& t, int ndim) -> X3IndexView {
+  auto index_view = [&](const Tensor& t, int ndim) -> SelectedIndexView {
     TORCH_CHECK(t.device() == cache.device() && t.is_contiguous() && t.dim() == ndim &&
                 (t.scalar_type() == kInt || t.scalar_type() == kLong),
                 "expected a contiguous int32/int64 index tensor on the cache device");
@@ -2322,7 +2322,7 @@ std::tuple<Tensor, Tensor> x3_dequantize_attention_rows(
     return view;
   };
   const auto p = vector_view(positions), r = vector_view(requests), prefix = vector_view(prefixes);
-  const X3IndexView empty{nullptr, false};
+  const SelectedIndexView empty{nullptr, false};
   const auto floor = floors ? vector_view(*floors) : empty;
   const auto selected = selection ? index_view(*selection, 2) : empty;
   const auto slots = index_view(table, 2);
@@ -2332,31 +2332,31 @@ std::tuple<Tensor, Tensor> x3_dequantize_attention_rows(
               "expected a contiguous boolean mask per query row");
   const int64_t nsel = selection ? selection->size(1) : 0;
   TORCH_CHECK(window >= 0 && ring > 0 && alignment > 0 && ratio >= 0 && (!nsel || ratio > 0),
-              "invalid X3 window, ring, ratio, or alignment");
+              "invalid selected window, ring, ratio, or alignment");
   const auto columns = dsv4_flat_checked_add(window, dsv4_flat_checked_multiply(nsel, ratio));
   const auto width = dsv4_flat_checked_multiply(columns / alignment + (columns % alignment != 0), alignment);
   const auto n = dsv4_flat_checked_multiply(rows, width);
   constexpr auto int_max = std::numeric_limits<int32_t>::max();
   TORCH_CHECK(n <= int_max && width <= int_max && ratio <= int_max,
-              "X3 compact index or width exceeds int32");
+              "compact index or width exceeds int32");
   const at::cuda::OptionalCUDAGuard guard(cache.device());
   auto kv = at::empty({n, 1, kDsv4HeadDim}, cache.options().dtype(kBFloat16));
   auto compact = at::empty({rows, 1, width}, cache.options().dtype(kInt));
   check_dsv4_flat_io(cache, compact.view({n}), kv, 256, false, false);
   if (n == 0) return {kv, compact};
   const int64_t capacity = dsv4_flat_checked_multiply(cache.size(0), 256);
-  X3AttentionRows address{p, r, prefix, floor, selected, slots, valid.data_ptr<bool>(),
+  SelectedAttentionRows address{p, r, prefix, floor, selected, slots, valid.data_ptr<bool>(),
                           compact.data_ptr<int32_t>(), static_cast<uint32_t>(width),
                           static_cast<uint32_t>(window), static_cast<uint32_t>(ratio),
                           static_cast<uint32_t>(nsel), table.size(0), table.size(1),
                           ring, swa_offset, main_offset, scratch_offset, capacity, direct_ring};
   const dim3 grid((n + kRowsPerBlock - 1) / kRowsPerBlock);
   const auto stream = at::cuda::getCurrentCUDAStream();
-  auto launch_x3 = [&](auto off, auto vector_io) {
+  auto launch_selected = [&](auto off, auto vector_io) {
     using Offset = decltype(off);
     auto tile_launch = [&](auto tile) {
       constexpr uint32_t cols = decltype(tile)::value;
-      x3_dequantize_attention_tile<cols, decltype(vector_io)::value, Offset>
+      dequantize_selected_attention_tile<cols, decltype(vector_io)::value, Offset>
           <<<dim3((width + cols - 1) / cols, rows), kThreadsPerBlock, 0, stream>>>(
               cache.data_ptr<uint8_t>(), address, reinterpret_cast<uint16_t*>(kv.data_ptr()),
               static_cast<Offset>(capacity), static_cast<Offset>(cache.size(1)));
@@ -2375,11 +2375,11 @@ std::tuple<Tensor, Tensor> x3_dequantize_attention_rows(
   const bool vector_io = reinterpret_cast<uintptr_t>(cache.data_ptr()) % 32 == 0 && cache.size(1) % 32 == 0;
   if (cache.numel() <= std::numeric_limits<uint32_t>::max() &&
       kv.numel() <= std::numeric_limits<uint32_t>::max()) {
-    if (vector_io) launch_x3(uint32_t{}, std::true_type{});
-    else launch_x3(uint32_t{}, std::false_type{});
+    if (vector_io) launch_selected(uint32_t{}, std::true_type{});
+    else launch_selected(uint32_t{}, std::false_type{});
   } else {
-    if (vector_io) launch_x3(int64_t{}, std::true_type{});
-    else launch_x3(int64_t{}, std::false_type{});
+    if (vector_io) launch_selected(int64_t{}, std::true_type{});
+    else launch_selected(int64_t{}, std::false_type{});
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {kv, compact};

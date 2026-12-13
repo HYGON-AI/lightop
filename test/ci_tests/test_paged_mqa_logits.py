@@ -615,7 +615,7 @@ def test_ordered_mqa_slot_int8_rows(rows):
     assert torch.equal(before.view(torch.int32), after.view(torch.int32))
 
 @pytest.mark.parametrize("width", [1024, 1152])
-def test_x3_decode_request_table_scores(width):
+def test_decode_request_table_scores(width):
     from lightop import op
 
     if not torch.cuda.is_available() or getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0] != "gfx936":
@@ -630,7 +630,7 @@ def test_x3_decode_request_table_scores(width):
     req = torch.tensor([1, n + 1], device="cuda")
     pos = torch.tensor([width * 4 - 1, width * 3 - 1], device="cuda")
     valid = torch.tensor([True, False], device="cuda")
-    scores, lengths = op.x3_decode_paged_mqa_logits(q, packed, w, pos, req, valid, table, width)
+    scores, lengths = op.decode_request_paged_mqa_logits(q, packed, w, pos, req, valid, table, width)
     assert torch.equal(lengths, torch.tensor([width, 0], device="cuda", dtype=torch.int32))
     slots = (table[req.clamp(0, n), 3 : width * 4 : 4] // 4).int().contiguous()
     reference = op.ordered_mqa_logits_bf16(q, packed, w, lengths, width, slots, None)
@@ -638,7 +638,7 @@ def test_x3_decode_request_table_scores(width):
 
 @pytest.mark.parametrize("bs", [1, 2, 4, 5])
 @pytest.mark.parametrize("layout", ["packed", "views", "separate"])
-def test_x3_flat_int8_full_visible_graph(bs, layout, monkeypatch):
+def test_flat_int8_full_visible_graph(bs, layout, monkeypatch):
     """Compare gfx936 full-range decode to the deployed INT8 P kernel and its sorted Top256."""
     if not torch.cuda.is_available() or not torch.version.hip:
         pytest.skip("requires gfx936")
@@ -718,7 +718,7 @@ def test_x3_flat_int8_full_visible_graph(bs, layout, monkeypatch):
             assert torch.equal(chosen[row], filtered)
 
 
-def test_x3_native_paged_index_scale_and_last_row():
+def test_native_request_paged_index_scale_and_last_row():
     """Indexed MQA consumes P's per-head scaled weights exactly once."""
     if not torch.cuda.is_available() or getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0] != "gfx936":
         pytest.skip("requires gfx936")
@@ -752,7 +752,7 @@ def test_x3_native_paged_index_scale_and_last_row():
     requests = torch.tensor([0, 1, -1], device=device)
     positions = torch.tensor([width * 4 - 1, 15, 2**62], device=device)
     valid = torch.ones(3, dtype=torch.bool, device=device)
-    scores, lengths = op.x3_paged_mqa_logits_int8(
+    scores, lengths = op.request_paged_mqa_logits_int8(
         quant.view_as(q), keys, k_scale, scaled, positions, requests, valid, table, width
     )
     assert lengths.tolist() == [width, 4, 0]
@@ -765,7 +765,7 @@ def test_x3_native_paged_index_scale_and_last_row():
     assert torch.equal(scores[0].view(torch.int32), reference.view(torch.int32))
     assert scores[0, -1] == 127.0 * keys[-1, 0].float() * 2.25 * k_scale[-1]
     selected = op.adaptive_top256_logical_ids(scores, lengths, True)
-    result = op.x3_filter_paged_top256(selected, scores, lengths)
+    result = op.filter_paged_top256(selected, scores, lengths)
     live = (selected >= 0) & (selected < lengths[:, None])
     live &= scores.gather(1, selected.clamp(0, width - 1)) != -torch.inf
     expected = torch.where(live, selected, -1).sort(dim=1).values
@@ -775,7 +775,7 @@ def test_x3_native_paged_index_scale_and_last_row():
 
 
 @pytest.mark.parametrize("width,dtype", [(32, torch.float32), (128, torch.bfloat16), (4096, torch.bfloat16)])
-def test_x3_native_index_rms(width, dtype):
+def test_native_exact_rms_norm(width, dtype):
     if not torch.cuda.is_available() or getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0] != "gfx936":
         pytest.skip("requires gfx936")
     from lightop import op
@@ -785,7 +785,7 @@ def test_x3_native_index_rms(width, dtype):
     x[2].mul_(1.e-10)
     mean = x.float().square().mean(-1, keepdim=True)
     expected = (x.float() * (1.0 / (mean + 1.e-20).double().sqrt()).float()).to(dtype)
-    assert torch.equal(op.x3_index_rms(x, 1.e-20), expected)
+    assert torch.equal(op.exact_rms_norm(x, 1.e-20), expected)
 
 
 @pytest.mark.parametrize("count", [0, 1, 7, 65])
@@ -816,3 +816,54 @@ def test_gather_paged_index_rows(count, table_dtype):
     index = selected.clamp(0, rows - 1)
     reference = (keys[index].float() * scales[index, None]).masked_fill(~valid[..., None], 0)
     assert torch.equal(out, reference.bfloat16())
+
+
+def test_sparse_paged_mqa_logits_block4_separated_k():
+    if not torch.cuda.is_available():
+        pytest.skip("GPU required")
+    from lightop.attention import sparse_paged_mqa_logits
+
+    torch.manual_seed(123)
+    batch_q, num_heads, head_dim = 64, 32, 128
+    num_blocks = 128
+    cand_blocks = 32
+    page_size = 256
+    block_size = 4
+    total_tokens = num_blocks * block_size
+    num_pages = total_tokens // page_size
+    q = torch.randint(-64, 64, (batch_q, num_heads, head_dim), device="cuda", dtype=torch.int8)
+    k_int8 = torch.randint(-64, 64, (total_tokens, head_dim), device="cuda", dtype=torch.int8)
+    k_scales = torch.rand((total_tokens,), device="cuda", dtype=torch.float32) * 0.05 + 0.01
+    weights = torch.randn((batch_q, num_heads), device="cuda", dtype=torch.float32)
+    context_lens = torch.full((batch_q,), total_tokens, device="cuda", dtype=torch.int32)
+    block_table = torch.arange(total_tokens, device="cuda", dtype=torch.int32).view(1, total_tokens)
+    cand_block_ids = torch.randint(0, num_blocks, (batch_q, cand_blocks), device="cuda", dtype=torch.int32)
+    cand_lens = torch.full((batch_q,), cand_blocks * block_size, device="cuda", dtype=torch.int32)
+    cand_lens[:8] = 20
+    req_indices = torch.zeros((batch_q,), device="cuda", dtype=torch.int32)
+
+    out = sparse_paged_mqa_logits(
+        q,
+        (k_int8, k_scales),
+        weights,
+        context_lens,
+        block_table,
+        cand_blocks * block_size,
+        is_prefill=True,
+        table_block_size=1,
+        candidate_blocks=cand_block_ids,
+        candidate_block_size=block_size,
+        request_indices=req_indices,
+        cand_lens=cand_lens,
+    )
+    assert out.shape == (batch_q, cand_blocks * block_size) and out.dtype == torch.float32
+    for r in range(16):
+        valid_len = int(cand_lens[r].item())
+        blks = cand_block_ids[r].long()
+        tok_ids = (blks[:, None] * block_size + torch.arange(block_size, device="cuda")[None, :]).reshape(-1)
+        k_sel = k_int8[tok_ids].float() * k_scales[tok_ids, None]
+        dots = torch.einsum("hd,kd->hk", q[r].float(), k_sel)
+        ref = (torch.relu(dots) * weights[r, :, None]).sum(dim=0)
+        assert torch.allclose(out[r, :valid_len], ref[:valid_len], rtol=1e-3, atol=1e-3)
+        if valid_len < out.shape[1]:
+            assert torch.all(out[r, valid_len:] == float("-inf"))

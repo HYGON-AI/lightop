@@ -60,26 +60,39 @@ inline __device__ __forceinline__ int indexed_wave_uniform(int value) {
 // cache pages and optional candidate addressing. Dense waves process two
 // complete pages to amortize Q/weight setup; general/candidate waves retain
 // four tiles. Invalid tokens write -inf without reading their page.
-template<int Heads, bool Candidates, int TableBlock = 0, int StoragePage = 0, bool Clean = true, bool RowsFirst = false>
+template<int Heads, bool Candidates, int TableBlock = 0, int StoragePage = 0, bool Clean = true, bool RowsFirst = false, int CandidateBlock = 8, bool SeparatedCache = false>
 __global__ void indexer_logits_paged_int8_kernel(
     const int8_t* q, const uint8_t* cache, const float* weights,
     const int32_t* lengths, const int32_t* table, const int32_t* candidates,
     float* output, int width, int output_stride, int table_columns,
     int64_t table_stride, int64_t candidate_stride, int candidate_columns,
     int runtime_table_block, int candidate_block, int runtime_storage_page,
-    int64_t cache_pages, int64_t cache_stride) {
+    int64_t cache_pages, int64_t cache_stride,
+    const float* cache_scales = nullptr,
+    const int32_t* request_indices = nullptr,
+    const int32_t* cand_lens = nullptr) {
     const int table_block = TableBlock ? TableBlock : runtime_table_block;
     const int storage_page = StoragePage ? StoragePage : runtime_storage_page;
-    // Candidate blocks are always eight tokens (validated by the launcher).
-    // Keep general page geometries, but fold divisions for the model's pages.
-    constexpr int CandidateBlock = 8;
     constexpr int HeadTiles = Heads / 16;
-    constexpr bool DensePage = !Candidates && TableBlock == 64 && StoragePage == 64;
+    constexpr bool DensePage = !SeparatedCache && !Candidates && TableBlock == 64 && StoragePage == 64;
     constexpr bool LiveGrid = DensePage && !Clean;
     constexpr int Tiles = DensePage ? 8 : 4;
     const int row = RowsFirst ? blockIdx.x : blockIdx.y;
+    const int table_row = request_indices ? indexed_wave_uniform(request_indices[row]) : row;
     const int row_length = indexed_wave_uniform(lengths[row]);
+    const int row_cand_len = (Candidates && cand_lens) ? indexed_wave_uniform(cand_lens[row]) : width;
     const int first_block_base = int(RowsFirst ? blockIdx.y : blockIdx.x) * (4 * Tiles * 16);
+    if constexpr (Candidates) {
+        if (cand_lens && first_block_base >= row_cand_len) {
+            if constexpr (Clean) {
+                for (int offset = threadIdx.x; offset < 4 * Tiles * 16; offset += 256) {
+                    const int column = first_block_base + offset;
+                    if (column < width) output[int64_t(row) * output_stride + column] = -INFINITY;
+                }
+            }
+            return;
+        }
+    }
     // Graph replay keeps the maximum-context output shape. Entirely padded
     // CTAs only fill the promised -inf output: no Q/K loads or matrix work.
     // Candidate columns are indirect and cannot use this logical-length test.
@@ -171,27 +184,38 @@ __global__ void indexer_logits_paged_int8_kernel(
             load_offset = page_tile * 16 + load_token;
         } else {
         int64_t logical = column;
-        valid = column < width;
+        valid = column < width && (!Candidates || !cand_lens || column < row_cand_len);
         if constexpr (Candidates) {
             const int block = column / CandidateBlock;
             const int32_t selected = valid && block < candidate_columns ? candidates[int64_t(row) * candidate_stride + block] : -1;
             logical = int64_t(selected) * CandidateBlock + column % CandidateBlock;
             valid = valid && selected >= 0;
         }
-        valid = valid && logical >= 0 && logical < row_length && logical / table_block < table_columns;
-        const int32_t physical = valid ? table[int64_t(row) * table_stride + logical / table_block] : -1;
-        const int64_t slot = int64_t(physical) * table_block + logical % table_block;
-        valid = valid && physical >= 0 && slot >= 0 && slot < cache_pages * storage_page;
-        const uint8_t* page = valid ? cache + slot / storage_page * cache_stride : cache;
-        const int offset = valid ? slot % storage_page : 0;
-        scale = valid ? reinterpret_cast<const float*>(page + storage_page * 128)[offset] : 0.f;
-        // The first 16 lanes hold one address per token. Broadcast it to the
-        // four adjacent loading lanes; MMAC retains its token-major mapping.
-        const uint64_t load_slot = uint64_t(__shfl(uint32_t(slot), load_token, 64)) |
-            (uint64_t(__shfl(uint32_t(uint64_t(slot) >> 32), load_token, 64)) << 32);
-        load_valid = __shfl(int(valid), load_token, 64) != 0;
-        load_page = load_valid ? cache + load_slot / storage_page * cache_stride : cache;
-        load_offset = load_valid ? load_slot % storage_page : 0;
+        if constexpr (SeparatedCache) {
+            valid = valid && logical >= 0 && logical < row_length && logical < table_columns;
+            const int32_t physical = valid ? table[int64_t(table_row) * table_stride + logical] : -1;
+            valid = valid && physical >= 0 && int64_t(physical) < cache_pages;
+            scale = valid ? cache_scales[physical] : 0.f;
+            const int64_t load_slot = int64_t(__shfl(physical, load_token, 64));
+            load_valid = __shfl(int(valid), load_token, 64) != 0;
+            load_page = load_valid ? cache + load_slot * 128 : cache;
+            load_offset = 0;
+        } else {
+            valid = valid && logical >= 0 && logical < row_length && logical / table_block < table_columns;
+            const int32_t physical = valid ? table[int64_t(table_row) * table_stride + logical / table_block] : -1;
+            const int64_t slot = int64_t(physical) * table_block + logical % table_block;
+            valid = valid && physical >= 0 && slot >= 0 && slot < cache_pages * storage_page;
+            const uint8_t* page = valid ? cache + slot / storage_page * cache_stride : cache;
+            const int offset = valid ? slot % storage_page : 0;
+            scale = valid ? reinterpret_cast<const float*>(page + storage_page * 128)[offset] : 0.f;
+            // The first 16 lanes hold one address per token. Broadcast it to the
+            // four adjacent loading lanes; MMAC retains its token-major mapping.
+            const uint64_t load_slot = uint64_t(__shfl(uint32_t(slot), load_token, 64)) |
+                (uint64_t(__shfl(uint32_t(uint64_t(slot) >> 32), load_token, 64)) << 32);
+            load_valid = __shfl(int(valid), load_token, 64) != 0;
+            load_page = load_valid ? cache + load_slot / storage_page * cache_stride : cache;
+            load_offset = load_valid ? load_slot % storage_page : 0;
+        }
         }
         #pragma unroll
         for (int half = 0; half < 2; ++half) {

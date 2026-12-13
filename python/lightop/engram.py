@@ -44,7 +44,7 @@ for _name in ("engram_gated_residual", "engram_gated_residual_combine", "engram_
 
 if "engram_gated_residual_combine" not in globals():
     try:
-        from ._x3_engram_mhc import engram_gated_residual_combine
+        from ._engram_mhc import engram_gated_residual_combine
     except ImportError:
         pass
     else:

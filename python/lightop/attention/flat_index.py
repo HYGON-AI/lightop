@@ -1,4 +1,4 @@
-"""Single-stage INT8 MQA scoring for X3's interleaved compressed index cache."""
+"""Single-stage INT8 MQA scoring for interleaved compressed index cache."""
 import functools
 
 import torch
@@ -9,7 +9,7 @@ from lightop import op
 def _check_device(device):
     if (device.type != "cuda" or not torch.version.hip
             or torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] != "gfx936"):
-        raise RuntimeError("X3 flat INT8 decode requires a gfx936 HIP device")
+        raise RuntimeError("flat INT8 decode requires a gfx936 HIP device")
 
 
 def _compat_scores(query, keys, scales, gates, positions, requests, valid, table, width):
@@ -66,8 +66,8 @@ def direct_scores(query, cache, weights, positions, requests, valid, table, widt
             or any(x.shape != (bs,) or not x.is_contiguous() for x in (positions, requests, valid))):
         raise ValueError("expected contiguous per-query positions, request IDs and validity")
     if any(x.device != query.device for x in (key_rows, scales, weights, positions, requests, valid, table)):
-        raise ValueError("all X3 index operands must share one device")
-    native = getattr(op, "x3_paged_mqa_logits_int8", None)
+        raise ValueError("all flat index operands must share one device")
+    native = getattr(op, "request_paged_mqa_logits_int8", None)
     if native is None:
         return _compat_scores(query, key_rows, scales, weights, positions, requests, valid, table, width)
     return native(query, key_rows, scales, weights, positions, requests, valid, table, width)
@@ -77,10 +77,10 @@ def select_flat_int8(query, cache, weights, positions, requests, valid, table, w
     """Rank every visible physical row with signed integer dot products and return sorted logical IDs."""
     select = getattr(op, "adaptive_top256_logical_ids", None)
     if select is None:
-        raise RuntimeError("X3 flat INT8 decode requires LightOp adaptive_top256_logical_ids")
+        raise RuntimeError("flat INT8 decode requires LightOp adaptive_top256_logical_ids")
     scores, lengths = direct_scores(query, cache, weights, positions, requests, valid, table, width)
     ids = select(scores, lengths, True)
-    compact = getattr(op, "x3_filter_paged_top256", None)
+    compact = getattr(op, "filter_paged_top256", None)
     if compact is not None:
         return compact(ids, scores, lengths)
     within = (ids >= 0) & (ids < lengths[:, None])

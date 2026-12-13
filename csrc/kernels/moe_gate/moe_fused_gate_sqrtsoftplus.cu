@@ -383,7 +383,9 @@ std::vector<torch::Tensor> moe_fused_gate_sqrtsoftplus_v41_hcu(
 #ifdef USE_ROCM
 static std::vector<torch::Tensor> route_sqrtsoftplus_512(
     torch::Tensor& input, torch::Tensor& bias, bool renormalize, double scaling_factor,
-    bool apply_scale, torch::optional<torch::Tensor> valid, bool int32_ids);
+    bool apply_scale, torch::optional<torch::Tensor> valid, bool int32_ids,
+    torch::optional<torch::Tensor> logical_to_physical_map = torch::nullopt,
+    int64_t padding_id = 0);
 #endif
 
 std::vector<torch::Tensor> moe_fused_gate_sqrtsoftplus_v41_hcu_fused(
@@ -395,14 +397,16 @@ std::vector<torch::Tensor> moe_fused_gate_sqrtsoftplus_v41_hcu_fused(
     double routed_scaling_factor,
     bool apply_routed_scaling_factor_on_output,
     torch::optional<torch::Tensor> num_token_non_padded,
-    bool int32_ids) {
+    bool int32_ids,
+    torch::optional<torch::Tensor> logical_to_physical_map,
+    int64_t padding_id) {
 #ifdef USE_ROCM
   if (input.dim() == 2 && input.size(1) == 512) {
     TORCH_CHECK(topk == 6 && num_fused_shared_experts == 0,
                 "512-expert routing supports topk=6 with no fused shared experts");
     return route_sqrtsoftplus_512(input, bias, renormalize, routed_scaling_factor,
                                  apply_routed_scaling_factor_on_output, num_token_non_padded,
-                                 int32_ids);
+                                 int32_ids, logical_to_physical_map, padding_id);
   }
 #endif
   TORCH_CHECK(!int32_ids, "int32_ids is supported only for 512-expert routing");
@@ -447,11 +451,11 @@ std::vector<torch::Tensor> moe_fused_gate_sqrtsoftplus_v41_hcu_deepep(
 #undef LIGHTOP_SHFL_XOR_WIDTH
 #undef LIGHTOP_SHFL_BCAST_WIDTH
 
-// X3 scores experts with sqrt(softplus(logit)). Bias only changes their order.
+// Score experts with exact sqrt(softplus(logit)). Bias only changes their order.
 // The split ln(2) and the two partial sums reproduce its FP32 Triton results.
 #if defined(USE_ROCM)
 namespace {
-__device__ __forceinline__ float x3_gate_score(float x) {
+__device__ __forceinline__ float sqrtsoftplus_exact_score(float x) {
   const float t = -fabsf(x) * 0x1.715476p+0f;
   const bool tiny = t < -126.0f;
   const float z = __builtin_amdgcn_exp2f(t + (tiny ? 64.0f : 0.0f))
@@ -466,10 +470,11 @@ __device__ __forceinline__ float x3_gate_score(float x) {
   return __builtin_amdgcn_sqrtf(fmaxf(x, 0.0f) + correction);
 }
 
-template <typename Count, typename Id>
-__global__ __launch_bounds__(512) void x3_moe_fused_gate_sqrtsoftplus_top6(
-    const float* input, const float* bias, float* weights, Id* ids,
-    const Count* valid, bool normalize, float scale) {
+template <typename InT, typename Count, typename Id, typename MapT>
+__global__ __launch_bounds__(512) void moe_fused_gate_sqrtsoftplus_512_top6_kernel(
+    const InT* input, const float* bias, float* weights, Id* ids,
+    const Count* valid, const MapT* l2p_map, int64_t padding_id,
+    bool normalize, float scale) {
   const int expert = threadIdx.x;
   const int row = blockIdx.x;
   const int lane = expert % 64;
@@ -477,11 +482,12 @@ __global__ __launch_bounds__(512) void x3_moe_fused_gate_sqrtsoftplus_top6(
   if (valid && row >= *valid) {
     if (expert < 6) {
       weights[row * 6 + expert] = 0.0f;
-      ids[row * 6 + expert] = 0;
+      ids[row * 6 + expert] = static_cast<Id>(padding_id);
     }
     return;
   }
-  const float score = x3_gate_score(input[row * 512 + expert]);
+  const float x_val = static_cast<float>(input[row * 512 + expert]);
+  const float score = sqrtsoftplus_exact_score(x_val);
   float choice = score + bias[expert];
   if (choice != choice) choice = -1e30f;
   if (choice == 0.0f) choice = 0.0f;  // Both signs of zero tie on the lower ID.
@@ -506,7 +512,7 @@ __global__ __launch_bounds__(512) void x3_moe_fused_gate_sqrtsoftplus_top6(
   if (lane < 6) {
     const float sum = (((w0 + w1) + w2) + w3) + (w4 + w5);
     weights[row * 6 + lane] = w / (normalize && sum > 0.0f ? sum : 1.0f) * scale;
-    ids[row * 6 + lane] = winner;
+    ids[row * 6 + lane] = l2p_map ? static_cast<Id>(l2p_map[winner]) : static_cast<Id>(winner);
   }
 }
 }  // namespace
@@ -514,56 +520,78 @@ __global__ __launch_bounds__(512) void x3_moe_fused_gate_sqrtsoftplus_top6(
 static std::vector<torch::Tensor> route_sqrtsoftplus_512(
     torch::Tensor& input, torch::Tensor& bias, bool renormalize,
     double routed_scaling_factor, bool apply_scale, torch::optional<torch::Tensor> valid,
-    bool int32_ids) {
+    bool int32_ids, torch::optional<torch::Tensor> logical_to_physical_map,
+    int64_t padding_id) {
   TORCH_CHECK(input.is_cuda() && input.device() == bias.device() && input.dim() == 2 &&
-              input.size(1) == 512 && input.scalar_type() == at::kFloat && input.is_contiguous(),
-              "X3 routing expects contiguous FP32 logits shaped [tokens, 512] on HCU");
+              input.size(1) == 512 &&
+              (input.scalar_type() == at::kFloat || input.scalar_type() == at::kBFloat16) &&
+              input.is_contiguous(),
+              "512-expert sqrtsoftplus top-6 routing expects contiguous FP32/BF16 logits shaped [tokens, 512] on HCU");
   TORCH_CHECK(bias.dim() == 1 && bias.size(0) == 512 && bias.scalar_type() == at::kFloat &&
-              bias.is_contiguous(), "X3 routing expects 512 contiguous FP32 bias values");
+              bias.is_contiguous(), "512-expert sqrtsoftplus top-6 routing expects 512 contiguous FP32 bias values");
   if (valid) {
     TORCH_CHECK(valid->device() == input.device() && valid->numel() == 1 &&
                 (valid->scalar_type() == at::kInt || valid->scalar_type() == at::kLong),
                 "expected one device-local int32/int64 padding count");
+  }
+  if (logical_to_physical_map) {
+    TORCH_CHECK(logical_to_physical_map->device() == input.device() &&
+                logical_to_physical_map->dim() == 1 &&
+                logical_to_physical_map->size(0) >= 512 &&
+                logical_to_physical_map->is_contiguous() &&
+                (logical_to_physical_map->scalar_type() == at::kInt ||
+                 logical_to_physical_map->scalar_type() == at::kLong),
+                "logical_to_physical_map must be contiguous int32/int64 [>=512]");
   }
   const c10::cuda::CUDAGuard guard(input.device());
   static thread_local int checked_device = -1;
   if (checked_device != input.get_device()) {
     const auto* props = at::cuda::getDeviceProperties(input.get_device());
     TORCH_CHECK(std::string(props->gcnArchName).substr(0, 6) == "gfx936" && props->warpSize == 64,
-                "X3 routing requires gfx936 wave64");
+                "512-expert sqrtsoftplus top-6 routing requires gfx936 wave64");
     checked_device = input.get_device();
   }
   const auto rows = input.size(0);
   TORCH_CHECK(rows <= std::numeric_limits<int>::max() / 512, "too many tokens for 512-expert routing");
-  auto weights = torch::empty({rows, 6}, input.options());
+  auto weights = torch::empty({rows, 6}, input.options().dtype(at::kFloat));
   auto ids = torch::empty({rows, 6}, input.options().dtype(int32_ids ? at::kInt : at::kLong));
   if (rows == 0) return {weights, ids};
   const auto stream = at::cuda::getCurrentCUDAStream();
   const float scale = apply_scale ? static_cast<float>(routed_scaling_factor) : 1.0f;
-  const auto launch = [&](auto* out, const auto* count) {
-    x3_moe_fused_gate_sqrtsoftplus_top6<<<rows, 512, 0, stream>>>(
-        input.data_ptr<float>(), bias.data_ptr<float>(), weights.data_ptr<float>(), out, count,
-        renormalize, scale);
+
+  const auto launch_map = [&](auto* in_ptr, auto* out_ptr, const auto* count_ptr) {
+    if (logical_to_physical_map && logical_to_physical_map->scalar_type() == at::kLong) {
+      moe_fused_gate_sqrtsoftplus_512_top6_kernel<<<rows, 512, 0, stream>>>(
+          in_ptr, bias.data_ptr<float>(), weights.data_ptr<float>(), out_ptr,
+          count_ptr, logical_to_physical_map->data_ptr<int64_t>(), padding_id,
+          renormalize, scale);
+    } else {
+      const int32_t* map32 = logical_to_physical_map ? logical_to_physical_map->data_ptr<int32_t>() : nullptr;
+      moe_fused_gate_sqrtsoftplus_512_top6_kernel<<<rows, 512, 0, stream>>>(
+          in_ptr, bias.data_ptr<float>(), weights.data_ptr<float>(), out_ptr,
+          count_ptr, map32, padding_id, renormalize, scale);
+    }
   };
-  const auto launch_ids = [&](const auto* count) {
-    if (int32_ids) launch(ids.data_ptr<int32_t>(), count);
-    else launch(ids.data_ptr<int64_t>(), count);
+  const auto launch_ids = [&](auto* in_ptr, const auto* count_ptr) {
+    if (int32_ids) launch_map(in_ptr, ids.data_ptr<int32_t>(), count_ptr);
+    else launch_map(in_ptr, ids.data_ptr<int64_t>(), count_ptr);
+  };
+  const auto launch_in = [&](const auto* count_ptr) {
+    if (input.scalar_type() == at::kBFloat16) {
+      launch_ids(input.data_ptr<c10::BFloat16>(), count_ptr);
+    } else {
+      launch_ids(input.data_ptr<float>(), count_ptr);
+    }
   };
   if (valid && valid->scalar_type() == at::kLong) {
-    launch_ids(valid->data_ptr<int64_t>());
+    launch_in(valid->data_ptr<int64_t>());
   } else {
-    launch_ids(valid ? valid->data_ptr<int32_t>() : nullptr);
+    launch_in(valid ? valid->data_ptr<int32_t>() : nullptr);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {weights, ids};
 }
 
-std::vector<torch::Tensor> moe_fused_gate_sqrtsoftplus_x3_hcu(
-    torch::Tensor& input, torch::Tensor& bias, bool renormalize,
-    double routed_scaling_factor, bool apply_scale, torch::optional<torch::Tensor> valid) {
-  return route_sqrtsoftplus_512(input, bias, renormalize, routed_scaling_factor,
-                               apply_scale, valid, /*int32_ids=*/true);
-}
 #endif
 
 }  // namespace native

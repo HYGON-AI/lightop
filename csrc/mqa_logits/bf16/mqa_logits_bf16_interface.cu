@@ -456,7 +456,7 @@ torch::Tensor ordered_mqa_logits(
 #endif
     return out;
 }
-std::vector<torch::Tensor> x3_decode_paged_mqa_logits(
+std::vector<torch::Tensor> decode_request_paged_mqa_logits(
     const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& weights,
     const torch::Tensor& positions, const torch::Tensor& requests, const torch::Tensor& valid,
     const torch::Tensor& table, int64_t width) {
@@ -464,7 +464,7 @@ std::vector<torch::Tensor> x3_decode_paged_mqa_logits(
     TORCH_CHECK(q.is_cuda() && q.scalar_type() == at::kBFloat16 && q.dim() == 3 &&
                 q.size(1) == 32 && q.size(2) == 128 && q.is_contiguous() &&
                 reinterpret_cast<uintptr_t>(q.data_ptr()) % 8 == 0 && rows >= 1 && rows <= 4,
-                "X3 paged MQA requires contiguous, aligned BF16 Q [1..4,32,128]");
+                "request paged MQA requires contiguous, aligned BF16 Q [1..4,32,128]");
     check_tensor(k, q, at::kChar, "k");
     check_tensor(weights, q, at::kFloat, "weights");
     check_tensor(valid, q, at::kBool, "valid");
@@ -483,7 +483,7 @@ std::vector<torch::Tensor> x3_decode_paged_mqa_logits(
                 "invalid request table or logical width");
     const c10::cuda::CUDAGuard guard(q.device());
     TORCH_CHECK(std::string(at::cuda::getDeviceProperties(q.get_device())->gcnArchName).substr(0, 6) == "gfx936",
-                "X3 paged MQA requires gfx936");
+                "request paged MQA requires gfx936");
     auto scores = torch::empty({rows, width}, q.options().dtype(at::kFloat));
     auto lengths = torch::empty({rows}, q.options().dtype(at::kInt));
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__)

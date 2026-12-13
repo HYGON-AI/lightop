@@ -12,7 +12,7 @@ from ..reshape_and_cache_cuda import reshape_and_cache_cuda
 from .dequantize_k_cache_paged import (
     dequantize_k_cache_paged_hcu_counted,
     dsv4_dequantize_k_cache_paged_out,
-    x3_dequantize_attention_rows,
+    dequantize_selected_attention_rows,
 )
 from .topk_workspace import (
     prefill_gather_physical_kv,
@@ -38,7 +38,7 @@ __all__ = [
     "dsv4_pack_sparse_topk_workspace",
     "dsv4_dequantize_sparse_topk_out",
     "dsv4_dequantize_k_cache_paged_out",
-    "x3_dequantize_attention_rows",
+    "dequantize_selected_attention_rows",
     "dequantize_k_cache_paged_hcu_counted",
     "hcu_alloc_extend_kernel",
     "hcu_alloc_decode_kernel",

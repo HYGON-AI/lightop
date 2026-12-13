@@ -46,21 +46,47 @@ torch::Tensor indexer_logits_paged_int8(
     const torch::Tensor& weights, const torch::Tensor& context_lens,
     const torch::Tensor& block_table, int64_t max_context_len,
     int64_t table_block_size, const std::optional<torch::Tensor>& candidate_blocks,
-    int64_t candidate_block_size, bool clean_logits) {
+    int64_t candidate_block_size, bool clean_logits,
+    const std::optional<torch::Tensor>& cache_scales,
+    const std::optional<torch::Tensor>& request_indices,
+    const std::optional<torch::Tensor>& cand_lens) {
     TORCH_CHECK(q.is_cuda() && q.scalar_type() == at::kChar && q.dim() == 4 &&
                 q.size(1) == 1 && q.size(3) == 128 && q.is_contiguous(),
                 "Q must be contiguous HIP INT8 [rows,1,heads,128]");
     const int64_t rows = q.size(0), heads = q.size(2);
     TORCH_CHECK((heads == 16 || heads == 32 || heads == 64) && rows <= 65535,
                 "supported heads=16/32/64, rows<=65535");
-    TORCH_CHECK(cache.device() == q.device() && cache.dim() == 4 &&
-                cache.size(2) == 1 && cache.size(3) == 132 && cache.is_contiguous() &&
-                (cache.scalar_type() == at::kChar || cache.scalar_type() == at::kByte),
-                "K must be page-planar INT8+FP32 scales [pages,page_size,1,132]");
-    TORCH_CHECK(cache.size(1) > 0 && cache.size(1) % 8 == 0,
-                "cache page size must be a positive multiple of eight");
-    // The kernel stages Q and K with 16-byte vector loads. Contiguity alone
-    // does not guarantee alignment for a view with a nonzero storage offset.
+    const bool separated_cache = cache_scales.has_value();
+    int64_t cache_pages = 0;
+    int64_t storage_page = 1;
+    int64_t cache_stride = 128;
+    if (separated_cache) {
+        TORCH_CHECK(cache.device() == q.device() && cache.dim() == 2 &&
+                    cache.size(1) == 128 && cache.is_contiguous() &&
+                    (cache.scalar_type() == at::kChar || cache.scalar_type() == at::kByte),
+                    "separated K cache must be contiguous INT8 [N,128]");
+        TORCH_CHECK(cache_scales->device() == q.device() && cache_scales->scalar_type() == at::kFloat &&
+                    cache_scales->dim() == 1 && cache_scales->size(0) == cache.size(0) &&
+                    cache_scales->is_contiguous(),
+                    "separated cache_scales must be contiguous FP32 [N]");
+        TORCH_CHECK(table_block_size == 1, "separated K cache requires table_block_size == 1");
+        cache_pages = cache.size(0);
+        storage_page = 1;
+        cache_stride = 128;
+    } else {
+        TORCH_CHECK(cache.device() == q.device() && cache.dim() == 4 &&
+                    cache.size(2) == 1 && cache.size(3) == 132 && cache.is_contiguous() &&
+                    (cache.scalar_type() == at::kChar || cache.scalar_type() == at::kByte),
+                    "K must be page-planar INT8+FP32 scales [pages,page_size,1,132]");
+        TORCH_CHECK(cache.size(1) > 0 && cache.size(1) % 8 == 0,
+                    "cache page size must be a positive multiple of eight");
+        TORCH_CHECK(table_block_size > 0 && table_block_size <= INT_MAX && table_block_size % 8 == 0 &&
+                    cache.size(1) <= INT_MAX / 132,
+                    "unsupported page or table block size");
+        cache_pages = cache.size(0);
+        storage_page = cache.size(1);
+        cache_stride = cache.size(1) * 132;
+    }
     TORCH_CHECK(reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0 &&
                 reinterpret_cast<uintptr_t>(cache.data_ptr()) % 16 == 0,
                 "indexed INT8 MQA requires 16-byte aligned Q and cache");
@@ -69,18 +95,32 @@ torch::Tensor indexer_logits_paged_int8(
                 "weights must be contiguous FP32 [rows,heads] including Q scales");
     TORCH_CHECK(context_lens.device() == q.device() && context_lens.scalar_type() == at::kInt &&
                 context_lens.numel() == rows && context_lens.is_contiguous(), "invalid lengths");
-    TORCH_CHECK(block_table.device() == q.device() && block_table.scalar_type() == at::kInt &&
-                block_table.dim() == 2 && block_table.size(0) == rows && block_table.stride(1) == 1,
-                "block table must be int32 [rows,pages] with contiguous columns");
-    TORCH_CHECK(table_block_size > 0 && table_block_size <= INT_MAX && table_block_size % 8 == 0 &&
-                cache.size(1) <= INT_MAX / 132 && block_table.size(1) <= INT_MAX && max_context_len >= 0 &&
+    if (request_indices) {
+        TORCH_CHECK(request_indices->device() == q.device() && request_indices->scalar_type() == at::kInt &&
+                    request_indices->numel() == rows && request_indices->is_contiguous(),
+                    "request_indices must be contiguous int32 [rows]");
+        TORCH_CHECK(block_table.device() == q.device() && block_table.scalar_type() == at::kInt &&
+                    block_table.dim() == 2 && block_table.stride(1) == 1,
+                    "block table must be int32 [num_reqs,pages] with contiguous columns");
+    } else {
+        TORCH_CHECK(block_table.device() == q.device() && block_table.scalar_type() == at::kInt &&
+                    block_table.dim() == 2 && block_table.size(0) == rows && block_table.stride(1) == 1,
+                    "block table must be int32 [rows,pages] with contiguous columns");
+    }
+    TORCH_CHECK(block_table.size(1) <= INT_MAX && max_context_len >= 0 &&
                 max_context_len <= INT_MAX - 512 && rows * heads * 128 <= INT_MAX,
                 "unsupported shape or block size");
     if (candidate_blocks) {
         TORCH_CHECK(candidate_blocks->device() == q.device() && candidate_blocks->scalar_type() == at::kInt &&
                     candidate_blocks->dim() == 2 && candidate_blocks->size(0) == rows && candidate_blocks->stride(1) == 1 &&
-                    candidate_block_size == 8 && max_context_len == candidate_blocks->size(1) * candidate_block_size,
-                    "candidate blocks must be int32 [rows,M], width=M*8");
+                    (candidate_block_size == 8 || candidate_block_size == 4) &&
+                    max_context_len == candidate_blocks->size(1) * candidate_block_size,
+                    "candidate blocks must be int32 [rows,M], candidate_block_size in {4,8}, width=M*block");
+    }
+    if (cand_lens) {
+        TORCH_CHECK(cand_lens->device() == q.device() && cand_lens->scalar_type() == at::kInt &&
+                    cand_lens->numel() == rows && cand_lens->is_contiguous(),
+                    "cand_lens must be contiguous int32 [rows]");
     }
     const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(q.device());
     const auto& device_properties = *at::cuda::getDeviceProperties(q.get_device());
@@ -91,62 +131,73 @@ torch::Tensor indexer_logits_paged_int8(
     auto output = torch::empty({rows, stride}, weights.options());
     if (!rows || !max_context_len) return output.slice(1, 0, max_context_len);
 
-    const auto launch = [&](auto head_tag, auto candidate_tag, auto table_tag, auto storage_tag, auto clean_tag) {
+    const float* scales_ptr = separated_cache ? cache_scales->data_ptr<float>() : nullptr;
+    const int32_t* req_idx_ptr = request_indices ? request_indices->data_ptr<int32_t>() : nullptr;
+    const int32_t* cand_len_ptr = cand_lens ? cand_lens->data_ptr<int32_t>() : nullptr;
+
+    const auto launch = [&](auto head_tag, auto candidate_tag, auto table_tag, auto storage_tag, auto clean_tag, auto cblock_tag, auto sep_tag) {
         constexpr int H = decltype(head_tag)::value;
         constexpr bool C = decltype(candidate_tag)::value;
         constexpr int T = decltype(table_tag)::value;
         constexpr int S = decltype(storage_tag)::value;
         constexpr bool Clean = decltype(clean_tag)::value;
-        // Match the kernel: dense waves reuse Q across two 64-token pages.
-        constexpr int Columns = !C && T == 64 && S == 64 ? 512 : 256;
+        constexpr int CB = decltype(cblock_tag)::value;
+        constexpr bool Sep = decltype(sep_tag)::value;
+        constexpr int Columns = !Sep && !C && T == 64 && S == 64 ? 512 : 256;
         int64_t blocks = (max_context_len + Columns - 1) / Columns;
-        if constexpr (!Clean && !C && T == 64 && S == 64) {
-            const int64_t cus = device_properties.multiProcessorCount;
-            // Enough independent CTAs for small batches, bounded per-row
-            // splits for larger batches. Lengths stay entirely on device.
-            blocks = std::min(blocks, std::max<int64_t>(32, (4 * cus + rows - 1) / rows));
+        if constexpr (!Sep && !Clean && !C && T == 64 && S == 64) {
+            const int64_t ctas_per_cu = device_properties.multiProcessorCount ? std::max<int64_t>(1, 4) : 1;
+            const int64_t target_blocks = std::max<int64_t>(1, (int64_t(device_properties.multiProcessorCount) * ctas_per_cu + rows - 1) / rows);
+            blocks = std::min(blocks, target_blocks);
         }
-        const dim3 grid(blocks, rows);
-        if constexpr (H == 32 && !C && T == 64 && S == 64 && !Clean) {
-            // Adjacent Verify rows share K in cache without changing arithmetic
-            // or addressing. Keep short, independent-query Draft batches on
-            // the original traversal: interleaving those rows can lose locality.
-            // This traversal was tuned for gfx936 with 80 CUs.
-            if (rows >= 24 && architecture == "gfx936" &&
-                device_properties.multiProcessorCount == 80) {
-                const dim3 rows_first_grid(rows, blocks);
-                indexer_logits_paged_int8_kernel<H, C, T, S, Clean, true><<<rows_first_grid, 256, 0, at::hip::getCurrentHIPStream()>>>(
-                    q.data_ptr<int8_t>(), reinterpret_cast<const uint8_t*>(cache.data_ptr()), weights.data_ptr<float>(),
-                    context_lens.data_ptr<int32_t>(), block_table.data_ptr<int32_t>(), nullptr, output.data_ptr<float>(),
-                    max_context_len, stride, block_table.size(1), block_table.stride(0), 0, 0,
-                    table_block_size, candidate_block_size, cache.size(1), cache.size(0), cache.stride(0));
-                return;
-            }
-        }
-        indexer_logits_paged_int8_kernel<H, C, T, S, Clean><<<grid, 256, 0, at::hip::getCurrentHIPStream()>>>(
-            q.data_ptr<int8_t>(), reinterpret_cast<const uint8_t*>(cache.data_ptr()), weights.data_ptr<float>(),
-            context_lens.data_ptr<int32_t>(), block_table.data_ptr<int32_t>(),
-            candidate_blocks ? candidate_blocks->data_ptr<int32_t>() : nullptr, output.data_ptr<float>(),
-            max_context_len, stride, block_table.size(1), block_table.stride(0),
-            candidate_blocks ? candidate_blocks->stride(0) : 0, candidate_blocks ? candidate_blocks->size(1) : 0,
-            table_block_size, candidate_block_size, cache.size(1), cache.size(0), cache.stride(0));
+        const bool rows_first = rows > 65535 || (!C && !Sep && blocks > 65535);
+        TORCH_CHECK(blocks <= 65535, "indexed INT8 MQA grid exceeded");
+        const dim3 grid(static_cast<unsigned>(rows_first ? rows : blocks),
+                        static_cast<unsigned>(rows_first ? blocks : rows));
+        const auto stream = at::hip::getCurrentHIPStream().stream();
+        const auto run = [&](auto rf_tag) {
+            indexer_logits_paged_int8_kernel<H, C, T, S, Clean, decltype(rf_tag)::value, CB, Sep><<<grid, 256, 0, stream>>>(
+                q.data_ptr<int8_t>(), reinterpret_cast<const uint8_t*>(cache.data_ptr()),
+                weights.data_ptr<float>(), context_lens.data_ptr<int32_t>(),
+                block_table.data_ptr<int32_t>(),
+                C ? candidate_blocks->data_ptr<int32_t>() : nullptr,
+                output.data_ptr<float>(), static_cast<int>(max_context_len), static_cast<int>(stride),
+                static_cast<int>(block_table.size(1)), block_table.stride(0),
+                C ? candidate_blocks->stride(0) : 0, C ? static_cast<int>(candidate_blocks->size(1)) : 0,
+                static_cast<int>(table_block_size), static_cast<int>(candidate_block_size),
+                static_cast<int>(storage_page), cache_pages, cache_stride,
+                scales_ptr, req_idx_ptr, cand_len_ptr);
+        };
+        if (rows_first) run(std::true_type{});
+        else run(std::false_type{});
     };
+
     const auto dispatch_pages = [&](auto h, auto c) {
+        if (separated_cache) {
+            auto run_sep = [&](auto cb) {
+                if (clean_logits)
+                    launch(h, c, std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{}, std::true_type{}, cb, std::true_type{});
+                else
+                    launch(h, c, std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{}, std::false_type{}, cb, std::true_type{});
+            };
+            if (candidate_block_size == 4) run_sep(std::integral_constant<int, 4>{});
+            else run_sep(std::integral_constant<int, 8>{});
+            return;
+        }
         if (cache.size(1) == 64 && table_block_size == 64) {
-            if constexpr (!decltype(c)::value) {
-                if (!clean_logits) {
-                    launch(h, c, std::integral_constant<int, 64>{}, std::integral_constant<int, 64>{}, std::false_type{});
-                    return;
-                }
-            }
-            launch(h, c, std::integral_constant<int, 64>{}, std::integral_constant<int, 64>{}, std::true_type{});
-        } else if (cache.size(1) == 64 && table_block_size == 8)
-            launch(h, c, std::integral_constant<int, 8>{}, std::integral_constant<int, 64>{}, std::true_type{});
-        else
-            launch(h, c, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, std::true_type{});
+            if (!decltype(c)::value && !clean_logits)
+                launch(h, c, std::integral_constant<int, 64>{}, std::integral_constant<int, 64>{}, std::false_type{}, std::integral_constant<int, 8>{}, std::false_type{});
+            else
+                launch(h, c, std::integral_constant<int, 64>{}, std::integral_constant<int, 64>{}, std::true_type{}, std::integral_constant<int, 8>{}, std::false_type{});
+        } else if (cache.size(1) == 64 && table_block_size == 8) {
+            launch(h, c, std::integral_constant<int, 8>{}, std::integral_constant<int, 64>{}, std::true_type{}, std::integral_constant<int, 8>{}, std::false_type{});
+        } else {
+            launch(h, c, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, std::true_type{}, std::integral_constant<int, 8>{}, std::false_type{});
+        }
     };
     const auto dispatch = [&](auto h) {
-        if (candidate_blocks) dispatch_pages(h, std::true_type{}); else dispatch_pages(h, std::false_type{});
+        if (candidate_blocks) dispatch_pages(h, std::true_type{});
+        else dispatch_pages(h, std::false_type{});
     };
     if (heads == 16) dispatch(std::integral_constant<int, 16>{});
     else if (heads == 32) dispatch(std::integral_constant<int, 32>{});
@@ -846,14 +897,14 @@ namespace {
 
 // The MMAC and subgroup layout below require gfx936 wave64. Cache the
 // hardware check per host thread/device, including when called via lightop.op.
-void require_x3_index_device(int device) {
+void require_paged_index_device(int device) {
     static thread_local int checked = -1;
     if (device != checked) {
         hipDeviceProp_t prop{};
-        TORCH_CHECK(hipGetDeviceProperties(&prop, device) == hipSuccess, "cannot read X3 index device");
+        TORCH_CHECK(hipGetDeviceProperties(&prop, device) == hipSuccess, "cannot read paged index device");
         const std::string_view name(prop.gcnArchName);
         TORCH_CHECK(name.substr(0, name.find(':')) == "gfx936" && prop.warpSize == 64,
-                    "X3 native paged INT8 index requires gfx936 wave64");
+                    "native paged INT8 index requires gfx936 wave64");
         checked = device;
     }
 }
@@ -863,10 +914,10 @@ __device__ __forceinline__ int64_t load_index(const void* base, bool wide, int64
 }
 
 // LightOp's paged INT8 MMAC maps one wave to 16 physical keys and 16 heads.
-// X3 uses the same mapping twice for H32, gathering rows from its ratio-4 token
+// H32 uses the same mapping twice for H32, gathering rows from its ratio-4 token
 // table and reading K and scale through separate (possibly interleaved) views.
 template<typename TableIndex>
-__global__ void x3_paged_mqa_logits_int8_kernel(
+__global__ void request_paged_mqa_logits_int8_kernel(
         const int8_t* __restrict__ q, const int8_t* __restrict__ keys, const float* __restrict__ scales,
         const float* __restrict__ weights, const void* positions, bool wide_pos, const void* requests,
         bool wide_req, const bool* __restrict__ valid, const TableIndex* __restrict__ table,
@@ -904,7 +955,7 @@ __global__ void x3_paged_mqa_logits_int8_kernel(
             builtin_i8_mmac(key.rear, query.rear, dots[half]);
         }
     }
-    // The ordinary paged epilogue reduces four partial sums. X3 shares the
+    // The ordinary paged epilogue reduces four partial sums. Ratio-4 paged index shares the
     // head-by-head FP32 FMA order with prefill, including at Top256 ties.
     float sum = 0.f;
 #pragma unroll
@@ -926,7 +977,7 @@ __global__ void x3_paged_mqa_logits_int8_kernel(
 
 // The selector already sorts logical IDs. Compact holes in that order, with
 // the padding on the left as in the prefill Top256 contract.
-__global__ void x3_paged_filter_top256_kernel(
+__global__ void paged_filter_top256_kernel(
         const int64_t* ids, const float* scores, const int32_t* lengths, int width, int64_t* output) {
     int row=blockIdx.x, lane=threadIdx.x;
     bool keep[4];
@@ -955,13 +1006,13 @@ __global__ void x3_paged_filter_top256_kernel(
 }
 
 template<typename T>
-__global__ void x3_index_rms_squares_kernel(const T* x, float* squares, int64_t n) {
+__global__ void exact_rms_squares_kernel(const T* x, float* squares, int64_t n) {
     int64_t i=int64_t(blockIdx.x)*blockDim.x+threadIdx.x;
     if(i<n) {float v=static_cast<float>(x[i]); squares[i]=v*v;}
 }
 
 template<typename T>
-__global__ void x3_index_rms_output_kernel(const T* x, const float* mean, T* out,
+__global__ void exact_rms_output_kernel(const T* x, const float* mean, T* out,
                                             int cols, int64_t n, float eps) {
     int64_t i=int64_t(blockIdx.x)*blockDim.x+threadIdx.x;
     if(i<n) {
@@ -972,47 +1023,47 @@ __global__ void x3_index_rms_output_kernel(const T* x, const float* mean, T* out
 
 } // namespace
 
-torch::Tensor x3_filter_paged_top256(const torch::Tensor& ids, const torch::Tensor& scores,
+torch::Tensor filter_paged_top256(const torch::Tensor& ids, const torch::Tensor& scores,
                                    const torch::Tensor& lengths) {
     TORCH_CHECK(ids.is_cuda() && ids.dim()==2 && ids.size(1)==256 && ids.is_contiguous() &&
                 ids.scalar_type()==at::kLong && scores.device()==ids.device() &&
                 scores.dim()==2 && scores.size(0)==ids.size(0) && scores.is_contiguous() &&
                 scores.scalar_type()==at::kFloat && lengths.device()==ids.device() &&
                 lengths.dim()==1 && lengths.size(0)==ids.size(0) && lengths.is_contiguous() &&
-                lengths.scalar_type()==at::kInt, "invalid X3 Top256 inputs");
+                lengths.scalar_type()==at::kInt, "invalid paged Top256 inputs");
     const c10::DeviceGuard guard(ids.device());
-    require_x3_index_device(ids.get_device());
+    require_paged_index_device(ids.get_device());
     auto output=torch::empty_like(ids);
-    if (ids.size(0)) x3_paged_filter_top256_kernel<<<ids.size(0),64,0,at::cuda::getCurrentCUDAStream()>>>(
+    if (ids.size(0)) paged_filter_top256_kernel<<<ids.size(0),64,0,at::cuda::getCurrentCUDAStream()>>>(
         ids.data_ptr<int64_t>(),scores.data_ptr<float>(),lengths.data_ptr<int32_t>(),
         scores.size(1),output.data_ptr<int64_t>());
-    TORCH_CHECK(hipGetLastError()==hipSuccess,"X3 Top256 filter launch failed");
+    TORCH_CHECK(hipGetLastError()==hipSuccess,"paged Top256 filter launch failed");
     return output;
 }
 
-torch::Tensor x3_index_rms(const torch::Tensor& x, double eps) {
+torch::Tensor exact_rms_norm(const torch::Tensor& x, double eps) {
     TORCH_CHECK(x.is_cuda() && x.dim()==2 && x.is_contiguous() && x.size(1)>0 &&
-                (x.scalar_type()==at::kFloat || x.scalar_type()==at::kBFloat16), "invalid X3 index RMS input");
+                (x.scalar_type()==at::kFloat || x.scalar_type()==at::kBFloat16), "invalid exact RMS input");
     const c10::DeviceGuard guard(x.device());
-    require_x3_index_device(x.get_device());
+    require_paged_index_device(x.get_device());
     auto out=torch::empty_like(x);
     if (!x.numel()) return out;
     auto squares=torch::empty(x.sizes(),x.options().dtype(at::kFloat));
     auto stream=at::cuda::getCurrentCUDAStream();
     const auto grid=(x.numel()+255)/256;
     auto apply=[&](auto ptr) {
-        x3_index_rms_squares_kernel<<<grid,256,0,stream>>>(ptr,squares.data_ptr<float>(),x.numel());
+        exact_rms_squares_kernel<<<grid,256,0,stream>>>(ptr,squares.data_ptr<float>(),x.numel());
         auto means=squares.mean(-1,true);
         using value_type=std::remove_pointer_t<decltype(ptr)>;
-        x3_index_rms_output_kernel<<<grid,256,0,stream>>>(ptr,means.data_ptr<float>(),out.data_ptr<value_type>(),
+        exact_rms_output_kernel<<<grid,256,0,stream>>>(ptr,means.data_ptr<float>(),out.data_ptr<value_type>(),
                                                           x.size(1),x.numel(),static_cast<float>(eps));
     };
     if(x.scalar_type()==at::kFloat) apply(x.data_ptr<float>()); else apply(x.data_ptr<at::BFloat16>());
-    TORCH_CHECK(hipGetLastError()==hipSuccess,"X3 index RMS launch failed");
+    TORCH_CHECK(hipGetLastError()==hipSuccess,"exact RMS launch failed");
     return out;
 }
 
-std::vector<torch::Tensor> x3_paged_mqa_logits_int8(
+std::vector<torch::Tensor> request_paged_mqa_logits_int8(
         const torch::Tensor& q, const torch::Tensor& keys, const torch::Tensor& scales,
         const torch::Tensor& weights, const torch::Tensor& positions, const torch::Tensor& requests,
         const torch::Tensor& valid, const torch::Tensor& table, int64_t width) {
@@ -1020,37 +1071,37 @@ std::vector<torch::Tensor> x3_paged_mqa_logits_int8(
                 q.size(2)==128 && q.is_contiguous(), "expected contiguous INT8 queries [B,32,128]");
     const int64_t batch=q.size(0);
     TORCH_CHECK(batch>0 && batch<=std::numeric_limits<int32_t>::max()/256 && width>0 && width<=std::numeric_limits<int32_t>::max()/4,
-                "unsupported X3 index batch or width");
+                "unsupported paged index batch or width");
     for (const auto* v : {&keys,&scales,&weights,&positions,&requests,&valid,&table})
-        TORCH_CHECK(v->device()==q.device(), "X3 MQA operands must share one GPU");
+        TORCH_CHECK(v->device()==q.device(), "paged MQA operands must share one GPU");
     TORCH_CHECK(keys.scalar_type()==at::kChar && keys.dim()==2 && keys.size(1)==128 &&
                 keys.stride(1)==1 && keys.stride(0)>=128 && scales.scalar_type()==at::kFloat &&
                 scales.dim()==1 && scales.size(0)==keys.size(0) && scales.stride(0)>0,
                 "expected strided INT8 keys and FP32 row scales");
     TORCH_CHECK(weights.scalar_type()==at::kFloat && weights.dim()==2 && weights.size(0)==batch &&
-                weights.size(1)==32 && weights.is_contiguous(), "invalid X3 index weights");
+                weights.size(1)==32 && weights.is_contiguous(), "invalid paged index weights");
     auto integer=[](const torch::Tensor& t){return t.scalar_type()==at::kInt || t.scalar_type()==at::kLong;};
     TORCH_CHECK(integer(positions) && integer(requests) && valid.scalar_type()==at::kBool &&
                 integer(table) && table.dim()==2 && table.size(1)>=width*4 && table.stride(1)==1 &&
-                table.stride(0)>=width*4, "invalid X3 positions, request table or lengths");
+                table.stride(0)>=width*4, "invalid paged positions, request table or lengths");
     for (const auto* v : {&positions,&requests,&valid})
-        TORCH_CHECK(v->dim()==1 && v->size(0)==batch && v->is_contiguous(),"invalid X3 batch metadata");
+        TORCH_CHECK(v->dim()==1 && v->size(0)==batch && v->is_contiguous(),"invalid paged batch metadata");
     const c10::DeviceGuard guard(q.device());
-    require_x3_index_device(q.get_device());
+    require_paged_index_device(q.get_device());
     auto scores=torch::empty({batch,width},q.options().dtype(at::kFloat));
     auto lengths=torch::empty({batch},q.options().dtype(at::kInt));
     const int grid_rows=static_cast<int>(std::min<int64_t>(batch,65535));
     const dim3 grid((width+63)/64,grid_rows,(batch+grid_rows-1)/grid_rows);
     auto stream=at::cuda::getCurrentCUDAStream();
     auto launch=[&](auto table_ptr) {
-        x3_paged_mqa_logits_int8_kernel<<<grid,256,0,stream>>>(
+        request_paged_mqa_logits_int8_kernel<<<grid,256,0,stream>>>(
             q.data_ptr<int8_t>(), keys.data_ptr<int8_t>(), scales.data_ptr<float>(), weights.data_ptr<float>(),
             positions.data_ptr(), positions.scalar_type()==at::kLong, requests.data_ptr(),
             requests.scalar_type()==at::kLong, valid.data_ptr<bool>(), table_ptr,table.size(0),table.stride(0),
             keys.size(0),keys.stride(0),scales.stride(0),width,batch,scores.data_ptr<float>(),lengths.data_ptr<int32_t>());
     };
     if(table.scalar_type()==at::kInt) launch(table.data_ptr<int32_t>()); else launch(table.data_ptr<int64_t>());
-    TORCH_CHECK(hipGetLastError()==hipSuccess, "X3 paged MQA launch failed");
+    TORCH_CHECK(hipGetLastError()==hipSuccess, "request paged MQA launch failed");
     return {scores,lengths};
 }
 

@@ -1075,7 +1075,7 @@ constexpr int kHead = 512, kRotary = 64, kVec = 8;
 
 #ifdef USE_ROCM
 template <typename Index>
-__global__ void x3_kv_norm_rope_kernel(const BF* input, const BF* gamma,
+__global__ void strided_kv_rmsnorm_rope_kernel(const BF* input, const BF* gamma,
                                        const float2* freqs, const Index* positions,
                                        BF* output, int64_t row_stride,
                                        int64_t num_positions, float epsilon) {
@@ -1125,38 +1125,38 @@ __global__ void x3_kv_norm_rope_kernel(const BF* input, const BF* gamma,
 #endif
 }
 
-Tensor x3_kv_norm_rope(const Tensor& kv, const Tensor& weight, const Tensor& freqs,
+Tensor strided_kv_rmsnorm_rope(const Tensor& kv, const Tensor& weight, const Tensor& freqs,
                        const Tensor& positions, double epsilon) {
   TORCH_CHECK(kv.is_cuda() && kv.scalar_type() == kBFloat16 && kv.dim() == 2 &&
               kv.size(1) == kHead && kv.stride(1) == 1 && kv.stride(0) >= kHead &&
               kv.stride(0) % kVec == 0 && reinterpret_cast<uintptr_t>(kv.data_ptr()) % 16 == 0,
-              "X3 KV requires an aligned BF16 [rows,512] view with unit inner stride");
+              "strided KV requires an aligned BF16 [rows,512] view with unit inner stride");
   TORCH_CHECK(weight.device() == kv.device() && weight.scalar_type() == kBFloat16 &&
               weight.dim() == 1 && weight.size(0) == kHead && weight.is_contiguous() &&
               reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16 == 0,
-              "X3 KV RMS requires an aligned BF16 weight[512]");
+              "strided KV RMS requires an aligned BF16 weight[512]");
   TORCH_CHECK(freqs.device() == kv.device() && freqs.scalar_type() == kComplexFloat &&
               freqs.dim() == 2 && freqs.size(1) == kRotary/2 && freqs.is_contiguous(),
-              "X3 rotary frequencies must be contiguous complex64 [positions,32]");
+              "rotary frequencies must be contiguous complex64 [positions,32]");
   TORCH_CHECK(positions.device() == kv.device() && positions.dim() == 1 &&
               positions.size(0) == kv.size(0) && positions.is_contiguous() &&
               (positions.scalar_type() == kInt || positions.scalar_type() == kLong),
-              "X3 positions must be contiguous device int32/int64 [rows]");
+              "positions must be contiguous device int32/int64 [rows]");
 #ifdef USE_ROCM
   const at::cuda::OptionalCUDAGuard guard(device_of(kv));
   auto output = at::empty(kv.sizes(), kv.options());
   if (kv.size(0) == 0) return output;
   auto stream = at::cuda::getCurrentCUDAStream();
   const auto* phase = reinterpret_cast<const float2*>(freqs.data_ptr<c10::complex<float>>());
-  AT_DISPATCH_INDEX_TYPES(positions.scalar_type(), "x3_kv_norm_rope", [&] {
-    x3_kv_norm_rope_kernel<index_t><<<kv.size(0), 64, 0, stream>>>(
+  AT_DISPATCH_INDEX_TYPES(positions.scalar_type(), "strided_kv_rmsnorm_rope", [&] {
+    strided_kv_rmsnorm_rope_kernel<index_t><<<kv.size(0), 64, 0, stream>>>(
         kv.data_ptr<BF>(), weight.data_ptr<BF>(), phase, positions.data_ptr<index_t>(),
         output.data_ptr<BF>(), kv.stride(0), freqs.size(0), static_cast<float>(epsilon));
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return output;
 #else
-  TORCH_CHECK(false, "X3 KV RMSNorm + RoPE currently supports HCU");
+  TORCH_CHECK(false, "strided KV RMSNorm + RoPE currently supports HCU");
 #endif
 }
 } // namespace at::native

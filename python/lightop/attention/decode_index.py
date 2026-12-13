@@ -2,7 +2,7 @@ import torch
 import triton
 import triton.language as tl
 
-from lightop.op import x3_decode_index_state as append_index_rows
+from lightop.op import decode_index_state as append_index_rows
 
 
 @triton.jit

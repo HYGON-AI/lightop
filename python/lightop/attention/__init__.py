@@ -35,8 +35,8 @@ from .mqa import (
     get_paged_sparse_mqa_logits_metadata,
     gather_paged_index_rows,
     mqa_logits,
-    x3_filter_paged_top256,
-    x3_paged_mqa_logits_int8,
+    filter_paged_top256,
+    request_paged_mqa_logits_int8,
     mqa_logits_topk_sampled_int8,
     sampled_fp4_mqa_top512,
     paged_mqa_logits,
@@ -144,8 +144,8 @@ __all__ = [
     "mimo_v2_split_rope_vscale_kv_store",
     "gather_paged_index_rows",
     "mqa_logits",
-    "x3_filter_paged_top256",
-    "x3_paged_mqa_logits_int8",
+    "filter_paged_top256",
+    "request_paged_mqa_logits_int8",
     "mqa_logits_topk_sampled_int8",
     "sampled_fp4_mqa_top512",
     "paged_mqa_logits",
@@ -208,9 +208,3 @@ for _name in ('spark_mla_rope_cat_store', 'indexer_q_rope_hadamard_quant', 'mla_
 
 __all__.append("flat_paged_mqa_top256_int8")
 
-from .csa2 import (
-    csa2_fused_candidate_logits_int8,
-    csa2_gather_logical_ids,
-    csa2_store_token_index_int8,
-)
-__all__.extend(["csa2_store_token_index_int8", "csa2_fused_candidate_logits_int8", "csa2_gather_logical_ids"])
