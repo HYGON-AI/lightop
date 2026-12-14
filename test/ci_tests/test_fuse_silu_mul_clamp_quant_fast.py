@@ -1,24 +1,16 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""Accuracy + performance tests for the fast SiLU path of fuse_silu_mul_clamp_quant.
+"""Wave-per-token SiLU/clamp/INT8 quantization with legacy rounding semantics.
 
-The fast path (d in {512, 1024, 1536, 2048, 3072, 4096}, BF16/FP16, no GELU,
-no smooth) gives one wavefront per token a shuffle absmax instead of an LDS
-reduction, wide vector loads and packed INT8 stores, and keeps the activation
-in FP32.  Dropping the legacy kernel's intermediate round-trips through the
-input dtype is what makes it bandwidth bound, so the results are *not*
-bit-identical to LIGHTOP_SWIGLU_CLAMP_QUANT_LEGACY=1 -- they are closer to an
-FP32 reference instead, and within one INT8 step of the legacy kernel.
-
-LIGHTOP_SWIGLU_CLAMP_QUANT_EXACT=1 opts back in to replaying the legacy
-rounding (for both round_silu=True and round_silu=False) bit for bit, at about
-half the bandwidth.  It exists to A/B the layout change against the numerics
-change, and has its own tests below.
-
-Run directly for the benchmark table:
-    python test_fuse_silu_mul_clamp_quant_fast.py
+The wave path reuses the legacy arithmetic for both round_silu modes. Small
+launch grids retain block reduction (below 256 blocks, or 512 for EP).
+LEGACY=1 retains the block-reduction implementation for comparisons. Tests
+cover independent references, small products, NaN row scales, aligned and
+misaligned buffers, masks, and changed-input Graph replay. Run this file
+explicitly for paired timing; ordinary pytest does not run benchmarks.
 """
 
+import json
 import os
 from contextlib import contextmanager
 
@@ -26,408 +18,334 @@ import pytest
 import torch
 
 from lightop import fuse_silu_mul_clamp_quant, fuse_silu_mul_clamp_quant_ep
-from lightop.fuse_silu_mul_quant import is_silu_clamp_product_rounding_available
 
 LIMIT = 10.0
 FAST_HIDDEN = [512, 1024, 1536, 2048, 3072, 4096]
-FALLBACK_HIDDEN = [128, 768, 2560, 8192]
 LEGACY_ENV = "LIGHTOP_SWIGLU_CLAMP_QUANT_LEGACY"
-EXACT_ENV = "LIGHTOP_SWIGLU_CLAMP_QUANT_EXACT"
-
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="需要 CUDA/ROCm 设备"
-)
-
-requires_product_rounding = pytest.mark.skipif(
-    not torch.cuda.is_available() or not is_silu_clamp_product_rounding_available(),
-    reason="native package predates round_silu",
-)
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm")
 
 
 @contextmanager
-def _env(name: str, enabled: bool):
-    old = os.environ.get(name)
-    os.environ[name] = "1" if enabled else "0"
+def legacy_kernel(enabled):
+    previous = os.environ.get(LEGACY_ENV)
+    os.environ[LEGACY_ENV] = str(int(enabled))
     try:
         yield
     finally:
-        if old is None:
-            os.environ.pop(name, None)
+        if previous is None:
+            os.environ.pop(LEGACY_ENV, None)
         else:
-            os.environ[name] = old
+            os.environ[LEGACY_ENV] = previous
 
 
-def legacy_kernel(enabled: bool):
-    return _env(LEGACY_ENV, enabled)
-
-
-def exact_rounding(enabled: bool):
-    return _env(EXACT_ENV, enabled)
-
-
-def _reference_fp32(input: torch.Tensor, limit: float):
-    """clamp -> SiLU -> mul in FP32, per-token symmetric INT8 quant."""
-    hidden = input.shape[-1] // 2
-    gate = input[..., :hidden].float().clamp(max=limit)
-    up = input[..., hidden:].float().clamp(min=-limit, max=limit)
-    activated = gate * torch.sigmoid(gate) * up
-    absmax = activated.abs().amax(dim=-1, keepdim=True).clamp_min(1.0e-10)
-    scales = absmax / 127.0
-    quantized = torch.round(activated / scales).clamp(-128, 127).to(torch.int8)
-    return quantized, scales, activated
-
-
-def _reference_rounded(input: torch.Tensor, limit: float, round_silu: bool):
-    """Legacy ordering: intermediates materialized in the input dtype."""
-    hidden = input.shape[-1] // 2
-    dtype = input.dtype
-    gate = input[..., :hidden].clamp(max=limit)
-    up = input[..., hidden:].clamp(min=-limit, max=limit)
-    silu = gate.float() * torch.sigmoid(gate.float())
-    if round_silu:
-        silu = silu.to(dtype).float()
-    activated = (silu * up.float()).to(dtype).float()
-    absmax = activated.abs().amax(dim=-1, keepdim=True).clamp_min(1.0e-10)
-    scales = absmax / 127.0
-    quantized = torch.round(activated / scales).clamp(-128, 127)
-    return quantized.to(torch.int8), scales
+@pytest.fixture(autouse=True)
+def default_dispatch():
+    with legacy_kernel(False):
+        yield
 
 
 def _make_input(shape, dtype=torch.bfloat16, seed=0, scale=4.0):
-    torch.manual_seed(seed)
-    x = torch.randn(shape, device="cuda", dtype=torch.float32) * scale
-    hidden = shape[-1] // 2
-    # Hit both clamp boundaries in the first row of gate and up.
-    edge = torch.tensor([-12.0, -10.0, -9.5, 0.0, 9.5, 10.0, 10.5, 12.0])
-    x.view(-1, shape[-1])[0, :8] = edge
-    x.view(-1, shape[-1])[0, hidden : hidden + 8] = edge
-    return x.to(dtype)
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    x = (torch.randn(shape, generator=generator, device="cuda") * scale).to(dtype)
+    d = shape[-1] // 2
+    edge = x.new_tensor([-12, -10, -9.5, 0, 9.5, 10, 10.5, 12])
+    x.reshape(-1, 2 * d)[0, :8] = edge
+    x.reshape(-1, 2 * d)[0, d:d + 8] = edge
+    return x
 
 
-def _assert_bitexact(got, expected, what=""):
-    q, s = got
-    q_ref, s_ref = expected
-    mismatch = q.to(torch.int16).ne(q_ref.to(torch.int16))
-    assert not mismatch.any(), (
-        f"{what}: {mismatch.sum().item()} / {q.numel()} INT8 values differ, "
-        f"max |diff| "
-        f"{(q.to(torch.int16) - q_ref.to(torch.int16)).abs().max().item()}"
-    )
-    assert torch.equal(s, s_ref), f"{what}: scales differ"
+def _reference(x, limit, round_silu):
+    d = x.shape[-1] // 2
+    gate = x[..., :d].clamp(max=limit)
+    up = x[..., d:].clamp(-limit, limit)
+    activated = torch.nn.functional.silu(gate.float())
+    if round_silu:
+        activated = activated.to(x.dtype).float()
+    product = (activated * up.float()).to(x.dtype).float()
+    absmax = product.abs().amax(-1, keepdim=True).clamp_min(1e-10)
+    scale = absmax / 127
+    q = torch.round(product / scale).clamp(-128, 127).to(torch.int8)
+    return q, scale
 
 
-def _assert_int8_close(actual_q, actual_s, expected_q, expected_s, max_q_diff, scale_rtol):
-    diff = (actual_q.to(torch.int16) - expected_q.to(torch.int16)).abs()
-    assert diff.max().item() <= max_q_diff, f"max int8 diff {diff.max().item()}"
-    # Off-by-one only at .5 rounding ties: must be rare.
-    assert diff.ne(0).float().mean().item() < 1.0e-3
-    torch.testing.assert_close(actual_s, expected_s, rtol=scale_rtol, atol=1.0e-12)
-
-
-def _mean_err(q, s, truth):
-    return (q.float() * s - truth).abs().mean().item()
-
-
-def _assert_within_one_step(q, q_ref, what=""):
-    """The FP32 ordering may move a value by at most one quantization step."""
-    if q.numel() == 0:
-        return
-    diff = (q.to(torch.int16) - q_ref.to(torch.int16)).abs().max().item()
-    assert diff <= 1, f"{what}: max int8 diff {diff}"
-
-
-# --------------------------------------------------------------------------
-# The default fast path: more accurate than legacy, never further than 1 step
-# --------------------------------------------------------------------------
+def _assert_bitexact(got, expected):
+    assert torch.equal(got[0], expected[0])
+    assert torch.equal(got[1], expected[1])
 
 
 @pytest.mark.parametrize("tokens", [1, 7, 4099])
 @pytest.mark.parametrize("hidden", FAST_HIDDEN)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_fast_path_is_closer_to_fp32_than_legacy(tokens, hidden, dtype):
-    x = _make_input((tokens, 2 * hidden), dtype=dtype, seed=hidden + tokens)
-    _, _, truth = _reference_fp32(x, LIMIT)
-    q, s = fuse_silu_mul_clamp_quant(x, LIMIT)
+@pytest.mark.parametrize("round_silu", [True, False])
+def test_default_preserves_legacy(tokens, hidden, dtype, round_silu):
+    x = _make_input((tokens, 2 * hidden), dtype, hidden + tokens)
+    got = fuse_silu_mul_clamp_quant(x, LIMIT, round_silu=round_silu)
     with legacy_kernel(True):
-        q_old, s_old = fuse_silu_mul_clamp_quant(x, LIMIT)
-    err, err_legacy = _mean_err(q, s, truth), _mean_err(q_old, s_old, truth)
-    assert err <= err_legacy * 1.001, (err, err_legacy)
-    # Dropping the round-trips may only move a value by one quantization step.
-    diff = (q.to(torch.int16) - q_old.to(torch.int16)).abs().max().item()
-    assert diff <= 1, f"d={hidden} tokens={tokens} {dtype}: max int8 diff {diff}"
+        expected = fuse_silu_mul_clamp_quant(x, LIMIT, round_silu=round_silu)
+    _assert_bitexact(got, expected)
 
 
 @pytest.mark.parametrize("hidden", FAST_HIDDEN)
-def test_fast_path_matches_fp32_reference(hidden):
-    x = _make_input((33, 2 * hidden), seed=hidden)
-    q, s = fuse_silu_mul_clamp_quant(x, LIMIT)
-    rq, rs, _ = _reference_fp32(x, LIMIT)
-    # exp2+rcp on device differ from torch's sigmoid by up to an ulp.
-    _assert_int8_close(q, s, rq, rs, max_q_diff=1, scale_rtol=1.0e-5)
-
-
-@requires_product_rounding
-@pytest.mark.parametrize("hidden", [1024, 2048])
-def test_round_silu_is_a_no_op_on_the_fast_path(hidden):
-    """The fast path never materializes the activation, so the flag is moot."""
-    x = _make_input((512, 2 * hidden), seed=5)
-    q_true, s_true = fuse_silu_mul_clamp_quant(x, LIMIT, round_silu=True)
-    q_false, s_false = fuse_silu_mul_clamp_quant(x, LIMIT, round_silu=False)
-    _assert_bitexact((q_true, s_true), (q_false, s_false), f"d={hidden}")
-
-
-@pytest.mark.parametrize("hidden", [1024, 2048, 3072])
-@pytest.mark.parametrize("valid", [0, 1, 777, 2000])
-@pytest.mark.parametrize("expect_m", [-1, 64])
-def test_fast_path_num_local_tokens(hidden, valid, expect_m):
-    tokens = 2000
-    x = _make_input((tokens, 2 * hidden), seed=valid + hidden)
-    nlt = torch.tensor([valid], device="cuda", dtype=torch.int32)
-
-    def run():
-        q = torch.full((tokens, hidden), 99, device="cuda", dtype=torch.int8)
-        s = torch.full((tokens, 1), -1.0, device="cuda", dtype=torch.float32)
-        fuse_silu_mul_clamp_quant(
-            x, LIMIT, output=q, scales=s, num_local_tokens_tensor=nlt,
-            expect_m=expect_m,
-        )
-        return q, s
-
-    q, s = run()
-    with exact_rounding(True):
-        q_exact, s_exact = run()
-    with legacy_kernel(True):
-        q_old, s_old = run()
-    _assert_bitexact((q_exact, s_exact), (q_old, s_old), f"num_local_tokens d={hidden}")
-    _assert_within_one_step(q[:valid], q_old[:valid], f"num_local_tokens d={hidden}")
-    # Rows past the device-side count must stay untouched.
-    assert torch.all(q[valid:] == 99)
-    assert torch.all(s[valid:] == -1.0)
-
-
-@pytest.mark.parametrize("hidden", [1024, 1536, 2048])
-@pytest.mark.parametrize("expect_m", [-1, 1, 3, 32])
-def test_fast_path_ep_masked(hidden, expect_m):
-    experts, tokens = 5, 9
-    mask_m = torch.tensor([tokens, 5, 1, 0, -3], device="cuda", dtype=torch.int32)
-    x = _make_input((experts, tokens, 2 * hidden), seed=hidden + expect_m)
-    q, s = fuse_silu_mul_clamp_quant_ep(x, LIMIT, mask_m, expect_m)
-    q2, s2 = fuse_silu_mul_clamp_quant(x, LIMIT, mask_m=mask_m, expect_m=expect_m)
-    with exact_rounding(True):
-        q_exact, s_exact = fuse_silu_mul_clamp_quant_ep(x, LIMIT, mask_m, expect_m)
-    with legacy_kernel(True):
-        q_old, s_old = fuse_silu_mul_clamp_quant_ep(x, LIMIT, mask_m, expect_m)
-    valid = torch.arange(tokens, device="cuda").unsqueeze(0) < mask_m.unsqueeze(1)
-    _assert_bitexact(
-        (q_exact[valid], s_exact[valid]), (q_old[valid], s_old[valid]), f"ep d={hidden}"
-    )
-    _, _, truth = _reference_fp32(x, LIMIT)
-    assert _mean_err(q[valid], s[valid], truth[valid]) <= _mean_err(
-        q_old[valid], s_old[valid], truth[valid]
-    ) * 1.001
-    assert torch.equal(q2[valid], q[valid])
-    assert torch.equal(s2[valid], s[valid])
-
-
-@pytest.mark.parametrize("hidden", [1024, 2048, 4096])
-def test_fast_path_zero_row_scale(hidden):
-    x = torch.zeros((3, 2 * hidden), device="cuda", dtype=torch.bfloat16)
-    q, s = fuse_silu_mul_clamp_quant(x, LIMIT)
-    assert torch.count_nonzero(q).item() == 0
-    torch.testing.assert_close(
-        s, torch.full_like(s, 1.0e-10 / 127.0), rtol=1.0e-6, atol=0
-    )
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("round_silu", [True, False])
+@pytest.mark.parametrize("limit", [10.0, 10.1])
+def test_matches_independent_reference(hidden, dtype, round_silu, limit):
+    x = _make_input((257, 2 * hidden), dtype, hidden)
+    q, scale = fuse_silu_mul_clamp_quant(x, limit, round_silu=round_silu)
+    rq, rs = _reference(x, limit, round_silu)
+    assert (q.to(torch.int16) - rq.to(torch.int16)).abs().max().item() <= 1
+    torch.testing.assert_close(scale, rs, rtol=1e-6, atol=1e-8)
 
 
 @pytest.mark.parametrize("hidden", [1536, 2048])
-def test_fast_path_saturated_rows(hidden):
-    """Rows clamped everywhere must quantize exactly to +-127."""
-    x = torch.full((4, 2 * hidden), 50.0, device="cuda", dtype=torch.bfloat16)
-    x[1, hidden:] = -50.0
-    q, s = fuse_silu_mul_clamp_quant(x, LIMIT)
-    assert torch.all(q[0] == 127) and torch.all(q[1] == -127)
-    with exact_rounding(True):
-        q_exact, s_exact = fuse_silu_mul_clamp_quant(x, LIMIT)
-    with legacy_kernel(True):
-        q_old, s_old = fuse_silu_mul_clamp_quant(x, LIMIT)
-    _assert_bitexact((q_exact, s_exact), (q_old, s_old), f"saturated d={hidden}")
-    torch.testing.assert_close(s, s_old, rtol=1.0e-2, atol=0)
-
-
-# --------------------------------------------------------------------------
-# Fallbacks keep the legacy kernel
-# --------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("hidden", FALLBACK_HIDDEN)
-def test_uncovered_hidden_falls_back_to_legacy(hidden):
-    x = _make_input((9, 2 * hidden), seed=hidden)
-    q, s = fuse_silu_mul_clamp_quant(x, LIMIT)
-    with legacy_kernel(True):
-        q_old, s_old = fuse_silu_mul_clamp_quant(x, LIMIT)
-    assert torch.equal(q, q_old)
-    assert torch.equal(s, s_old)
-
-
-def test_misaligned_input_falls_back_to_legacy():
-    hidden, tokens = 2048, 5
-    buf = torch.empty(tokens * 2 * hidden + 1, device="cuda", dtype=torch.bfloat16)
-    x = buf[1:].view(tokens, 2 * hidden)
-    x.copy_(_make_input((tokens, 2 * hidden), seed=3))
-    assert x.is_contiguous() and x.data_ptr() % 32 != 0
-    q, s = fuse_silu_mul_clamp_quant(x, LIMIT)
-    with legacy_kernel(True):
-        q_old, s_old = fuse_silu_mul_clamp_quant(x, LIMIT)
-    assert torch.equal(q, q_old)
-    assert torch.equal(s, s_old)
-
-
-@pytest.mark.parametrize("use_gelu", [False, True])
-def test_gelu_and_smooth_keep_legacy_kernel(use_gelu):
-    hidden = 2048
-    x = _make_input((17, 2 * hidden), seed=11)
-    smooth = torch.empty(hidden, device="cuda", dtype=torch.float32).uniform_(0.5, 1.5)
-    q, s = fuse_silu_mul_clamp_quant(x, LIMIT, use_gelu=use_gelu, smooth_scale=smooth)
-    with legacy_kernel(True):
-        q_old, s_old = fuse_silu_mul_clamp_quant(
-            x, LIMIT, use_gelu=use_gelu, smooth_scale=smooth
-        )
-    assert torch.equal(q, q_old)
-    assert torch.equal(s, s_old)
-
-
-# --------------------------------------------------------------------------
-# Opt-in bit-exact replay of the legacy rounding
-# --------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("tokens", [1, 7, 4099])
-@pytest.mark.parametrize("hidden", FAST_HIDDEN)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_exact_opt_in_is_bitexact_with_legacy(tokens, hidden, dtype):
-    x = _make_input((tokens, 2 * hidden), dtype=dtype, seed=hidden + tokens)
-    with exact_rounding(True):
-        fast = fuse_silu_mul_clamp_quant(x, LIMIT)
-    with legacy_kernel(True):
-        legacy = fuse_silu_mul_clamp_quant(x, LIMIT)
-    _assert_bitexact(fast, legacy, f"d={hidden} tokens={tokens} {dtype}")
-
-
-@requires_product_rounding
-@pytest.mark.parametrize("tokens", [1, 7, 4099])
-@pytest.mark.parametrize("hidden", FAST_HIDDEN)
-def test_exact_opt_in_is_bitexact_with_legacy_product_rounding(tokens, hidden):
-    x = _make_input((tokens, 2 * hidden), seed=hidden + tokens)
-    with exact_rounding(True):
-        fast = fuse_silu_mul_clamp_quant(x, LIMIT, round_silu=False)
-    with legacy_kernel(True):
-        legacy = fuse_silu_mul_clamp_quant(x, LIMIT, round_silu=False)
-    _assert_bitexact(fast, legacy, f"round_silu=False d={hidden}")
-
-
-@requires_product_rounding
-@pytest.mark.parametrize("hidden", [1024, 2048])
-def test_exact_opt_in_honours_round_silu(hidden):
-    """Guard against the two rounding modes silently collapsing into one."""
-    x = _make_input((512, 2 * hidden), seed=5)
-    with exact_rounding(True):
-        q_true, _ = fuse_silu_mul_clamp_quant(x, LIMIT, round_silu=True)
-        q_false, _ = fuse_silu_mul_clamp_quant(x, LIMIT, round_silu=False)
-    assert not torch.equal(q_true, q_false)
-
-
-@pytest.mark.parametrize("hidden", FAST_HIDDEN)
 @pytest.mark.parametrize("round_silu", [True, False])
-def test_exact_opt_in_matches_torch_reference(hidden, round_silu):
-    if not round_silu and not is_silu_clamp_product_rounding_available():
-        pytest.skip("native package predates round_silu")
-    x = _make_input((33, 2 * hidden), seed=hidden)
-    with exact_rounding(True):
-        q, s = fuse_silu_mul_clamp_quant(x, LIMIT, round_silu=round_silu)
-    rq, rs = _reference_rounded(x, LIMIT, round_silu)
-    # exp2 on device differs from torch's expf by up to an ulp.
-    _assert_int8_close(q, s, rq, rs, max_q_diff=1, scale_rtol=1.0e-6)
+def test_saturated_scale_keeps_bf16_product_rounding(hidden, round_silu):
+    x = torch.full((256, 2 * hidden), 10, dtype=torch.bfloat16, device="cuda")
+    q, scale = fuse_silu_mul_clamp_quant(x, LIMIT, round_silu=round_silu)
+    assert torch.all(q == 127)
+    torch.testing.assert_close(scale, torch.full_like(scale, 100 / 127), rtol=1e-6, atol=1e-8)
 
 
-def test_exact_opt_in_does_not_leak_into_the_default():
+@pytest.mark.parametrize("round_silu", [True, False])
+def test_fp16_small_product_rounds_to_zero(round_silu):
+    x = torch.zeros((256, 4096), dtype=torch.float16, device="cuda")
+    x[0, 0], x[0, 2048] = 2**-13, 2**-12
+    q, scale = fuse_silu_mul_clamp_quant(x, LIMIT, round_silu=round_silu)
+    assert torch.count_nonzero(q).item() == 0
+    torch.testing.assert_close(scale, torch.full_like(scale, 1e-10 / 127), rtol=1e-6, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("round_silu", [True, False])
+@pytest.mark.parametrize("nan_in_up", [False, True])
+def test_nan_does_not_change_finite_row_scale(dtype, round_silu, nan_in_up):
     hidden = 2048
-    x = _make_input((64, 2 * hidden), seed=19)
-    with exact_rounding(True):
-        q_exact, _ = fuse_silu_mul_clamp_quant(x, LIMIT)
-    q_default, _ = fuse_silu_mul_clamp_quant(x, LIMIT)
+    x = torch.ones((256, 2 * hidden), dtype=dtype, device="cuda")
+    x[0, hidden if nan_in_up else 0] = float("nan")
+    q, scale = fuse_silu_mul_clamp_quant(x, LIMIT, round_silu=round_silu)
     with legacy_kernel(True):
-        q_legacy, _ = fuse_silu_mul_clamp_quant(x, LIMIT)
-    assert torch.equal(q_exact, q_legacy)
-    # The env var is read per call, so it must have changed something.
-    assert not torch.equal(q_default, q_legacy)
+        old_q, old_scale = fuse_silu_mul_clamp_quant(x, LIMIT, round_silu=round_silu)
+    assert torch.equal(scale, old_scale)
+    assert torch.equal(q[:, 1:], old_q[:, 1:])
+    clean = torch.ones_like(x)
+    _, reference_scale = _reference(clean, LIMIT, round_silu)
+    torch.testing.assert_close(scale, reference_scale, rtol=1e-6, atol=1e-8)
 
 
-# --------------------------------------------------------------------------
-# Performance
-# --------------------------------------------------------------------------
+@pytest.mark.parametrize("input_offset,output_offset", [(8, 0), (1, 0), (0, 1), (1, 1)])
+@pytest.mark.parametrize("round_silu", [True, False])
+def test_offset_buffers_match_independent_reference(input_offset, output_offset, round_silu):
+    tokens, hidden = 256, 2048
+    buf = torch.empty(tokens * 2 * hidden + input_offset, dtype=torch.bfloat16, device="cuda")
+    x = buf[input_offset:].view(tokens, 2 * hidden)
+    x.copy_(_make_input(x.shape, seed=3))
+    out = torch.full((tokens * hidden + output_offset,), 99, dtype=torch.int8, device="cuda")
+    q = out[output_offset:].view(tokens, hidden)
+    scale = torch.empty((tokens, 1), device="cuda")
+    if input_offset == 8:
+        assert x.data_ptr() % 16 == 0 and x.data_ptr() % 32 != 0
+    got = fuse_silu_mul_clamp_quant(x, LIMIT, output=q, scales=scale, round_silu=round_silu)
+    rq, rs = _reference(x, LIMIT, round_silu)
+    assert (got[0].to(torch.int16) - rq.to(torch.int16)).abs().max().item() <= 1
+    torch.testing.assert_close(got[1], rs, rtol=1e-6, atol=1e-8)
+    assert torch.all(out[:output_offset] == 99)
 
 
-def _bench_us(fn, iters=100, warmup=10):
+@pytest.mark.parametrize("offset,expected_kernel", [
+    (0, "swiglu_clamp_quant_wave_kernel"),
+    (8, "swiglu_clamp_quant_kernel"),
+    (1, "swiglu_clamp_quant_scalar_kernel"),
+])
+def test_alignment_dispatch_hits_expected_kernel(offset, expected_kernel):
+    hidden, tokens = 2048, 256
+    buf = torch.zeros(tokens * 2 * hidden + offset, device="cuda", dtype=torch.bfloat16)
+    x = buf[offset:].view(tokens, 2 * hidden)
+    fuse_silu_mul_clamp_quant(x, LIMIT)
+    torch.cuda.synchronize()
+    with torch.profiler.profile(activities=[
+        torch.profiler.ProfilerActivity.CPU,
+        torch.profiler.ProfilerActivity.CUDA,
+    ]) as prof:
+        fuse_silu_mul_clamp_quant(x, LIMIT)
+        torch.cuda.synchronize()
+    assert any(expected_kernel in event.name for event in prof.events())
+
+
+@pytest.mark.parametrize("ep,launch_rows,wave", [
+    (False, 255, False), (False, 256, True),
+    (True, 15, False), (True, 16, True),
+])
+def test_small_grid_dispatch_boundary(ep, launch_rows, wave):
+    shape = (32, 17, 4096) if ep else (launch_rows, 4096)
+    x = _make_input(shape, seed=launch_rows)
+    mask = torch.full((32,), 16, device="cuda", dtype=torch.int32) if ep else None
+    def run():
+        if ep:
+            return fuse_silu_mul_clamp_quant_ep(x, LIMIT, mask, launch_rows)
+        return fuse_silu_mul_clamp_quant(x, LIMIT)
+    run()
+    torch.cuda.synchronize()
+    with torch.profiler.profile(activities=[
+        torch.profiler.ProfilerActivity.CPU,
+        torch.profiler.ProfilerActivity.CUDA,
+    ]) as prof:
+        got = run()
+        torch.cuda.synchronize()
+    name = "swiglu_clamp_quant_wave_kernel" if wave else "swiglu_clamp_quant_kernel"
+    assert any(name in event.name for event in prof.events())
+    with legacy_kernel(True):
+        expected = run()
+    if ep:
+        _assert_bitexact((got[0][:, :16], got[1][:, :16]),
+                         (expected[0][:, :16], expected[1][:, :16]))
+    else:
+        _assert_bitexact(got, expected)
+
+
+@pytest.mark.parametrize("hidden", [1024, 1536, 2048])
+@pytest.mark.parametrize("experts,tokens", [(5, 9), (32, 17)])
+@pytest.mark.parametrize("expect_m", [-1, 1, 3, 32])
+@pytest.mark.parametrize("round_silu", [True, False])
+def test_ep_valid_rows_and_sentinels(hidden, expect_m, round_silu, experts, tokens):
+    x = _make_input((experts, tokens, 2 * hidden), seed=hidden)
+    mask = torch.tensor(([tokens, 5, 1, 0, -3] * 7)[:experts], dtype=torch.int32, device="cuda")
+    q = torch.full((experts, tokens, hidden), 99, dtype=torch.int8, device="cuda")
+    scale = torch.full((experts, tokens, 1), -1.0, device="cuda")
+    fuse_silu_mul_clamp_quant_ep(x, LIMIT, mask, expect_m, q, scale, round_silu=round_silu)
+    with legacy_kernel(True):
+        expected = fuse_silu_mul_clamp_quant_ep(x, LIMIT, mask, expect_m, round_silu=round_silu)
+    valid = torch.arange(tokens, device="cuda")[None, :] < mask[:, None]
+    _assert_bitexact((q[valid], scale[valid]), (expected[0][valid], expected[1][valid]))
+    assert torch.all(q[~valid] == 99) and torch.all(scale[~valid] == -1)
+
+
+@pytest.mark.parametrize("valid", [0, 1, 777, 2000])
+@pytest.mark.parametrize("hidden", [1024, 2048, 3072])
+@pytest.mark.parametrize("expect_m", [-1, 64])
+@pytest.mark.parametrize("round_silu", [True, False])
+def test_device_token_count(valid, round_silu, hidden, expect_m):
+    tokens = 2000
+    x = _make_input((tokens, 2 * hidden), seed=valid)
+    nlt = torch.tensor([valid], device="cuda", dtype=torch.int32)
+    q = torch.full((tokens, hidden), 99, device="cuda", dtype=torch.int8)
+    s = torch.full((tokens, 1), -1.0, device="cuda")
+    fuse_silu_mul_clamp_quant(x, LIMIT, output=q, scales=s, num_local_tokens_tensor=nlt,
+                            expect_m=expect_m, round_silu=round_silu)
+    with legacy_kernel(True):
+        old = fuse_silu_mul_clamp_quant(x, LIMIT, num_local_tokens_tensor=nlt,
+                                       expect_m=expect_m, round_silu=round_silu)
+    _assert_bitexact((q[:valid], s[:valid]), (old[0][:valid], old[1][:valid]))
+    assert torch.all(q[valid:] == 99) and torch.all(s[valid:] == -1)
+
+
+@pytest.mark.parametrize("hidden", [1024, 2048, 4096])
+def test_original_pr_zero_row_scale(hidden):
+    x = torch.zeros((3, 2 * hidden), device="cuda", dtype=torch.bfloat16)
+    q, scale = fuse_silu_mul_clamp_quant(x, LIMIT)
+    assert torch.count_nonzero(q).item() == 0
+    torch.testing.assert_close(scale, torch.full_like(scale, 1e-10 / 127), rtol=1e-6, atol=0)
+
+
+@pytest.mark.parametrize("hidden", [1536, 2048])
+def test_original_pr_positive_and_negative_saturation(hidden):
+    x = torch.full((4, 2 * hidden), 50, device="cuda", dtype=torch.bfloat16)
+    x[1, hidden:] = -50
+    got = fuse_silu_mul_clamp_quant(x, LIMIT)
+    assert torch.all(got[0][0] == 127) and torch.all(got[0][1] == -127)
+    with legacy_kernel(True):
+        expected = fuse_silu_mul_clamp_quant(x, LIMIT)
+    _assert_bitexact(got, expected)
+
+
+@pytest.mark.parametrize("hidden", [128, 768, 2560, 8192])
+def test_uncovered_shape_preserves_legacy(hidden):
+    x = _make_input((9, 2 * hidden), seed=hidden)
+    got = fuse_silu_mul_clamp_quant(x, LIMIT)
+    with legacy_kernel(True):
+        expected = fuse_silu_mul_clamp_quant(x, LIMIT)
+    _assert_bitexact(got, expected)
+
+
+@pytest.mark.parametrize("use_gelu,use_smooth", [(True, False), (False, True), (True, True)])
+def test_gelu_and_smooth_preserve_legacy(use_gelu, use_smooth):
+    x = _make_input((17, 4096), seed=11)
+    smooth = torch.linspace(0.5, 1.5, 2048, device="cuda") if use_smooth else None
+    got = fuse_silu_mul_clamp_quant(x, LIMIT, use_gelu=use_gelu, smooth_scale=smooth)
+    with legacy_kernel(True):
+        expected = fuse_silu_mul_clamp_quant(x, LIMIT, use_gelu=use_gelu, smooth_scale=smooth)
+    _assert_bitexact(got, expected)
+
+
+@pytest.mark.parametrize("round_silu", [True, False])
+def test_ep_offset_buffers_keep_masked_rows_untouched(round_silu):
+    experts, tokens, hidden = 3, 5, 2048
+    buf = torch.empty(experts * tokens * 2 * hidden + 1, dtype=torch.bfloat16, device="cuda")
+    x = buf[1:].view(experts, tokens, 2 * hidden)
+    x.copy_(_make_input(x.shape, seed=31))
+    out = torch.full((experts * tokens * hidden + 1,), 99, dtype=torch.int8, device="cuda")
+    q = out[1:].view(experts, tokens, hidden)
+    scale = torch.full((experts, tokens, 1), -1.0, device="cuda")
+    mask = torch.tensor([tokens, 2, 0], dtype=torch.int32, device="cuda")
+    fuse_silu_mul_clamp_quant_ep(x, LIMIT, mask, 1, q, scale, round_silu=round_silu)
+    rq, rs = _reference(x, LIMIT, round_silu)
+    valid = torch.arange(tokens, device="cuda")[None, :] < mask[:, None]
+    assert (q[valid].to(torch.int16) - rq[valid].to(torch.int16)).abs().max().item() <= 1
+    torch.testing.assert_close(scale[valid], rs[valid], rtol=1e-6, atol=1e-8)
+    assert out[0] == 99
+    assert torch.all(q[~valid] == 99) and torch.all(scale[~valid] == -1)
+
+
+@pytest.mark.parametrize("tokens", [7, 256])
+@pytest.mark.parametrize("round_silu", [True, False])
+def test_graph_replay_reads_changed_input(tokens, round_silu):
+    x = _make_input((tokens, 4096), seed=7)
+    fuse_silu_mul_clamp_quant(x, LIMIT, round_silu=round_silu)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        got = fuse_silu_mul_clamp_quant(x, LIMIT, round_silu=round_silu)
+    pointers = [t.data_ptr() for t in got]
+    for step in range(3):
+        x.normal_()
+        x[step].zero_()
+        graph.replay()
+        with legacy_kernel(True):
+            expected = fuse_silu_mul_clamp_quant(x, LIMIT, round_silu=round_silu)
+        _assert_bitexact(got, expected)
+        assert pointers == [t.data_ptr() for t in got]
+
+
+def _bench_us(fn, warmup=10, iters=100):
     for _ in range(warmup):
         fn()
     torch.cuda.synchronize()
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
+    start, end = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
     start.record()
     for _ in range(iters):
         fn()
     end.record()
-    torch.cuda.synchronize()
-    return start.elapsed_time(end) * 1000.0 / iters
-
-
-def _bench_all(tokens, hidden, dtype=torch.bfloat16):
-    """Returns (legacy, fast, fast with the legacy rounding replayed) in us."""
-    x = _make_input((tokens, 2 * hidden), dtype=dtype, seed=0, scale=3.0)
-    q = torch.empty((tokens, hidden), device="cuda", dtype=torch.int8)
-    s = torch.empty((tokens, 1), device="cuda", dtype=torch.float32)
-    run = lambda **kw: _bench_us(
-        lambda: fuse_silu_mul_clamp_quant(x, LIMIT, output=q, scales=s, **kw)
-    )
-    with legacy_kernel(True):
-        t_legacy = run()
-    t_fast = run()
-    with exact_rounding(True):
-        t_exact = run()
-    nbytes = x.numel() * x.element_size() + q.numel() + s.numel() * 4
-    return t_legacy, t_fast, t_exact, nbytes
-
-
-# HY4 prefill expert activation: ~25k routed tokens per rank, moe d=2048.
-@pytest.mark.parametrize("tokens,hidden", [(25088, 2048), (8192, 2048), (8192, 3072)])
-def test_fast_path_speedup(tokens, hidden):
-    t_legacy, t_fast, t_exact, nbytes = _bench_all(tokens, hidden)
-    print(
-        f"\n[swiglu_clamp_quant] tokens={tokens} d={hidden} "
-        f"legacy={t_legacy:.1f}us ({nbytes / t_legacy / 1e3:.0f} GB/s) "
-        f"fast={t_fast:.1f}us ({nbytes / t_fast / 1e3:.0f} GB/s, "
-        f"{t_legacy / t_fast:.2f}x) "
-        f"fast[exact]={t_exact:.1f}us ({t_legacy / t_exact:.2f}x)"
-    )
-    # Measured 2.9-3.2x (~1200 GB/s) on gfx938; the exact replay only gets
-    # ~1.3x. Keep slack for noisy shared CI GPUs.
-    assert t_fast < t_legacy / 2.0
+    end.synchronize()
+    return start.elapsed_time(end) * 1000 / iters
 
 
 def main():
-    header = (
-        f"{'tokens':>7} {'d':>5} {'legacy':>8} {'fast':>8} {'x':>6} "
-        f"{'exact':>8} {'x':>6} {'GB/s':>6}"
-    )
-    print(header)
+    # Match PR #239's direct benchmark: BF16, seed=0, scale=3, clamp=10,
+    # hidden-major order, 10 warmups / 100 eager calls, preallocated outputs.
+    # Keep timing explicit: pytest exercises correctness, not speed thresholds.
     for hidden in FAST_HIDDEN:
         for tokens in [128, 1024, 8192, 25088]:
-            t_leg, t_fast, t_exact, nbytes = _bench_all(tokens, hidden)
-            print(
-                f"{tokens:7d} {hidden:5d} {t_leg:8.1f} {t_fast:8.1f} "
-                f"{t_leg / t_fast:5.2f}x {t_exact:8.1f} {t_leg / t_exact:5.2f}x "
-                f"{nbytes / t_fast / 1e3:6.0f}"
-            )
+            x = _make_input((tokens, 2 * hidden), seed=0, scale=3.0)
+            q = torch.empty((tokens, hidden), device="cuda", dtype=torch.int8)
+            s = torch.empty((tokens, 1), device="cuda")
+            fn = lambda: fuse_silu_mul_clamp_quant(x, LIMIT, output=q, scales=s)
+            with legacy_kernel(True):
+                old = _bench_us(fn)
+            with legacy_kernel(False):
+                fast = _bench_us(fn)
+            nbytes = x.numel() * x.element_size() + q.numel() + s.numel() * s.element_size()
+            print(json.dumps(dict(tokens=tokens, hidden=hidden, dtype="torch.bfloat16",
+                                  round_silu=True, fast_us=fast, legacy_us=old,
+                                  speedup=old / fast, algorithm_bytes=nbytes,
+                                  effective_GBps=nbytes / fast / 1e3)), flush=True)
 
 
 if __name__ == "__main__":

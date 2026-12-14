@@ -244,21 +244,21 @@ __global__ void swiglu_clamp_quant_kernel(
     const int idx = threadIdx.x * vec;
     const int64_t input_offset = token_idx * 2 * d + idx;
     const int64_t output_offset = token_idx * d + idx;
-    scalar_t gate_values[vec];
-    scalar_t up_values[vec];
+    InputVec gate_values;
+    InputVec up_values;
     scalar_t activated[vec];
     float row_max = 0.0f;
 
     if (idx < d) {
-      *reinterpret_cast<InputVec*>(gate_values) =
+      gate_values =
           *reinterpret_cast<const InputVec*>(input + input_offset);
-      *reinterpret_cast<InputVec*>(up_values) =
+      up_values =
           *reinterpret_cast<const InputVec*>(input + input_offset + d);
 #pragma unroll
       for (int i = 0; i < vec; ++i) {
         activated[i] = swiglu_apply_smooth<scalar_t, apply_smooth>(
             swiglu_clamp_value<scalar_t, use_gelu, round_silu>(
-                gate_values[i], up_values[i], limit),
+                gate_values.val[i], up_values.val[i], limit),
             smooth_scale,
             idx + i);
         row_max = fmaxf(row_max, fabsf(static_cast<float>(activated[i])));
@@ -276,15 +276,15 @@ __global__ void swiglu_clamp_quant_kernel(
     __syncthreads();
 
     if (idx < d) {
-      int8_t quantized[vec];
+      OutputVec quantized;
       const float inv_scale = 127.0f / row_absmax;
 #pragma unroll
       for (int i = 0; i < vec; ++i) {
-        quantized[i] = swiglu_clamp_float_to_int8_rn(
+        quantized.val[i] = swiglu_clamp_float_to_int8_rn(
             static_cast<float>(activated[i]) * inv_scale);
       }
       *reinterpret_cast<OutputVec*>(output + output_offset) =
-          *reinterpret_cast<OutputVec*>(quantized);
+          quantized;
     }
     if constexpr (ep) {
       __syncthreads();
@@ -482,8 +482,7 @@ static bool prepare_gelu_bf16_table(cudaStream_t stream) {
 // Fast SiLU path, ported from act_and_mul_fp8_quant_kernel_opt1_one_with_
 // limit_chunked_exact_e4m3: one wavefront per token with an xor-shuffle
 // absmax (no LDS / barrier), wide vector loads and 4-wide packed INT8 stores.
-// The layout is independent of the arithmetic: the activation runs in FP32 by
-// default, and can replay the legacy kernel's intermediate rounding instead.
+// Reuse the legacy arithmetic so the layout does not change rounding semantics.
 
 // The wave size is a template parameter of the kernel, so the host side needs
 // it as a constant expression; C10_WARP_SIZE only is one in device code. The
@@ -493,57 +492,6 @@ constexpr int kSwigluWave = 64;
 #else
 constexpr int kSwigluWave = 32;
 #endif
-
-enum class SwigluFastMode {
-  // Mirrors swiglu_clamp_value<scalar_t, false, true>: the SiLU result and the
-  // product are both materialized in scalar_t.
-  kRoundSilu = 0,
-  // Mirrors swiglu_clamp_value<scalar_t, false, false>: SiLU stays in FP32 and
-  // only the product is materialized.
-  kRoundProduct = 1,
-  // No round-trips at all, and rcp instead of IEEE division. This is the
-  // default: the intermediate rounding the other two modes replay only exists
-  // because the legacy kernel keeps the activation in scalar_t, and dropping
-  // it both moves the result closer to an FP32 reference and roughly doubles
-  // the achieved bandwidth. The round-trips cost more than the arithmetic here
-  // because every element pays two v_cvt pairs on a kernel that is otherwise
-  // bandwidth bound. LIGHTOP_SWIGLU_CLAMP_QUANT_EXACT=1 selects the matching
-  // kRoundSilu / kRoundProduct mode instead.
-  kFp32 = 2,
-};
-
-template <typename scalar_t, SwigluFastMode mode>
-static inline __device__ float swiglu_clamp_silu_mul_f(
-    float gate, float up, float limit) {
-  gate = fminf(gate, limit);
-  up = fminf(fmaxf(up, -limit), limit);
-  constexpr float log2e = 1.44269504088896340736f;
-  if constexpr (mode == SwigluFastMode::kFp32) {
-#ifdef USE_ROCM
-    return gate *
-           __builtin_amdgcn_rcpf(1.0f + __builtin_amdgcn_exp2f(-gate * log2e)) *
-           up;
-#else
-    return gate / (1.0f + __expf(-gate)) * up;
-#endif
-  } else {
-    // swiglu_clamp_value materializes the clamped operands in scalar_t before
-    // the activation; replay that so a limit that is not representable in
-    // scalar_t rounds the same way here.
-    gate = static_cast<float>(static_cast<scalar_t>(gate));
-    up = static_cast<float>(static_cast<scalar_t>(up));
-#ifdef USE_ROCM
-    const float exp_value = __builtin_amdgcn_exp2f(-gate * log2e);
-#else
-    const float exp_value = __expf(-gate);
-#endif
-    float activated = gate / (1.0f + exp_value);
-    if constexpr (mode == SwigluFastMode::kRoundSilu) {
-      activated = static_cast<float>(static_cast<scalar_t>(activated));
-    }
-    return static_cast<float>(static_cast<scalar_t>(activated * up));
-  }
-}
 
 static inline __device__ uint32_t swiglu_clamp_float4_to_int8x4_rn(
     float a, float b, float c, float d) {
@@ -559,7 +507,7 @@ static inline __device__ uint32_t swiglu_clamp_float4_to_int8x4_rn(
 
 // Exact cover: d == VEC * kSwigluWave * nchunks. One wavefront (= one block)
 // per token, so the absmax needs no LDS round-trip or barrier.
-template <typename scalar_t, int VEC, int nchunks, bool ep, SwigluFastMode mode>
+template <typename scalar_t, int VEC, int nchunks, bool ep, bool round_silu>
 __global__ void __launch_bounds__(kSwigluWave)
 swiglu_clamp_quant_wave_kernel(
     const scalar_t* __restrict__ input,
@@ -609,18 +557,15 @@ swiglu_clamp_quant_wave_kernel(
 #pragma unroll
     for (int c = 0; c < nchunks; ++c) {
       const int idx = (c * kWarp + lane) * VEC;
-      scalar_t gate_values[VEC];
-      scalar_t up_values[VEC];
-      *reinterpret_cast<InputVec*>(gate_values) =
+      const InputVec gate_values =
           *reinterpret_cast<const InputVec*>(gate_base + idx);
-      *reinterpret_cast<InputVec*>(up_values) =
+      const InputVec up_values =
           *reinterpret_cast<const InputVec*>(up_base + idx);
 #pragma unroll
       for (int i = 0; i < VEC; ++i) {
-        y[c][i] = swiglu_clamp_silu_mul_f<scalar_t, mode>(
-            static_cast<float>(gate_values[i]),
-            static_cast<float>(up_values[i]),
-            limit);
+        y[c][i] = static_cast<float>(
+            swiglu_clamp_value<scalar_t, false, round_silu>(
+                gate_values.val[i], up_values.val[i], limit));
         row_max = fmaxf(row_max, fabsf(y[c][i]));
       }
     }
@@ -640,17 +585,17 @@ swiglu_clamp_quant_wave_kernel(
 #pragma unroll
     for (int c = 0; c < nchunks; ++c) {
       const int idx = (c * kWarp + lane) * VEC;
-      uint32_t packed[VEC / 4];
+      OutputVec packed;
 #pragma unroll
       for (int i = 0; i < VEC / 4; ++i) {
-        packed[i] = swiglu_clamp_float4_to_int8x4_rn(
+        packed.val[i] = swiglu_clamp_float4_to_int8x4_rn(
             y[c][4 * i] * inv_scale,
             y[c][4 * i + 1] * inv_scale,
             y[c][4 * i + 2] * inv_scale,
             y[c][4 * i + 3] * inv_scale);
       }
       *reinterpret_cast<OutputVec*>(out_base + idx) =
-          *reinterpret_cast<OutputVec*>(packed);
+          packed;
     }
   }
 }
@@ -664,16 +609,8 @@ static inline bool swiglu_clamp_quant_force_legacy() {
   return swiglu_clamp_quant_env_flag("LIGHTOP_SWIGLU_CLAMP_QUANT_LEGACY");
 }
 
-// Opt-in to reproducing the legacy kernel's intermediate rounding bit for bit,
-// at roughly half the bandwidth. Only useful for A/B-ing against the legacy
-// kernel; the FP32 default is the more accurate of the two.
-static inline bool swiglu_clamp_quant_fast_exact() {
-  return swiglu_clamp_quant_env_flag("LIGHTOP_SWIGLU_CLAMP_QUANT_EXACT");
-}
-
-template <typename scalar_t, int VEC, int nchunks, bool ep>
+template <typename scalar_t, int VEC, int nchunks, bool ep, bool round_silu>
 void launch_swiglu_clamp_quant_wave(
-    SwigluFastMode mode,
     const torch::Tensor& input,
     torch::Tensor& output,
     torch::Tensor& scales,
@@ -683,37 +620,18 @@ void launch_swiglu_clamp_quant_wave(
     const int32_t* mask_m,
     dim3 grid,
     cudaStream_t stream) {
-#define LIGHTOP_SWIGLU_FAST_LAUNCH(MODE)                                   \
-  swiglu_clamp_quant_wave_kernel<scalar_t, VEC, nchunks, ep, MODE>         \
-      <<<grid, kSwigluWave, 0, stream>>>(                                  \
-          input.data_ptr<scalar_t>(),                                      \
-          output.data_ptr<int8_t>(),                                       \
-          scales.data_ptr<float>(),                                        \
-          num_tokens,                                                      \
-          limit,                                                           \
-          tokens_per_expert,                                               \
-          mask_m)
-  switch (mode) {
-    case SwigluFastMode::kRoundProduct:
-      LIGHTOP_SWIGLU_FAST_LAUNCH(SwigluFastMode::kRoundProduct);
-      break;
-    case SwigluFastMode::kFp32:
-      LIGHTOP_SWIGLU_FAST_LAUNCH(SwigluFastMode::kFp32);
-      break;
-    case SwigluFastMode::kRoundSilu:
-    default:
-      LIGHTOP_SWIGLU_FAST_LAUNCH(SwigluFastMode::kRoundSilu);
-      break;
-  }
-#undef LIGHTOP_SWIGLU_FAST_LAUNCH
+  swiglu_clamp_quant_wave_kernel<scalar_t, VEC, nchunks, ep, round_silu>
+      <<<grid, kSwigluWave, 0, stream>>>(
+          input.data_ptr<scalar_t>(), output.data_ptr<int8_t>(),
+          scales.data_ptr<float>(), num_tokens, limit, tokens_per_expert,
+          mask_m);
 }
 
 // Returns false when the shape/alignment is not covered, so the caller falls
 // back to the legacy kernel. LIGHTOP_SWIGLU_CLAMP_QUANT_LEGACY=1 forces that
 // fallback as an escape hatch.
-template <typename scalar_t, bool ep>
+template <typename scalar_t, bool ep, bool round_silu>
 bool try_launch_swiglu_clamp_quant_fast(
-    SwigluFastMode mode,
     const torch::Tensor& input,
     torch::Tensor& output,
     torch::Tensor& scales,
@@ -724,6 +642,13 @@ bool try_launch_swiglu_clamp_quant_fast(
     dim3 grid,
     cudaStream_t stream) {
   if (swiglu_clamp_quant_force_legacy()) {
+    return false;
+  }
+  // A single wave serializes more elements per lane. Keep the block-reduction
+  // path for small grids, where that latency outweighs the throughput benefit.
+  // EP uses the launch hint, not the allocated capacity or a device-side read.
+  const uint64_t blocks = static_cast<uint64_t>(grid.x) * grid.y;
+  if (blocks < (ep ? 512 : 256)) {
     return false;
   }
   constexpr int kWarp = kSwigluWave;
@@ -746,8 +671,8 @@ bool try_launch_swiglu_clamp_quant_fast(
   const int64_t num_tokens = input.numel() / (2 * static_cast<int64_t>(d));
 #define LIGHTOP_SWIGLU_FAST_CASE(V, N)                                      \
   if (vec == V && nchunks == N) {                                           \
-    launch_swiglu_clamp_quant_wave<scalar_t, V, N, ep>(                     \
-        mode, input, output, scales, num_tokens, limit, tokens_per_expert,  \
+    launch_swiglu_clamp_quant_wave<scalar_t, V, N, ep, round_silu>(         \
+        input, output, scales, num_tokens, limit, tokens_per_expert,        \
         mask_m, grid, stream);                                              \
     return true;                                                            \
   }
@@ -773,6 +698,24 @@ void launch_swiglu_clamp_quant(
     const int32_t* mask_m,
     dim3 grid,
     cudaStream_t stream) {
+  const int legacy_vec =
+      d <= 512 && d % 2 == 0 ? 2 :
+      d <= 8192 && d % 8 == 0 ? 8 :
+      d <= 16384 && d % 16 == 0 ? 16 : 1;
+  const uintptr_t in_addr =
+      reinterpret_cast<uintptr_t>(input.data_ptr<scalar_t>());
+  const uintptr_t out_addr =
+      reinterpret_cast<uintptr_t>(output.data_ptr<int8_t>());
+  if (in_addr % (legacy_vec * sizeof(scalar_t)) != 0 ||
+      out_addr % legacy_vec != 0) {
+    swiglu_clamp_quant_scalar_kernel<
+        scalar_t, 1024, ep, use_gelu, apply_smooth, round_silu>
+        <<<grid, 1024, 0, stream>>>(
+            input.data_ptr<scalar_t>(), smooth_scale,
+            output.data_ptr<int8_t>(), scales.data_ptr<float>(), d, limit,
+            tokens_per_expert, mask_m);
+    return;
+  }
 #ifdef USE_ROCM
   if constexpr (std::is_same_v<scalar_t, c10::BFloat16> && ep && use_gelu) {
     if (d == 1024 && tokens_per_expert >= 8192 && prepare_gelu_bf16_table(stream)) {
@@ -789,15 +732,8 @@ void launch_swiglu_clamp_quant(
   }
 #endif
   if constexpr (!use_gelu && !apply_smooth && sizeof(scalar_t) == 2) {
-    // round_silu picks where the legacy kernel rounds the activation; the fast
-    // path does not round it at all, so the flag only matters in exact mode.
-    const SwigluFastMode mode =
-        swiglu_clamp_quant_fast_exact()
-            ? (round_silu ? SwigluFastMode::kRoundSilu
-                          : SwigluFastMode::kRoundProduct)
-            : SwigluFastMode::kFp32;
-    if (try_launch_swiglu_clamp_quant_fast<scalar_t, ep>(
-            mode, input, output, scales, d, limit, tokens_per_expert, mask_m,
+    if (try_launch_swiglu_clamp_quant_fast<scalar_t, ep, round_silu>(
+            input, output, scales, d, limit, tokens_per_expert, mask_m,
             grid, stream)) {
       return;
     }
@@ -970,6 +906,8 @@ static void fuse_silu_mul_clamp_quant_impl(
       const bool draft_layout =
           num_experts == 16 || num_experts == 8 || num_experts == 4;
       if (input.scalar_type() == at::ScalarType::BFloat16 && d == 2304 &&
+          reinterpret_cast<uintptr_t>(input.data_ptr()) % 8 == 0 &&
+          reinterpret_cast<uintptr_t>(output.data_ptr()) % 4 == 0 &&
           !use_gelu && smooth_scale_ptr == nullptr &&
           (verify_layout || draft_layout) &&
           std::strncmp(
