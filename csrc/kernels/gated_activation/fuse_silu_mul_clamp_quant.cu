@@ -51,7 +51,22 @@ static inline __device__ int8_t swiglu_clamp_float_to_int8_rn(float x) {
 #endif
 }
 
-template <typename scalar_t, bool use_gelu, bool round_silu>
+template <typename scalar_t, bool native_bf16>
+__device__ __forceinline__ scalar_t swiglu_clamp_cast(float value) {
+#if defined(__gfx938__) && __has_builtin(__builtin_hcu_cvt_bf16_f32)
+  if constexpr (native_bf16 && std::is_same_v<scalar_t, c10::BFloat16>) {
+    scalar_t result;
+    const uint16_t bits = static_cast<uint16_t>(
+        __builtin_hcu_cvt_bf16_f32(value, false, false));
+    // C10 canonicalizes every NaN; the instruction preserves its payload.
+    result.x = value != value ? uint16_t(0x7fc0) : bits;
+    return result;
+  }
+#endif
+  return static_cast<scalar_t>(value);
+}
+
+template <typename scalar_t, bool use_gelu, bool round_silu, bool native_bf16 = false>
 __device__ __forceinline__ scalar_t swiglu_clamp_value(
     scalar_t gate, scalar_t up, float limit) {
   float gate_f = static_cast<float>(gate);
@@ -74,8 +89,8 @@ __device__ __forceinline__ scalar_t swiglu_clamp_value(
   // Preserve either a materialized SiLU or a single SiLU/multiply output rounding.
   gate_f = gate_f > limit ? limit : gate_f;
   up_f = up_f < -limit ? -limit : (up_f > limit ? limit : up_f);
-  const scalar_t gate_clamped = static_cast<scalar_t>(gate_f);
-  const scalar_t up_clamped = static_cast<scalar_t>(up_f);
+  const scalar_t gate_clamped = swiglu_clamp_cast<scalar_t, native_bf16>(gate_f);
+  const scalar_t up_clamped = swiglu_clamp_cast<scalar_t, native_bf16>(up_f);
   constexpr float log2e = 1.44269504088896340736f;
 #ifdef USE_ROCM
   const float exp_value =
@@ -86,10 +101,12 @@ __device__ __forceinline__ scalar_t swiglu_clamp_value(
   const float activated_fp32 =
       static_cast<float>(gate_clamped) / (1.0f + exp_value);
   if constexpr (round_silu) {
-    const scalar_t activated = static_cast<scalar_t>(activated_fp32);
-    return static_cast<scalar_t>(activated * up_clamped);
+    const scalar_t activated = swiglu_clamp_cast<scalar_t, native_bf16>(activated_fp32);
+    return swiglu_clamp_cast<scalar_t, native_bf16>(
+        static_cast<float>(activated) * static_cast<float>(up_clamped));
   } else {
-    return static_cast<scalar_t>(activated_fp32 * static_cast<float>(up_clamped));
+    return swiglu_clamp_cast<scalar_t, native_bf16>(
+        activated_fp32 * static_cast<float>(up_clamped));
   }
 }
 
@@ -564,7 +581,7 @@ swiglu_clamp_quant_wave_kernel(
 #pragma unroll
       for (int i = 0; i < VEC; ++i) {
         y[c][i] = static_cast<float>(
-            swiglu_clamp_value<scalar_t, false, round_silu>(
+            swiglu_clamp_value<scalar_t, false, round_silu, true>(
                 gate_values.val[i], up_values.val[i], limit));
         row_max = fmaxf(row_max, fabsf(y[c][i]));
       }
