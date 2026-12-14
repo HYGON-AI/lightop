@@ -236,39 +236,43 @@ __global__ void paged_mqa_logits_metadata(const int batch_size,
     LIGHTOP_STATIC_ASSERT(kAlignedBatchSize % 64 == 0, "Invalid aligned batch size");
     const uint32_t lane_idx = get_lane_idx();
 
-    uint32_t num_segs[kAlignedBatchSize / 64];
+    uint64_t num_segs[kAlignedBatchSize / 64];
 #pragma unroll
     for (uint32_t k = 0; k < kAlignedBatchSize / 64; ++ k) {
         const int& context_len = (k * 64 + lane_idx < batch_size ? *(context_lens + k * 64 + lane_idx) : 0);
-        num_segs[k] = ceil_div(context_len, SPLIT_KV);
+        num_segs[k] = (static_cast<uint64_t>(context_len) + SPLIT_KV - 1) / SPLIT_KV;
     }
 
-    __shared__ uint32_t prefix_sum[kAlignedBatchSize];
-    uint32_t sum = 0;
+    __shared__ uint64_t prefix_sum[kAlignedBatchSize];
+    uint64_t sum = 0;
 #pragma unroll
     for (uint32_t k = 0; k < kAlignedBatchSize / 64; ++ k) {
-        uint32_t x = num_segs[k];
+        uint64_t x = num_segs[k];
 #pragma unroll
         for (uint32_t offset = 1; offset < 64; offset <<= 1) {
-            const uint32_t& y = __shfl_up_sync(0xffffffffffffffff, x, offset);
+            const uint64_t y =
+                uint64_t(__shfl_up_sync(0xffffffffffffffff, uint32_t(x), offset)) |
+                (uint64_t(__shfl_up_sync(0xffffffffffffffff, uint32_t(x >> 32), offset)) << 32);
             x += (lane_idx >= offset ? y : 0);
         }
         x += sum;
         prefix_sum[k * 64 + lane_idx] = x;
-        sum = __shfl_sync(0xffffffffffffffff, x, 63);
+        sum = uint64_t(__shfl_sync(0xffffffffffffffff, uint32_t(x), 63)) |
+              (uint64_t(__shfl_sync(0xffffffffffffffff, uint32_t(x >> 32), 63)) << 32);
     }
+    __syncthreads();
 
-    const uint32_t& q = sum / kNumSMs, r = sum % kNumSMs;
+    const uint64_t q = sum / kNumSMs, r = sum % kNumSMs;
     for (uint32_t sm_idx = lane_idx; sm_idx <= kNumSMs; sm_idx += 64) {
-        uint32_t seg_starts = sm_idx * q + min(sm_idx, r);
+        const uint64_t seg_starts = sm_idx * q + (sm_idx < r ? sm_idx : r);
         int q_idx = 0;
         while (q_idx < batch_size and prefix_sum[q_idx] <= seg_starts)
             ++ q_idx;
-        const int& kv_split_idx = (q_idx == 0 ? seg_starts : seg_starts - prefix_sum[q_idx - 1]);
-        __syncthreads();
+        const uint64_t kv_split_idx = q_idx == batch_size ? 0 :
+            (q_idx == 0 ? seg_starts : seg_starts - prefix_sum[q_idx - 1]);
 
         schedule_metadata[sm_idx * 2] = q_idx;
-        schedule_metadata[sm_idx * 2 + 1] = kv_split_idx;
+        schedule_metadata[sm_idx * 2 + 1] = static_cast<int>(kv_split_idx);
     }
 }
 

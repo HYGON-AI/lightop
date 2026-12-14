@@ -76,32 +76,37 @@ __device__ __forceinline__ float weighted_logits(
     return sum;
 }
 
+__device__ __forceinline__ void store_logits_tail_vector(
+    float* output, int64_t column, int first_unwritten) {
+    if (column >= first_unwritten) {
+        *reinterpret_cast<uint4*>(output) =
+            make_uint4(0xff800000u, 0xff800000u, 0xff800000u, 0xff800000u);
+    } else if (column + 3 >= first_unwritten) {
+#pragma unroll
+        for (int item = 0; item < 4; ++item) {
+            if (column + item >= first_unwritten) {
+                output[item] = -INFINITY;
+            }
+        }
+    }
+}
+
 __global__ void clear_grouped_logits_tail(
     float* output, const int32_t* lengths, int64_t rows,
     int64_t output_stride, int max_context_len) {
     const int64_t vectors = rows * output_stride / 4;
-    const uint4 negative_infinity =
-        make_uint4(0xff800000u, 0xff800000u, 0xff800000u, 0xff800000u);
     for (int64_t vector = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
          vector < vectors; vector += int64_t(gridDim.x) * blockDim.x) {
         const int64_t index = vector * 4;
         const int row = index / output_stride;
         const int column = index % output_stride;
         const int length = max(0, min(max_context_len, lengths[row]));
-        if (column >= length) {
-            *reinterpret_cast<uint4*>(output + index) = negative_infinity;
-        } else if (column + 3 >= length) {
-#pragma unroll
-            for (int item = 0; item < 4; ++item) {
-                if (column + item >= length) {
-                    output[index + item] = -INFINITY;
-                }
-            }
-        }
+        store_logits_tail_vector(output + index, column, length);
     }
 }
 
-template <int Waves, int Tiles, int RowsPerGroup, bool SplitRequests = false>
+template <int Waves, int Tiles, int RowsPerGroup, bool SplitRequests = false,
+          bool FuseTailClear = false>
 __attribute__((amdgpu_flat_work_group_size(Waves * 64, Waves * 64)))
 __global__ void grouped_int8_paged_mqa_logits_kernel(
     const uint8_t* q, const uint8_t* kv, int64_t kv_stride,
@@ -128,6 +133,28 @@ __global__ void grouped_int8_paged_mqa_logits_kernel(
         longest = max(longest, row_lengths[row]);
     }
 
+    constexpr int kChunkSize = Waves * kPageSize * Tiles;
+    if constexpr (FuseTailClear) {
+        // The logits loop writes every column below this boundary, including
+        // each shorter row's causal mask. Only the remaining suffix needs
+        // initialization; row groups have disjoint outputs and need no barrier.
+        const int first_unwritten = min(
+            (longest + kChunkSize - 1) / kChunkSize * kChunkSize,
+            max_context_len);
+        for (int row = 0; row < valid_rows; ++row) {
+            float* row_output = output + int64_t(first_row + row) * output_stride;
+            for (int64_t vector = first_unwritten / 4
+                                     + int64_t(blockIdx.x) * blockDim.x
+                                     + threadIdx.x;
+                 vector < output_stride / 4;
+                 vector += int64_t(gridDim.x) * blockDim.x) {
+                const int64_t column = vector * 4;
+                store_logits_tail_vector(
+                    row_output + column, column, first_unwritten);
+            }
+        }
+    }
+
     Int8Operand queries[RowsPerGroup][2][2];
     float head_weights[RowsPerGroup][8];
 #pragma unroll
@@ -151,7 +178,6 @@ __global__ void grouped_int8_paged_mqa_logits_kernel(
         }
     }
 
-    constexpr int kChunkSize = Waves * kPageSize * Tiles;
     const int chunks = (longest + kChunkSize - 1) / kChunkSize;
     for (int chunk = blockIdx.x; chunk < chunks; chunk += gridDim.x) {
         const int start = chunk * kChunkSize;
@@ -220,7 +246,8 @@ __global__ void grouped_int8_paged_mqa_logits_kernel(
     }
 }
 
-template <int Waves, int Tiles, int RowsPerGroup, bool SplitRequests = false>
+template <int Waves, int Tiles, int RowsPerGroup, bool SplitRequests = false,
+          bool FuseTailClear = false>
 void launch_grouped_logits(
     const torch::Tensor& q, const torch::Tensor& kv,
     const torch::Tensor& weights, const torch::Tensor& lengths,
@@ -233,7 +260,8 @@ void launch_grouped_logits(
         ? (rows_per_request - 1) / RowsPerGroup + 1 : 1;
     const int64_t requests = q.size(0) / rows_per_request;
     const dim3 grid(std::min(persistent_ctas, chunks), requests * groups_per_request);
-    grouped_int8_paged_mqa_logits_kernel<Waves, Tiles, RowsPerGroup, SplitRequests>
+    grouped_int8_paged_mqa_logits_kernel<Waves, Tiles, RowsPerGroup,
+                                         SplitRequests, FuseTailClear>
         <<<grid, Waves * 64, 0, stream>>>(
             reinterpret_cast<const uint8_t*>(q.data_ptr()),
             reinterpret_cast<const uint8_t*>(kv.data_ptr()), kv.stride(0),
@@ -243,7 +271,7 @@ void launch_grouped_logits(
             rows_per_request, max_context_len);
 }
 
-template <int Waves, int Tiles>
+template <int Waves, int Tiles, bool FuseTailClear = false>
 void dispatch_grouped_logits(
     const torch::Tensor& q, const torch::Tensor& kv,
     const torch::Tensor& weights, const torch::Tensor& lengths,
@@ -255,37 +283,37 @@ void dispatch_grouped_logits(
     // into bounded groups; a final partial group never crosses a request.
     switch (rows_per_request) {
         case 1:
-            launch_grouped_logits<Waves, Tiles, 1>(q, kv, weights, lengths,
+            launch_grouped_logits<Waves, Tiles, 1, false, FuseTailClear>(q, kv, weights, lengths,
                 block_table, output, rows_per_request, max_context_len,
                 persistent_ctas, stream);
             break;
         case 2:
-            launch_grouped_logits<Waves, Tiles, 2>(q, kv, weights, lengths,
+            launch_grouped_logits<Waves, Tiles, 2, false, FuseTailClear>(q, kv, weights, lengths,
                 block_table, output, rows_per_request, max_context_len,
                 persistent_ctas, stream);
             break;
         case 3:
-            launch_grouped_logits<Waves, Tiles, 3>(q, kv, weights, lengths,
+            launch_grouped_logits<Waves, Tiles, 3, false, FuseTailClear>(q, kv, weights, lengths,
                 block_table, output, rows_per_request, max_context_len,
                 persistent_ctas, stream);
             break;
         case 4:
-            launch_grouped_logits<Waves, Tiles, 4>(q, kv, weights, lengths,
+            launch_grouped_logits<Waves, Tiles, 4, false, FuseTailClear>(q, kv, weights, lengths,
                 block_table, output, rows_per_request, max_context_len,
                 persistent_ctas, stream);
             break;
         case 5:
-            launch_grouped_logits<Waves, Tiles, 5>(q, kv, weights, lengths,
+            launch_grouped_logits<Waves, Tiles, 5, false, FuseTailClear>(q, kv, weights, lengths,
                 block_table, output, rows_per_request, max_context_len,
                 persistent_ctas, stream);
             break;
         case 6:
-            launch_grouped_logits<Waves, Tiles, 6>(q, kv, weights, lengths,
+            launch_grouped_logits<Waves, Tiles, 6, false, FuseTailClear>(q, kv, weights, lengths,
                 block_table, output, rows_per_request, max_context_len,
                 persistent_ctas, stream);
             break;
         default:
-            launch_grouped_logits<Waves, Tiles, kMaxRowsPerGroup, true>(
+            launch_grouped_logits<Waves, Tiles, kMaxRowsPerGroup, true, FuseTailClear>(
                 q, kv, weights, lengths, block_table, output, rows_per_request,
                 max_context_len, persistent_ctas, stream);
     }
@@ -319,7 +347,8 @@ bool supports_grouped_int8_layout(
 
 }  // namespace
 
-torch::Tensor paged_mqa_logits_grouped_int8(
+template <bool FuseTailClear>
+static torch::Tensor grouped_int8_logits_impl(
     const torch::Tensor& q, const torch::Tensor& kv,
     const torch::Tensor& weights, const torch::Tensor& lengths,
     const torch::Tensor& block_table, int64_t max_context_len,
@@ -360,27 +389,51 @@ torch::Tensor paged_mqa_logits_grouped_int8(
     auto storage = torch::empty(
         {q.size(0), (max_context_len + 63) / 64 * 64}, q.options().dtype(at::kFloat));
     const auto stream = at::cuda::getCurrentCUDAStream(q.get_device());
-    const int64_t vectors = storage.numel() / 4;
-    clear_grouped_logits_tail<<<std::min<int64_t>(640, (vectors + 255) / 256),
-                                256, 0, stream>>>(
-        storage.data_ptr<float>(), lengths.data_ptr<int32_t>(), q.size(0),
-        storage.size(1), max_context_len);
+    if constexpr (!FuseTailClear) {
+        const int64_t vectors = storage.numel() / 4;
+        clear_grouped_logits_tail<<<std::min<int64_t>(640, (vectors + 255) / 256),
+                                    256, 0, stream>>>(
+            storage.data_ptr<float>(), lengths.data_ptr<int32_t>(), q.size(0),
+            storage.size(1), max_context_len);
+    }
 
     if (waves == 2 && tiles == 1) {
-        dispatch_grouped_logits<2, 1>(q, kv, weights, lengths, block_table,
+        dispatch_grouped_logits<2, 1, FuseTailClear>(q, kv, weights, lengths, block_table,
             storage, rows_per_request, max_context_len, persistent_ctas, stream);
     } else if (waves == 2 && tiles == 2) {
-        dispatch_grouped_logits<2, 2>(q, kv, weights, lengths, block_table,
+        dispatch_grouped_logits<2, 2, FuseTailClear>(q, kv, weights, lengths, block_table,
             storage, rows_per_request, max_context_len, persistent_ctas, stream);
     } else if (waves == 4 && tiles == 1) {
-        dispatch_grouped_logits<4, 1>(q, kv, weights, lengths, block_table,
+        dispatch_grouped_logits<4, 1, FuseTailClear>(q, kv, weights, lengths, block_table,
             storage, rows_per_request, max_context_len, persistent_ctas, stream);
     } else {
-        dispatch_grouped_logits<4, 2>(q, kv, weights, lengths, block_table,
+        dispatch_grouped_logits<4, 2, FuseTailClear>(q, kv, weights, lengths, block_table,
             storage, rows_per_request, max_context_len, persistent_ctas, stream);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return storage.slice(1, 0, max_context_len);
+}
+
+torch::Tensor paged_mqa_logits_grouped_int8(
+    const torch::Tensor& q, const torch::Tensor& kv,
+    const torch::Tensor& weights, const torch::Tensor& lengths,
+    const torch::Tensor& block_table, int64_t max_context_len,
+    int64_t persistent_ctas, int64_t waves, int64_t tiles,
+    int64_t rows_per_request) {
+    return grouped_int8_logits_impl<false>(
+        q, kv, weights, lengths, block_table, max_context_len,
+        persistent_ctas, waves, tiles, rows_per_request);
+}
+
+torch::Tensor paged_mqa_logits_grouped_int8_fused_tail(
+    const torch::Tensor& q, const torch::Tensor& kv,
+    const torch::Tensor& weights, const torch::Tensor& lengths,
+    const torch::Tensor& block_table, int64_t max_context_len,
+    int64_t persistent_ctas, int64_t waves, int64_t tiles,
+    int64_t rows_per_request) {
+    return grouped_int8_logits_impl<true>(
+        q, kv, weights, lengths, block_table, max_context_len,
+        persistent_ctas, waves, tiles, rows_per_request);
 }
 
 }  // namespace lightop::deep_gemm

@@ -6,6 +6,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/native/cuda/MemoryAccess.cuh>
 #include <cmath>
+#include <cstdint>
 
 
 
@@ -255,6 +256,162 @@ __device__ __forceinline__ T gelu_tanh_kernel(const T& x) {
 }
 
 
+// Standalone elementwise activation entry points. They reuse the same
+// silu_kernel / gelu_kernel / gelu_tanh_kernel functors as the gated
+// silu_and_mul / gelu_and_mul operators above, so the activation math has a
+// single implementation. The fused kernels multiply the activation result by
+// the gate; these kernels only write the activation result.
+template <typename scalar_t, scalar_t (*ACT_FN)(const scalar_t&), int VEC>
+__global__ void act_elementwise_kernel(
+    scalar_t* __restrict__ out,
+    const scalar_t* __restrict__ input,
+    const int64_t n) {
+  using VecType = at::native::memory::aligned_vector<scalar_t, VEC>;
+  const int64_t stride = (int64_t)gridDim.x * blockDim.x * VEC;
+  for (int64_t idx = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * VEC;
+       idx < n;
+       idx += stride) {
+    if (idx + VEC <= n) {
+      const VecType in_vec = *reinterpret_cast<const VecType*>(input + idx);
+      VecType out_vec;
+      #pragma unroll
+      for (int i = 0; i < VEC; ++i) {
+        out_vec.val[i] = ACT_FN(in_vec.val[i]);
+      }
+      *reinterpret_cast<VecType*>(out + idx) = out_vec;
+    } else {
+      #pragma unroll
+      for (int i = 0; i < VEC; ++i) {
+        const int64_t j = idx + i;
+        if (j < n) {
+          out[j] = ACT_FN(input[j]);
+        }
+      }
+    }
+  }
+}
+
+template <typename scalar_t, scalar_t (*ACT_FN)(const scalar_t&)>
+__global__ void act_elementwise_scalar_kernel(
+    scalar_t* __restrict__ out,
+    const scalar_t* __restrict__ input,
+    const int64_t n) {
+  const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+  for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+       idx < n;
+       idx += stride) {
+    out[idx] = ACT_FN(input[idx]);
+  }
+}
+
+template <typename scalar_t, scalar_t (*ACT_FN)(const scalar_t&)>
+void launch_act_elementwise(
+    const scalar_t* input,
+    scalar_t* output,
+    int64_t n,
+    cudaStream_t stream) {
+  constexpr int kBlock = 256;
+  constexpr int kVec = sizeof(scalar_t) == 2 ? 8 : 4;
+  constexpr int64_t kMaxGrid = 2147483647LL;
+  const int64_t vec_bytes = (int64_t)kVec * sizeof(scalar_t);
+  const bool aligned =
+      reinterpret_cast<std::uintptr_t>(input) % vec_bytes == 0 &&
+      reinterpret_cast<std::uintptr_t>(output) % vec_bytes == 0;
+  if (aligned) {
+    const int64_t elements_per_block = (int64_t)kBlock * kVec;
+    int64_t blocks = (n + elements_per_block - 1) / elements_per_block;
+    if (blocks > kMaxGrid) {
+      blocks = kMaxGrid;
+    }
+    act_elementwise_kernel<scalar_t, ACT_FN, kVec><<<(int)blocks, kBlock, 0, stream>>>(
+        output, input, n);
+  } else {
+    int64_t blocks = (n + kBlock - 1) / kBlock;
+    if (blocks > kMaxGrid) {
+      blocks = kMaxGrid;
+    }
+    act_elementwise_scalar_kernel<scalar_t, ACT_FN><<<(int)blocks, kBlock, 0, stream>>>(
+        output, input, n);
+  }
+}
+
+void check_act_elementwise_tensors(
+    const torch::Tensor& input,
+    const torch::Tensor& output,
+    const char* op_name) {
+  TORCH_CHECK(input.is_cuda(), op_name, ": input must be CUDA/HIP tensor");
+  TORCH_CHECK(output.is_cuda(), op_name, ": output must be CUDA/HIP tensor");
+  TORCH_CHECK(input.is_contiguous(), op_name, ": input must be contiguous");
+  TORCH_CHECK(output.is_contiguous(), op_name, ": output must be contiguous");
+  TORCH_CHECK(input.sizes() == output.sizes(), op_name, ": shape mismatch");
+  TORCH_CHECK(
+      input.scalar_type() == output.scalar_type(),
+      op_name, ": dtype mismatch between input and output");
+  TORCH_CHECK(
+      input.device() == output.device(),
+      op_name, ": input and output must live on the same device");
+  TORCH_CHECK(
+      input.scalar_type() == at::kHalf || input.scalar_type() == at::kBFloat16 ||
+          input.scalar_type() == at::kFloat,
+      op_name, ": only float16/bfloat16/float32 are supported");
+}
+
+void silu_opt_impl(const torch::Tensor& input, torch::Tensor& output) {
+  check_act_elementwise_tensors(input, output, "silu_opt");
+  const int64_t n = input.numel();
+  if (n == 0) {
+    return;
+  }
+  const at::cuda::OptionalCUDAGuard device_guard(input.device());
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      at::ScalarType::Half,
+      at::ScalarType::BFloat16,
+      input.scalar_type(), "silu_opt", [&] {
+        launch_act_elementwise<scalar_t, silu_kernel<scalar_t>>(
+            input.data_ptr<scalar_t>(),
+            output.data_ptr<scalar_t>(),
+            n,
+            stream);
+      });
+}
+
+void gelu_opt_impl(
+    const torch::Tensor& input,
+    torch::Tensor& output,
+    bool use_tanh) {
+  check_act_elementwise_tensors(input, output, "gelu_opt");
+  const int64_t n = input.numel();
+  if (n == 0) {
+    return;
+  }
+  const at::cuda::OptionalCUDAGuard device_guard(input.device());
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  if (use_tanh) {
+    AT_DISPATCH_FLOATING_TYPES_AND2(
+        at::ScalarType::Half,
+        at::ScalarType::BFloat16,
+        input.scalar_type(), "gelu_opt_tanh", [&] {
+          launch_act_elementwise<scalar_t, gelu_tanh_kernel<scalar_t>>(
+              input.data_ptr<scalar_t>(),
+              output.data_ptr<scalar_t>(),
+              n,
+              stream);
+        });
+  } else {
+    AT_DISPATCH_FLOATING_TYPES_AND2(
+        at::ScalarType::Half,
+        at::ScalarType::BFloat16,
+        input.scalar_type(), "gelu_opt_none", [&] {
+          launch_act_elementwise<scalar_t, gelu_kernel<scalar_t>>(
+              input.data_ptr<scalar_t>(),
+              output.data_ptr<scalar_t>(),
+              n,
+              stream);
+        });
+  }
+}
+
 #define LAUNCH_ACTIVATION_GATE_KERNEL(KERNEL, ACT_FIRST)                       \
   int d = input.size(-1) / 2;                                                  \
   int64_t num_tokens = input.numel() / input.size(-1);                         \
@@ -325,6 +482,41 @@ void gelu_tanh_and_mul_opt(torch::Tensor& out,
                        torch::Tensor& input) 
 {
   LAUNCH_ACTIVATION_GATE_KERNEL(gelu_tanh_kernel, true);
+}
+
+torch::Tensor silu_opt(const torch::Tensor& input) {
+  auto output = torch::empty_like(input);
+  silu_opt_impl(input, output);
+  return output;
+}
+
+torch::Tensor silu_opt_out(const torch::Tensor& input, torch::Tensor& output) {
+  silu_opt_impl(input, output);
+  return output;
+}
+
+torch::Tensor gelu_opt(
+    const torch::Tensor& input,
+    c10::string_view approximate) {
+  const bool use_tanh = (approximate == "tanh");
+  TORCH_CHECK(
+      approximate == "none" || use_tanh,
+      "gelu_opt: approximate must be none|tanh");
+  auto output = torch::empty_like(input);
+  gelu_opt_impl(input, output, use_tanh);
+  return output;
+}
+
+torch::Tensor gelu_opt_out(
+    const torch::Tensor& input,
+    torch::Tensor& output,
+    c10::string_view approximate) {
+  const bool use_tanh = (approximate == "tanh");
+  TORCH_CHECK(
+      approximate == "none" || use_tanh,
+      "gelu_opt: approximate must be none|tanh");
+  gelu_opt_impl(input, output, use_tanh);
+  return output;
 }
 
 }  

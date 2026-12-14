@@ -54,7 +54,7 @@ def _table(arch, cu):
             raise ValueError(f"Missing architecture and CU count in {path}")
         for row in reader:
             if legacy:
-                # The old unqualified X3 table was tuned exclusively on this device.
+                # The old unqualified table was tuned exclusively on this device.
                 if (arch, cu) != ("gfx936", 80):
                     continue
             elif row["arch"] != arch or int(row["cu_count"]) != cu:

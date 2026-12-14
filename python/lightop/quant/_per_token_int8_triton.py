@@ -7,7 +7,7 @@ from triton.language.extra import libdevice
 
 @triton.jit
 def per_token_quant_int8_segments_kernel(X,Q,S,D:tl.constexpr,B:tl.constexpr):
-    row=tl.program_id(0)
+    row=tl.program_id(0).to(tl.int64)
     col=tl.arange(0,B)
     x0=tl.load(X+row*D+col).to(tl.float32)
     x1=tl.load(X+row*D+B+col).to(tl.float32)

@@ -144,17 +144,20 @@ def test_fp16_small_product_rounds_to_zero(round_silu):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("round_silu", [True, False])
 @pytest.mark.parametrize("nan_in_up", [False, True])
-def test_nan_does_not_change_finite_row_scale(dtype, round_silu, nan_in_up):
+def test_nan_clamp_matches_block_and_finite_reference(dtype, round_silu, nan_in_up):
     hidden = 2048
     x = torch.ones((256, 2 * hidden), dtype=dtype, device="cuda")
     x[0, hidden if nan_in_up else 0] = float("nan")
     q, scale = fuse_silu_mul_clamp_quant(x, LIMIT, round_silu=round_silu)
     with legacy_kernel(True):
         old_q, old_scale = fuse_silu_mul_clamp_quant(x, LIMIT, round_silu=round_silu)
-    assert torch.equal(scale, old_scale)
-    assert torch.equal(q[:, 1:], old_q[:, 1:])
+    _assert_bitexact((q, scale), (old_q, old_scale))
+    # The block path uses fminf(gate, limit) and fmaxf(up, -limit).
+    # With one NaN operand the finite operand wins before quantization.
     clean = torch.ones_like(x)
-    _, reference_scale = _reference(clean, LIMIT, round_silu)
+    clean[0, hidden if nan_in_up else 0] = -LIMIT if nan_in_up else LIMIT
+    reference_q, reference_scale = _reference(clean, LIMIT, round_silu)
+    assert torch.equal(q, reference_q)
     torch.testing.assert_close(scale, reference_scale, rtol=1e-6, atol=1e-8)
 
 

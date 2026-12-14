@@ -280,6 +280,71 @@ def test_gfx936_ep_compact_rows_match_fallback(
             assert torch.equal(scales, expected_scales)
 
 
+@pytest.mark.parametrize(
+    "capacity, live, hidden, fast, expect_lut",
+    [
+        (33, 29, 2304, True, True),
+        (257, 253, 2304, True, True),
+        (257, 0, 2304, True, True),
+        (8192, 8187, 2304, None, True),
+        (8192, 8187, 2304, False, False),
+        (8191, 37, 2304, None, False),
+        (7, 7, 512, True, False),
+    ],
+)
+def test_gfx936_ep_flat_silu_clamp_quant(
+    capacity, live, hidden, fast, expect_lut, tmp_path
+):
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires an HCU device")
+    if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx936"):
+        pytest.skip("requires gfx936")
+
+    torch.manual_seed(167)
+    x = torch.randn(1, capacity, 2 * hidden, dtype=torch.bfloat16, device="cuda") * 4
+    x[:, 0] = 0
+    mask = torch.tensor([live], dtype=torch.int32, device=x.device)
+    q = torch.full((1, capacity, hidden), -123, dtype=torch.int8, device=x.device)
+    scales = torch.full((1, capacity, 1), -3.0, dtype=torch.float32, device=x.device)
+    hint = 8192 if capacity >= 8191 else -1
+    options = {} if fast is None else {"prefill_fast": fast}
+
+    def run(limit):
+        return fuse_silu_mul_clamp_quant_ep(x, limit, mask, hint, q, scales, **options)
+
+    # Reuse the same device table across clamp values, including a limit
+    # that is not exactly representable in BF16.
+    for limit in (7.0, 3.14):
+        reference = fuse_silu_mul_clamp_quant_ep(
+            x, limit, mask, hint, prefill_fast=False
+        )
+        q.fill_(-123)
+        scales.fill_(-3.0)
+        actual, actual_scales = run(limit)
+        assert actual is q and actual_scales is scales
+        assert torch.equal(q[:, :live], reference[0][:, :live])
+        assert torch.equal(scales[:, :live], reference[1][:, :live])
+        assert (q[:, live:] == -123).all()
+        assert (scales[:, live:] == -3.0).all()
+
+    # A fallback can produce the same values. Verify the actual device path.
+    torch.cuda.synchronize()
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
+    ) as prof:
+        run(7.0)
+        torch.cuda.synchronize()
+    trace = tmp_path / "flat_ep.json"
+    prof.export_chrome_trace(str(trace))
+    names = [
+        event["name"]
+        for event in json.loads(trace.read_text())["traceEvents"]
+        if event.get("cat") == "kernel"
+    ]
+    assert len(names) == 1, names
+    assert ("swiglu_clamp_quant_flat_lut_kernel" in names[0]) == expect_lut
+
+
 def test_product_rounding_graph_replay_matches_torch():
     x = torch.randn(16, 4608, device="cuda", dtype=torch.bfloat16)
     fuse_silu_mul_clamp_quant(x, 10.0, round_silu=False)

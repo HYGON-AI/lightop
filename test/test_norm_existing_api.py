@@ -12,6 +12,8 @@ import lightop.norm
 
 EXISTING_NORM_APIS = [
     "AddLn",
+    "add_rms_norm_dynamic_quant",
+    "addrmsnormdynamicquant",
     "CeluGN",
     "fuse_fill_rms_x2_concat",
     "fused_add_layer_norm",
@@ -24,7 +26,9 @@ EXISTING_NORM_APIS = [
     "LayerNorm",
     "LayerNormMixedFp32Weight",
     "layer_norm",
+    "mla_qkv_a_rms_norm_dynamic_per_token_quant_sglang",
     "rms_norm_dynamic_per_token_quant",
+    "rms_norm_dynamic_per_token_quant_sglang",
     "rms_norm",
     "rms_norm_per_token_fp8_quant",
     "rms_norm_per_token_quant",

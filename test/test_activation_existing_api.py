@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Compatibility checks for existing LightOp activation exports."""
+"""Compatibility checks for existing and new LightOp activation exports."""
 
 import pytest
 
@@ -42,6 +42,15 @@ CATEGORY_ONLY_ACTIVATION_APIS = [
     "silu_and_mul_opt",
 ]
 
+ELEMENTWISE_ACTIVATION_APIS = [
+    "gelu",
+    "gelu_out",
+    "silu",
+    "silu_out",
+    "log",
+    "log_out",
+]
+
 
 @pytest.mark.parametrize("name", EXISTING_ACTIVATION_APIS)
 def test_existing_activation_api_is_direct_reexport(name):
@@ -49,9 +58,14 @@ def test_existing_activation_api_is_direct_reexport(name):
 
 
 def test_activation_public_api_inventory():
-    assert set(lightop.activation.__all__) == set(EXISTING_ACTIVATION_APIS + CATEGORY_ONLY_ACTIVATION_APIS) | {
-        "lm_fuse_silu_mul_quant"
-    }
+    assert set(lightop.activation.__all__) == set(
+        EXISTING_ACTIVATION_APIS
+        + CATEGORY_ONLY_ACTIVATION_APIS
+        + ELEMENTWISE_ACTIVATION_APIS
+    ) | {"lm_fuse_silu_mul_quant"}
 
     for name in CATEGORY_ONLY_ACTIVATION_APIS:
         assert getattr(lightop.activation, name) is getattr(lightop_native, name)
+
+    for name in ELEMENTWISE_ACTIVATION_APIS:
+        assert getattr(lightop.activation, name) is getattr(lightop, name)

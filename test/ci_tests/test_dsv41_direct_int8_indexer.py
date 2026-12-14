@@ -379,6 +379,47 @@ def test_live_grid_long_walk_and_graph_lengths(heads):
     assert torch.isneginf(cleaned[:,65537:]).all()
 
 
+@pytest.mark.parametrize("rows", [1, 16, 24, 48, 96])
+@pytest.mark.parametrize("heads", [16, 32, 64])
+@pytest.mark.parametrize("clean", [False, True])
+def test_public_dense_int8_invalid_pages_are_masked(rows, heads, clean, monkeypatch):
+    """The public default path masks invalid pages on every supported device.
+
+    Force holes inside the live prefix, including a negative ID other than
+    -1 and an out-of-range physical page. Legitimate zero scores must survive.
+    The oracle uses CPU integer dot products, independently of either kernel.
+    """
+    from lightop.attention import paged_mqa_logits
+
+    monkeypatch.setenv("LIGHTOP_PAGED_MQA_LOGITS_BACKEND", "0")
+    keys, scales, cache = packed_cache(pages=2)
+    width = 321
+    query = torch.arange(rows, dtype=torch.int8).remainder(3).sub(1)
+    query = query[:, None, None].expand(rows, heads, 128).contiguous()
+    q = query[:, None].cuda()
+    weights = torch.ones(rows, heads, device="cuda")
+    table = torch.tensor([0, -1, -2, 2, 1, 0], dtype=torch.int32)
+    table = torch.stack([table.roll(row % 6) for row in range(rows)]).cuda()
+    edges = [321, 0, 1, 63, 64, 65, 127, 128, 129, 191, 192, 193, 255, 256, 257]
+    lengths = torch.tensor([edges[row % len(edges)] for row in range(rows)],
+                           device="cuda", dtype=torch.int32)
+    actual = paged_mqa_logits(q, cache.view(torch.int8), weights, lengths,
+                              table, None, width, clean_logits=clean)
+
+    columns = torch.arange(width)
+    physical = table.cpu()[:, columns // 64].long()
+    slots = physical.clamp(0, 1) * 64 + columns % 64
+    dot = torch.bmm(query.int(), keys.cpu()[slots].int().transpose(1, 2))
+    expected = dot.clamp_min(0).float().sum(1) * scales.cpu()[slots]
+    live = columns[None] < lengths.cpu()[:, None]
+    valid = live & (physical >= 0) & (physical < 2)
+    expected.masked_fill_(~valid, -torch.inf)
+    actual = actual.cpu()
+    checked = torch.ones_like(live) if clean else live
+    assert torch.equal(torch.isneginf(actual[checked]), torch.isneginf(expected[checked]))
+    torch.testing.assert_close(actual[checked], expected[checked], rtol=2e-5, atol=2e-4)
+
+
 @pytest.mark.parametrize("rows", [1, 2, 4, 6, 8, 12, 16, 24, 48, 96])
 def test_dense_row_traversal_preserves_row_pages_and_tails(rows):
     """CTA traversal preserves per-row paged scoring bitwise on visible keys.

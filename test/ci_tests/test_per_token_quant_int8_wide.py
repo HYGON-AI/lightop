@@ -181,3 +181,22 @@ def test_native_per_token_int8_wide_matches_reference(width):
     assert torch.equal(expected[1].view(torch.int32), actual[1].view(torch.int32))
     values, scales = api.per_token_quant_int8(x[:0], use_native=True)
     assert values.shape == (0, width) and scales.shape == (0, 1)
+
+
+@pytest.mark.parametrize("width", [1280, 1792, 2048, 4096, 14336])
+def test_wide_bf16_per_token_quant_int8(width):
+    if not torch.cuda.is_available():
+        pytest.skip("GPU required")
+    from lightop.quant import per_token_quant_int8
+
+    torch.manual_seed(17 + width)
+    x = torch.randn((32, width), device="cuda", dtype=torch.bfloat16)
+    values, scales = per_token_quant_int8(x)
+    assert values.shape == (32, width) and values.dtype == torch.int8
+    assert scales.shape == (32, 1) and scales.dtype == torch.float32
+    ref_scales = x.float().abs().amax(dim=-1, keepdim=True).clamp(min=1e-12) / 127.0
+    ref_vals = torch.clamp(torch.round(x.float() / ref_scales), -127, 127).to(torch.int8)
+    assert torch.max(torch.abs(values.int() - ref_vals.int())).item() <= 1
+    assert torch.allclose(scales, ref_scales, rtol=1e-4, atol=1e-6)
+    empty_vals, empty_scales = per_token_quant_int8(x[:0])
+    assert empty_vals.shape == (0, width) and empty_scales.shape == (0, 1)
