@@ -187,6 +187,35 @@ static __device__ inline float to_float(scalar_t in){
   }
 }
 
+// Fast bf16 SiLU-and-mul: raw 16-bit storage, one reciprocal instead of a
+// division per element. Only used for the large-d, large-batch dispatch.
+template <int VecN, int Block>
+__global__ __launch_bounds__(Block) void act_and_mul_bf16_fast_kernel(
+    uint16_t* __restrict__ out, const uint16_t* __restrict__ input,
+    const int d) {
+  using VecType = at::native::memory::aligned_vector<uint16_t, VecN>;
+  const int64_t token_idx = blockIdx.x;
+  for (int64_t idx = threadIdx.x * VecN; idx < d; idx += Block * VecN) {
+    const int64_t x_index = token_idx * 2 * d + idx;
+    VecType* x1 = (VecType*)(input + x_index);
+    VecType* x2 = (VecType*)(input + x_index + d);
+    VecType* y = (VecType*)(out + token_idx * d + idx);
+    uint16_t r_x1[VecN];
+    uint16_t r_x2[VecN];
+    uint16_t r_y[VecN];
+    *(VecType*)r_x1 = *x1;
+    *(VecType*)r_x2 = *x2;
+#pragma unroll
+    for (int i = 0; i < VecN; i++) {
+      const float x = to_float(r_x1[i]);
+      const float sig = __builtin_amdgcn_rcpf(1.0f + __builtin_amdgcn_exp2f(
+          -x * 1.44269504088896340736f));
+      from_float(r_y[i], x * sig * to_float(r_x2[i]));
+    }
+    *y = *(VecType*)r_y;
+  }
+}
+
 template <typename T>
 __device__ __forceinline__ T silu_kernel(const T& x) {
   float x_float = (float)x;
@@ -315,6 +344,19 @@ __device__ __forceinline__ T gelu_tanh_kernel(const T& x) {
 void silu_and_mul_opt(torch::Tensor& out,    // [..., d]
                   torch::Tensor& input)  // [..., 2 * d]
 {
+  {
+    const int d = input.size(-1) / 2;
+    const int64_t num_tokens = input.numel() / input.size(-1);
+    if (input.scalar_type() == at::ScalarType::BFloat16 && d > 4096 &&
+        d <= 32768 && d % 8 == 0 && num_tokens > 1024) {
+      const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
+      const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+      act_and_mul_bf16_fast_kernel<8, 1024><<<dim3(num_tokens), 1024, 0, stream>>>(
+          reinterpret_cast<uint16_t*>(out.data_ptr()),
+          reinterpret_cast<const uint16_t*>(input.data_ptr()), d);
+      return;
+    }
+  }
   LAUNCH_ACTIVATION_GATE_KERNEL(silu_kernel, true, true);
 }
 void gelu_and_mul_opt(torch::Tensor& out,   

@@ -36,7 +36,16 @@ enum class GateActivation : int {
 
 template <typename scalar_t>
 static __device__ __forceinline__ float ln1p_to_float(const scalar_t in) {
-  if constexpr (!std::is_same<scalar_t, uint16_t>::value) {
+  if constexpr (std::is_same<scalar_t, c10::BFloat16>::value) {
+    // ln1p_to_float_raw_bf16: bit path avoids the c10 conversion helpers
+    uint16_t bits;
+    __builtin_memcpy(&bits, &in, sizeof(bits));
+    union {
+      uint32_t int32;
+      float fp32;
+    } u = {uint32_t(bits) << 16};
+    return u.fp32;
+  } else if constexpr (!std::is_same<scalar_t, uint16_t>::value) {
     return static_cast<float>(in);
   } else {
     union {
@@ -50,7 +59,14 @@ static __device__ __forceinline__ float ln1p_to_float(const scalar_t in) {
 template <typename scalar_t, typename value_t>
 static __device__ __forceinline__ void ln1p_from_float(scalar_t& out,
                                                        const value_t value) {
-  if constexpr (!std::is_same<scalar_t, uint16_t>::value) {
+  if constexpr (std::is_same<scalar_t, c10::BFloat16>::value) {
+    const float f = static_cast<float>(value);
+    uint32_t u;
+    __builtin_memcpy(&u, &f, sizeof(u));
+    u += 0x7fff + ((u >> 16) & 1);
+    uint16_t bits = static_cast<uint16_t>(u >> 16);
+    __builtin_memcpy(&out, &bits, sizeof(bits));
+  } else if constexpr (!std::is_same<scalar_t, uint16_t>::value) {
     out = static_cast<scalar_t>(value);
   } else {
     const float f = static_cast<float>(value);
@@ -60,17 +76,17 @@ static __device__ __forceinline__ void ln1p_from_float(scalar_t& out,
   }
 }
 
-static __device__ __forceinline__ float ln1p_sigmoid(const float x) {
+static __device__ __forceinline__ float ln1p_sigmoid_rcp(const float x) {
   constexpr float LOG2E = 1.44269504088896340736f;
-  return 1.0f / (1.0f + __builtin_amdgcn_exp2f(-x * LOG2E));
+  return __builtin_amdgcn_rcpf(1.0f + __builtin_amdgcn_exp2f(-x * LOG2E));
 }
 
 template <GateActivation ACT>
 static __device__ __forceinline__ float ln1p_gate(const float z) {
   if constexpr (ACT == GateActivation::kSilu) {
-    return z * ln1p_sigmoid(z);
+    return z * ln1p_sigmoid_rcp(z);
   } else if constexpr (ACT == GateActivation::kSigmoid) {
-    return ln1p_sigmoid(z);
+    return ln1p_sigmoid_rcp(z);
   } else {
     return 1.0f;
   }
@@ -127,7 +143,7 @@ __inline__ __device__ T ln1p_row_group_reduce_sum(T val) {
 template <typename scalar_t, typename T_ACC, int THREADS_PER_ROW,
           int block_size, int ELEMS_PER_THREAD, bool HAS_BIAS, bool HAS_Z,
           bool NORM_BEFORE_GATE, bool IS_RMS_NORM, GateActivation ACT>
-__global__ void layer_norm_fwd_1pass_small_head_kernel(
+__global__ __launch_bounds__(block_size) void layer_norm_fwd_1pass_small_head_kernel(
     const scalar_t* X,
     scalar_t* Y,
     const scalar_t* __restrict__ W,
@@ -241,7 +257,7 @@ __global__ void layer_norm_fwd_1pass_small_head_kernel(
 template <typename scalar_t, typename T_ACC, int Vec, int THREADS_PER_ROW,
           int block_size, bool HAS_BIAS, bool HAS_Z,
           bool NORM_BEFORE_GATE, bool IS_RMS_NORM, GateActivation ACT>
-__global__ void layer_norm_fwd_1pass_small_head_vec_kernel(
+__global__ __launch_bounds__(block_size) void layer_norm_fwd_1pass_small_head_vec_kernel(
     const scalar_t* X,
     scalar_t* Y,
     const scalar_t* __restrict__ W,
@@ -817,6 +833,57 @@ static int ln1p_small_head_grid_x(const int64_t M,
   return static_cast<int>(std::min<int64_t>(grid_x, 65535));
 }
 
+// Specialized gated-RMSNorm for N=128, bf16, gate-after-norm layout
+// (y = rms(x * silu(z)) * w). Rows per block + sub-warp reduction, raw
+// 16-bit conversions and reciprocal sigmoid.
+template <int VecN, int TPR, int Rows, int GateAct>
+__global__ __launch_bounds__(TPR * Rows) void ln1p_gated128_bf16_kernel(
+    const uint16_t* __restrict__ X, const uint16_t* __restrict__ Z,
+    uint16_t* __restrict__ Y, const uint16_t* __restrict__ W,
+    float* __restrict__ Rstd, float eps, int64_t M) {
+  constexpr int Hidden = 128;
+  static_assert(TPR * VecN == Hidden);
+  using LoadT = at::native::memory::aligned_vector<uint16_t, VecN>;
+  const int tid = threadIdx.x;
+  const int row_in_block = tid / TPR;
+  const int lane = tid % TPR;
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * Rows + row_in_block;
+  if (row >= M) return;
+
+  uint16_t x_bits[VecN];
+  uint16_t z_bits[VecN];
+  *(LoadT*)x_bits = *(const LoadT*)(X + row * Hidden + lane * VecN);
+  *(LoadT*)z_bits = *(const LoadT*)(Z + row * Hidden + lane * VecN);
+
+  float vals[VecN];
+  float acc = 0.f;
+#pragma unroll
+  for (int i = 0; i < VecN; ++i) {
+    const float x = ln1p_to_float(x_bits[i]);
+    const float z = ln1p_to_float(z_bits[i]);
+    const float g = (GateAct == static_cast<int>(GateActivation::kSilu))
+                        ? z * ln1p_sigmoid_rcp(z)
+                        : ln1p_sigmoid_rcp(z);
+    const float v = x * g;
+    vals[i] = v;
+    acc += v * v;
+  }
+#pragma unroll
+  for (int off = TPR / 2; off > 0; off >>= 1) acc += __shfl_xor(acc, off, TPR);
+  const float rstd = c10::cuda::compat::rsqrt(acc / Hidden + eps);
+  if (lane == 0) Rstd[row] = rstd;
+
+  uint16_t w_bits[VecN];
+  *(LoadT*)w_bits = *(const LoadT*)(W + lane * VecN);
+  uint16_t y_bits[VecN];
+#pragma unroll
+  for (int i = 0; i < VecN; ++i) {
+    const float y = vals[i] * rstd * ln1p_to_float(w_bits[i]);
+    ln1p_from_float(y_bits[i], y);
+  }
+  *(LoadT*)(Y + row * Hidden + lane * VecN) = *(LoadT*)y_bits;
+}
+
 template <typename scalar_t, bool HAS_BIAS, bool HAS_Z,
           bool NORM_BEFORE_GATE, bool IS_RMS_NORM, GateActivation ACT>
 static void ln1p_launch_typed(
@@ -847,6 +914,27 @@ static void ln1p_launch_typed(
   float* rstd_data = Rstd.data_ptr<float>();
   constexpr bool use_multidie = HAS_Z && ACT != GateActivation::kNone;
 
+  if constexpr (sizeof(scalar_t) == 2) {
+    if constexpr (std::is_same<scalar_t, c10::BFloat16>::value) {
+      if constexpr (ACT == GateActivation::kSilu) {
+        if (N == 128 && HAS_Z && !NORM_BEFORE_GATE && IS_RMS_NORM &&
+            !HAS_BIAS && groups == 1 && stride_x_row == N &&
+            stride_y_row == N && stride_z_row == N) {
+          constexpr int kRows = 32;
+          const int64_t blocks = (M + kRows - 1) / kRows;
+          lightop::multidie::launch<use_multidie>(
+              ln1p_gated128_bf16_kernel<8, 16, kRows, 1>,
+              static_cast<unsigned int>(blocks), 512, 0, stream,
+              reinterpret_cast<const uint16_t*>(x_data),
+              reinterpret_cast<const uint16_t*>(z_data),
+              reinterpret_cast<uint16_t*>(y_data),
+              reinterpret_cast<const uint16_t*>(w_data), rstd_data,
+              static_cast<float>(eps), M);
+          return;
+        }
+      }
+    }
+  }
   if (N < 512) {
     if (M < 16384) {
       constexpr int small_block = 256;
@@ -905,7 +993,7 @@ static void ln1p_launch_typed(
       return;
 
     } else {
-      constexpr int small_block = 128;
+      constexpr int small_block = 512;
       if (N <= 64) {
         constexpr int threads_per_row = 8;
         constexpr int rows_per_block = small_block / threads_per_row;

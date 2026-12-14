@@ -627,6 +627,94 @@ __global__ __launch_bounds__(Threads) void fused_add_rms_kernel_fp32_tiled_v2(
 }
 #endif
 
+#ifdef USE_ROCM
+// Round-to-nearest-even 2-byte store shared by the tiled kernels below.
+template <typename scalar_t>
+static __device__ __forceinline__ void tiled_v2_store(scalar_t& out, float f) {
+  if constexpr (std::is_same<scalar_t, uint16_t>::value) {
+    uint32_t u;
+    __builtin_memcpy(&u, &f, sizeof(u));
+    u += 0x7fff + ((u >> 16) & 1);
+    out = static_cast<uint16_t>(u >> 16);
+  } else {
+    from_float(out, f);
+  }
+}
+
+// Tiled RMSNorm: RowsPerBlock rows per block, TPR lanes per row, VecN
+// elements per lane per chunk. TPR <= 64 rows reduce with a sub-warp shuffle
+// (no shared memory, no barrier); wider rows fold one partial per wave with a
+// single barrier. bf16 is routed through uint16_t by the caller.
+template <typename scalar_t, int Hidden, int VecN, int TPR, int RowsPerBlock,
+          bool IsGemma, bool ApplyClamp>
+__global__ __launch_bounds__(TPR * RowsPerBlock) void fused_rms_kernel_tiled_v2(
+    scalar_t* __restrict__ out, const scalar_t* __restrict__ input,
+    const scalar_t* __restrict__ weight, float eps, float limit,
+    int num_tokens) {
+  constexpr int Chunks = Hidden / (TPR * VecN);
+  constexpr int Waves = TPR > 64 ? TPR / 64 : 1;
+  static_assert(Chunks > 0 && Hidden % (TPR * VecN) == 0);
+  using Pack = at::native::memory::aligned_vector<scalar_t, VecN>;
+
+  const int tid = threadIdx.x;
+  const int row_in_block = tid / TPR;
+  const int lane = tid % TPR;
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * RowsPerBlock + row_in_block;
+  const bool active = row < num_tokens;
+  const int64_t base = active ? row * Hidden : 0;
+
+  Pack xv[Chunks];
+  Pack wv[Chunks];
+  float acc = 0.f;
+#pragma unroll
+  for (int c = 0; c < Chunks; ++c) {
+    const int col = (c * TPR + lane) * VecN;
+    wv[c] = *reinterpret_cast<const Pack*>(weight + col);
+    if (active) {
+      xv[c] = *reinterpret_cast<const Pack*>(input + base + col);
+#pragma unroll
+      for (int v = 0; v < VecN; ++v) {
+        const float x = to_float(xv[c].val[v]);
+        acc += x * x;
+      }
+    }
+  }
+
+  float rstd;
+  if constexpr (TPR <= 64) {
+#pragma unroll
+    for (int off = TPR / 2; off > 0; off >>= 1) acc += __shfl_xor(acc, off, TPR);
+    rstd = c10::cuda::compat::rsqrt(acc / Hidden + eps);
+  } else {
+    __shared__ float partial[RowsPerBlock][Waves];
+#pragma unroll
+    for (int off = 32; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 64);
+    if ((lane & 63) == 0) partial[row_in_block][lane >> 6] = acc;
+    __syncthreads();
+    float total = 0.f;
+#pragma unroll
+    for (int w = 0; w < Waves; ++w) total += partial[row_in_block][w];
+    rstd = c10::cuda::compat::rsqrt(total / Hidden + eps);
+  }
+  if (!active) return;
+
+#pragma unroll
+  for (int c = 0; c < Chunks; ++c) {
+    const int col = (c * TPR + lane) * VecN;
+    Pack ov;
+#pragma unroll
+    for (int v = 0; v < VecN; ++v) {
+      float wt = to_float(wv[c].val[v]);
+      if constexpr (IsGemma) wt += 1.f;
+      float y = to_float(xv[c].val[v]) * rstd * wt;
+      if constexpr (ApplyClamp) y = clamp_with_limit(y, limit);
+      tiled_v2_store(ov.val[v], y);
+    }
+    *reinterpret_cast<Pack*>(out + base + col) = ov;
+  }
+}
+#endif
+
 template <typename scalar_t,typename T_ACC,int Vec=4,int block_size=512, bool IS_GEMMA=false, bool APPLY_CLAMP=false>
 __global__ void fused_add_rms_kernel_opt(scalar_t* input,scalar_t* residual,scalar_t* gamma,int cols,T_ACC eps, int num_tokens,T_ACC limit)
 {
@@ -841,6 +929,70 @@ void rms_norm_opt_impl(torch::Tensor& out,    // [..., hidden_size]
       scalar_t* out_data   =  out.expect_contiguous()->data_ptr<scalar_t>();
       scalar_t* weight_data= weight.expect_contiguous()->data_ptr<scalar_t>();
 #ifdef USE_ROCM
+      if (hidden_size == 128 || hidden_size == 1024 || hidden_size == 5120) {
+        if constexpr (std::is_same<scalar_t, c10::BFloat16>::value) {
+          auto* raw_input = reinterpret_cast<const uint16_t*>(self_data);
+          auto* raw_out = reinterpret_cast<uint16_t*>(out_data);
+          auto* raw_weight =
+              reinterpret_cast<const uint16_t*>(weight_data);
+      if constexpr (sizeof(scalar_t) == 2) {
+        if (hidden_size == 128) {
+              lightop::multidie::launch<IS_GEMMA>(
+                  fused_rms_kernel_tiled_v2<uint16_t, 128, 16, 8, 32, IS_GEMMA, APPLY_CLAMP>,
+                  (num_tokens + 32 - 1) / 32, 256, 0, stream,
+                  raw_out, raw_input, raw_weight, eps, static_cast<float>(limit),
+                  num_tokens);
+          return;
+        }
+        if (hidden_size == 1024) {
+              lightop::multidie::launch<IS_GEMMA>(
+                  fused_rms_kernel_tiled_v2<uint16_t, 1024, 16, 32, 16, IS_GEMMA, APPLY_CLAMP>,
+                  (num_tokens + 16 - 1) / 16, 512, 0, stream,
+                  raw_out, raw_input, raw_weight, eps, static_cast<float>(limit),
+                  num_tokens);
+          return;
+        }
+        if (hidden_size == 5120) {
+              lightop::multidie::launch<IS_GEMMA>(
+                  fused_rms_kernel_tiled_v2<uint16_t, 5120, 8, 128, 1, IS_GEMMA, APPLY_CLAMP>,
+                  (num_tokens + 1 - 1) / 1, 128, 0, stream,
+                  raw_out, raw_input, raw_weight, eps, static_cast<float>(limit),
+                  num_tokens);
+          return;
+        }
+      }
+          return;
+        }
+      if constexpr (sizeof(scalar_t) == 2) {
+        if (hidden_size == 128) {
+              lightop::multidie::launch<IS_GEMMA>(
+                  fused_rms_kernel_tiled_v2<scalar_t, 128, 16, 8, 32, IS_GEMMA, APPLY_CLAMP>,
+                  (num_tokens + 32 - 1) / 32, 256, 0, stream,
+                  out_data, self_data, weight_data, eps, static_cast<float>(limit),
+                  num_tokens);
+          return;
+        }
+        if (hidden_size == 1024) {
+              lightop::multidie::launch<IS_GEMMA>(
+                  fused_rms_kernel_tiled_v2<scalar_t, 1024, 16, 32, 16, IS_GEMMA, APPLY_CLAMP>,
+                  (num_tokens + 16 - 1) / 16, 512, 0, stream,
+                  out_data, self_data, weight_data, eps, static_cast<float>(limit),
+                  num_tokens);
+          return;
+        }
+        if (hidden_size == 5120) {
+              lightop::multidie::launch<IS_GEMMA>(
+                  fused_rms_kernel_tiled_v2<scalar_t, 5120, 8, 128, 1, IS_GEMMA, APPLY_CLAMP>,
+                  (num_tokens + 1 - 1) / 1, 128, 0, stream,
+                  out_data, self_data, weight_data, eps, static_cast<float>(limit),
+                  num_tokens);
+          return;
+        }
+      }
+        return;
+      }
+#endif
+#ifdef USE_ROCM
       if constexpr (!IS_GEMMA && sizeof(scalar_t) == 2) {
         if (small_ptrs_are_aligned &&
             launch_rms_small_hidden_multi_token<scalar_t, T_ACC, IS_GEMMA, APPLY_CLAMP>(
@@ -1054,6 +1206,24 @@ void fused_add_rms_norm_opt_impl(torch::Tensor& input,     // [..., hidden_size]
 #ifdef USE_ROCM
         // The tiled path is specialized for aligned BF16/FP16 rows.
         if constexpr (sizeof(scalar_t) == 2) {
+          if (hidden_size == 5120) {
+            if constexpr (std::is_same<scalar_t, c10::BFloat16>::value) {
+              auto* raw_input = reinterpret_cast<uint16_t*>(self_data);
+              auto* raw_residual = reinterpret_cast<uint16_t*>(other_data);
+              auto* raw_weight =
+                  reinterpret_cast<const uint16_t*>(weight_data);
+              lightop::multidie::launch<IS_GEMMA>(
+                  fused_add_rms_kernel_fp32_tiled_v2<uint16_t, 5120, 320, IS_GEMMA, APPLY_CLAMP>,
+                  num_tokens, 320, 0, stream, raw_input, raw_residual, raw_weight,
+                  eps, static_cast<float>(limit));
+              return;
+            }
+              lightop::multidie::launch<IS_GEMMA>(
+                  fused_add_rms_kernel_fp32_tiled_v2<scalar_t, 5120, 320, IS_GEMMA, APPLY_CLAMP>,
+                  num_tokens, 320, 0, stream, self_data, other_data, weight_data,
+                  eps, static_cast<float>(limit));
+            return;
+          }
           if (hidden_size == 4096) {
             if constexpr (std::is_same<scalar_t, c10::BFloat16>::value) {
               auto* raw_input = reinterpret_cast<uint16_t*>(self_data);
