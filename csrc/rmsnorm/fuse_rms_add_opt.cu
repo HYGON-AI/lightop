@@ -535,6 +535,98 @@ __global__ __launch_bounds__(Threads) void fused_add_rms_kernel_fp32_tiled(
 }
 #endif
 
+#ifdef USE_ROCM
+// Round-to-nearest-even bf16 store. Routing bf16 through the raw uint16_t
+// instantiation must keep the exact numerics of the c10::BFloat16 path.
+template <typename scalar_t>
+static __device__ __forceinline__ void farn_v2_store(scalar_t& out, float f) {
+  if constexpr (std::is_same<scalar_t, uint16_t>::value) {
+    uint32_t u;
+    __builtin_memcpy(&u, &f, sizeof(u));
+    u += 0x7fff + ((u >> 16) & 1);
+    out = static_cast<uint16_t>(u >> 16);
+  } else {
+    from_float(out, f);
+  }
+}
+
+// Vectorized fused add + RMSNorm for one fixed hidden size.
+//
+// Differences against fused_add_rms_kernel_fp32_tiled:
+//  * the residual update (x + residual) does not depend on the row sum, so it
+//    is stored while the cross-wave reduction is still in flight;
+//  * the weight vector is issued together with the phase-1 loads instead of
+//    after the barrier, removing a dependent global load from the critical
+//    path;
+//  * every thread folds the per-wave partials itself, so one barrier replaces
+//    the reduce-and-broadcast pair;
+//  * the thread count follows the token count: 256 threads for small decode
+//    batches, 128 threads for large prefill batches (two/four independent
+//    chunks per thread -> more memory-level parallelism).
+template <typename scalar_t, int Hidden, int Threads, bool IsGemma, bool Clamp>
+__global__ __launch_bounds__(Threads) void fused_add_rms_kernel_fp32_tiled_v2(
+    scalar_t* __restrict__ input, scalar_t* __restrict__ residual,
+    const scalar_t* __restrict__ weight, float eps, float limit) {
+  constexpr int Vec = 8;
+  constexpr int Chunks = Hidden / (Threads * Vec);
+  constexpr int Warps = Threads / C10_WARP_SIZE;
+  static_assert(Chunks > 0 && Hidden % (Threads * Vec) == 0);
+  using Pack = at::native::memory::aligned_vector<scalar_t, Vec>;
+
+  __shared__ float partial[Warps];
+
+  const int64_t base = static_cast<int64_t>(blockIdx.x) * Hidden;
+  const int tid = threadIdx.x;
+  const int lane = tid % C10_WARP_SIZE;
+  const int warp = tid / C10_WARP_SIZE;
+
+  float sums[Chunks][Vec];
+  Pack weight_vec[Chunks];
+  float variance = 0.f;
+
+#pragma unroll
+  for (int c = 0; c < Chunks; ++c) {
+    const int col = (c * Threads + tid) * Vec;
+    const Pack x = *reinterpret_cast<const Pack*>(input + base + col);
+    const Pack r = *reinterpret_cast<const Pack*>(residual + base + col);
+    Pack res;
+#pragma unroll
+    for (int v = 0; v < Vec; ++v) {
+      const float s = to_float(x.val[v]) + to_float(r.val[v]);
+      sums[c][v] = s;
+      farn_v2_store(res.val[v], s);
+      variance += s * s;
+    }
+    *reinterpret_cast<Pack*>(residual + base + col) = res;
+    weight_vec[c] = *reinterpret_cast<const Pack*>(weight + col);
+  }
+
+  variance = SubWarpReduceSumWithWidth<float, C10_WARP_SIZE>(variance);
+  if (lane == 0) partial[warp] = variance;
+  __syncthreads();
+
+  float total = 0.f;
+#pragma unroll
+  for (int w = 0; w < Warps; ++w) total += partial[w];
+  const float rstd = c10::cuda::compat::rsqrt(total / Hidden + eps);
+
+#pragma unroll
+  for (int c = 0; c < Chunks; ++c) {
+    const int col = (c * Threads + tid) * Vec;
+    Pack out;
+#pragma unroll
+    for (int v = 0; v < Vec; ++v) {
+      float wt = to_float(weight_vec[c].val[v]);
+      if constexpr (IsGemma) wt += 1.f;
+      float y = sums[c][v] * rstd * wt;
+      if constexpr (Clamp) y = clamp_with_limit(y, limit);
+      farn_v2_store(out.val[v], y);
+    }
+    *reinterpret_cast<Pack*>(input + base + col) = out;
+  }
+}
+#endif
+
 template <typename scalar_t,typename T_ACC,int Vec=4,int block_size=512, bool IS_GEMMA=false, bool APPLY_CLAMP=false>
 __global__ void fused_add_rms_kernel_opt(scalar_t* input,scalar_t* residual,scalar_t* gamma,int cols,T_ACC eps, int num_tokens,T_ACC limit)
 {
@@ -963,9 +1055,35 @@ void fused_add_rms_norm_opt_impl(torch::Tensor& input,     // [..., hidden_size]
         // The tiled path is specialized for aligned BF16/FP16 rows.
         if constexpr (sizeof(scalar_t) == 2) {
           if (hidden_size == 4096) {
-            lightop::multidie::launch<IS_GEMMA>(fused_add_rms_kernel_fp32_tiled<scalar_t, 4096, 512, IS_GEMMA, APPLY_CLAMP>,
-                num_tokens, 512, 0, stream,
-                    self_data, other_data, weight_data, eps, static_cast<float>(limit));
+            if constexpr (std::is_same<scalar_t, c10::BFloat16>::value) {
+              auto* raw_input = reinterpret_cast<uint16_t*>(self_data);
+              auto* raw_residual = reinterpret_cast<uint16_t*>(other_data);
+              auto* raw_weight =
+                  reinterpret_cast<const uint16_t*>(weight_data);
+              if (num_tokens < 768) {
+                lightop::multidie::launch<IS_GEMMA>(
+                    fused_add_rms_kernel_fp32_tiled_v2<uint16_t, 4096, 256, IS_GEMMA, APPLY_CLAMP>,
+                    num_tokens, 256, 0, stream, raw_input, raw_residual,
+                    raw_weight, eps, static_cast<float>(limit));
+              } else {
+                lightop::multidie::launch<IS_GEMMA>(
+                    fused_add_rms_kernel_fp32_tiled_v2<uint16_t, 4096, 128, IS_GEMMA, APPLY_CLAMP>,
+                    num_tokens, 128, 0, stream, raw_input, raw_residual,
+                    raw_weight, eps, static_cast<float>(limit));
+              }
+              return;
+            }
+            if (num_tokens < 768) {
+                lightop::multidie::launch<IS_GEMMA>(
+                    fused_add_rms_kernel_fp32_tiled_v2<scalar_t, 4096, 256, IS_GEMMA, APPLY_CLAMP>,
+                    num_tokens, 256, 0, stream, self_data, other_data,
+                    weight_data, eps, static_cast<float>(limit));
+            } else {
+                lightop::multidie::launch<IS_GEMMA>(
+                    fused_add_rms_kernel_fp32_tiled_v2<scalar_t, 4096, 128, IS_GEMMA, APPLY_CLAMP>,
+                    num_tokens, 128, 0, stream, self_data, other_data,
+                    weight_data, eps, static_cast<float>(limit));
+            }
             return;
           }
           if (hidden_size == 8192) {
