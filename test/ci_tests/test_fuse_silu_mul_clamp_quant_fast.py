@@ -180,6 +180,17 @@ def test_offset_buffers_match_independent_reference(input_offset, output_offset,
     assert torch.all(out[:output_offset] == 99)
 
 
+def _assert_dispatch(run, expected_kernel):
+    torch.cuda.synchronize()
+    with torch.profiler.profile(activities=[
+        torch.profiler.ProfilerActivity.CPU,
+        torch.profiler.ProfilerActivity.CUDA,
+    ]) as prof:
+        run()
+        torch.cuda.synchronize()
+    assert any(expected_kernel in event.name for event in prof.events())
+
+
 @pytest.mark.parametrize("offset,expected_kernel", [
     (0, "swiglu_clamp_quant_wave_kernel"),
     (8, "swiglu_clamp_quant_kernel"),
@@ -190,14 +201,69 @@ def test_alignment_dispatch_hits_expected_kernel(offset, expected_kernel):
     buf = torch.zeros(tokens * 2 * hidden + offset, device="cuda", dtype=torch.bfloat16)
     x = buf[offset:].view(tokens, 2 * hidden)
     fuse_silu_mul_clamp_quant(x, LIMIT)
-    torch.cuda.synchronize()
-    with torch.profiler.profile(activities=[
-        torch.profiler.ProfilerActivity.CPU,
-        torch.profiler.ProfilerActivity.CUDA,
-    ]) as prof:
-        fuse_silu_mul_clamp_quant(x, LIMIT)
-        torch.cuda.synchronize()
-    assert any(expected_kernel in event.name for event in prof.events())
+    _assert_dispatch(lambda: fuse_silu_mul_clamp_quant(x, LIMIT), expected_kernel)
+
+
+@pytest.mark.skipif(not torch.version.hip, reason="ROCm GELU lookup kernel")
+@pytest.mark.parametrize("input_offset,output_offset,expected_kernel", [
+    (0, 0, "gelu_clamp_quant_large_m_lut_kernel"),
+    (8, 0, "swiglu_clamp_quant_kernel"),
+    (0, 8, "swiglu_clamp_quant_kernel"),
+    (1, 0, "swiglu_clamp_quant_scalar_kernel"),
+    (0, 1, "swiglu_clamp_quant_scalar_kernel"),
+])
+def test_large_ep_gelu_alignment(input_offset, output_offset, expected_kernel):
+    capacity, hidden, valid = 8192, 1024, 17
+    buf = torch.empty(capacity * 2 * hidden + input_offset, device="cuda", dtype=torch.bfloat16)
+    x = buf[input_offset:].view(1, capacity, 2 * hidden)
+    x[0, :valid].copy_(_make_input((valid, 2 * hidden), seed=42))
+    out = torch.full((capacity * hidden + output_offset,), 99, device="cuda", dtype=torch.int8)
+    q = out[output_offset:].view(1, capacity, hidden)
+    scale = torch.full((1, capacity, 1), -1.0, device="cuda")
+    mask = torch.tensor([valid], device="cuda", dtype=torch.int32)
+    assert x.data_ptr() % 32 == 2 * input_offset
+    assert q.data_ptr() % 16 == output_offset
+
+    def run():
+        fuse_silu_mul_clamp_quant_ep(x, LIMIT, mask, output=q, scales=scale, use_gelu=True)
+
+    _assert_dispatch(run, expected_kernel)
+    gate, up = x[0, :valid].chunk(2, dim=-1)
+    product = (torch.nn.functional.gelu(gate) * up).clamp(-LIMIT, LIMIT).float()
+    ref_scale = product.abs().amax(-1, keepdim=True).clamp_min(1e-10) / 127
+    ref_q = torch.round(product / ref_scale)
+    torch.testing.assert_close(scale[0, :valid], ref_scale, rtol=1e-6, atol=1e-8)
+    assert (q[0, :valid].float() - ref_q).abs().max().item() <= 1
+    assert torch.all(out[:output_offset] == 99)
+    assert torch.all(q[0, valid:] == 99) and torch.all(scale[0, valid:] == -1)
+
+
+@pytest.mark.parametrize("ep", [False, True])
+def test_masked_wave_grid_stride(ep):
+    # Launch exactly the wave threshold, with more live rows than blocks.
+    hidden = 2048
+    capacity, hint = (17, 16) if ep else (2000, 256)
+    counts = [17, 16, 1, 0] * 8 if ep else [777]
+    mask = torch.tensor(counts, device="cuda", dtype=torch.int32)
+    shape = (len(counts), capacity) if ep else (capacity,)
+    x = _make_input((*shape, 2 * hidden), seed=47)
+    q = torch.full((*shape, hidden), 99, device="cuda", dtype=torch.int8)
+    scale = torch.full((*shape, 1), -1.0, device="cuda")
+
+    def run():
+        if ep:
+            fuse_silu_mul_clamp_quant_ep(x, LIMIT, mask, hint, q, scale)
+        else:
+            fuse_silu_mul_clamp_quant(x, LIMIT, output=q, scales=scale,
+                                      num_local_tokens_tensor=mask, expect_m=hint)
+
+    _assert_dispatch(run, "swiglu_clamp_quant_wave_kernel")
+    valid = torch.arange(capacity, device="cuda") < (mask[:, None] if ep else mask)
+    # Compare every live row to an unmasked, one-block-per-row launch.
+    with legacy_kernel(True):
+        expected = fuse_silu_mul_clamp_quant(x[valid], LIMIT)
+    _assert_bitexact((q[valid], scale[valid]), expected)
+    assert torch.all(q[~valid] == 99) and torch.all(scale[~valid] == -1)
 
 
 @pytest.mark.parametrize("ep,launch_rows,wave", [

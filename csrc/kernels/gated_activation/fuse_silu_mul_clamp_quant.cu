@@ -495,6 +495,15 @@ __global__ void swiglu_clamp_quant_flat_lut_kernel(
   }
 }
 
+// The LUT consumes a full row per wave, twice the ordinary block's vector width.
+struct GeluLutLayout {
+  static constexpr int kHidden = 1024;
+  static constexpr int kWave = 64;
+  static constexpr int kVector = kHidden / kWave;
+  using InputVector = at::native::memory::aligned_vector<c10::BFloat16, kVector>;
+  using OutputVector = at::native::memory::aligned_vector<int8_t, kVector>;
+};
+
 template <int Waves, bool ApplySmooth>
 __global__ void gelu_clamp_quant_large_m_lut_kernel(
     const c10::BFloat16* __restrict__ input,
@@ -505,16 +514,16 @@ __global__ void gelu_clamp_quant_large_m_lut_kernel(
     int64_t capacity,
     const int32_t* __restrict__ valid_rows) {
   const auto* table = reinterpret_cast<const c10::BFloat16*>(gelu_bf16_table_bits);
-  constexpr int kHidden = 1024;
-  constexpr int kWave = 64;
-  constexpr int kVector = kHidden / kWave;
+  constexpr int kHidden = GeluLutLayout::kHidden;
+  constexpr int kWave = GeluLutLayout::kWave;
+  constexpr int kVector = GeluLutLayout::kVector;
   const int wave = threadIdx.x / kWave;
   const int lane = threadIdx.x % kWave;
   const int expert = blockIdx.x;
   const int64_t raw_count = valid_rows[expert];
   const int64_t count = raw_count < 0 ? 0 : (raw_count > capacity ? capacity : raw_count);
-  using InputVector = at::native::memory::aligned_vector<c10::BFloat16, kVector>;
-  using OutputVector = at::native::memory::aligned_vector<int8_t, kVector>;
+  using InputVector = GeluLutLayout::InputVector;
+  using OutputVector = GeluLutLayout::OutputVector;
   for (int64_t row = int64_t(blockIdx.y) * Waves + wave; row < count;
        row += int64_t(gridDim.y) * Waves) {
     const int column = lane * kVector;
@@ -841,12 +850,15 @@ void launch_swiglu_clamp_quant(
   }
 #ifdef USE_ROCM
   if constexpr (std::is_same_v<scalar_t, c10::BFloat16> && ep && use_gelu) {
-    if (d == 1024 && tokens_per_expert >= 8192 && prepare_activation_bf16_table<true>(stream)) {
+    if (d == GeluLutLayout::kHidden && tokens_per_expert >= 8192 &&
+        in_addr % alignof(GeluLutLayout::InputVector) == 0 &&
+        out_addr % alignof(GeluLutLayout::OutputVector) == 0 &&
+        prepare_activation_bf16_table<true>(stream)) {
       constexpr int kWaves = 4;
       const int64_t rows = std::min<int64_t>(tokens_per_expert, 16384);
       const dim3 large_grid(grid.x, static_cast<uint32_t>((rows + kWaves - 1) / kWaves));
       gelu_clamp_quant_large_m_lut_kernel<kWaves, apply_smooth>
-          <<<large_grid, kWaves * 64, 0, stream>>>(
+          <<<large_grid, kWaves * GeluLutLayout::kWave, 0, stream>>>(
               input.data_ptr<c10::BFloat16>(), smooth_scale,
               output.data_ptr<int8_t>(), scales.data_ptr<float>(),
               limit, tokens_per_expert, mask_m);
