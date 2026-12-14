@@ -106,6 +106,32 @@ def test_saturated_scale_keeps_bf16_product_rounding(hidden, round_silu):
     torch.testing.assert_close(scale, torch.full_like(scale, 100 / 127), rtol=1e-6, atol=1e-8)
 
 
+@pytest.mark.parametrize("limit", [0.1, 10.0, 10.1, 1e-40, 1e-8, 65536.5, 3.5e38, float("inf")])
+@pytest.mark.parametrize("round_silu", [True, False])
+def test_clamp_boundaries_all_bf16_gate_patterns(limit, round_silu):
+    tokens, hidden = 256, 2048
+    x = _make_input((tokens, 2 * hidden), seed=814)
+    patterns = torch.arange(65536, device="cuda", dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
+    x[:, :hidden].copy_(patterns.repeat(tokens * hidden // 65536).view(tokens, hidden))
+    x[0, hidden], x[1, hidden + 1] = float("nan"), float("inf")
+    x[2, hidden + 2], x[3, hidden + 3] = -float("inf"), -0.0
+    q, scale = fuse_silu_mul_clamp_quant(x, limit, round_silu=round_silu)
+    with legacy_kernel(True):
+        old_q, old_scale = fuse_silu_mul_clamp_quant(x, limit, round_silu=round_silu)
+    # NaN-to-INT8 conversion is outside the finite-output contract. The scale
+    # must still match for every row, including mixed NaNs and overflowing rows.
+    finite = (torch.isfinite(x[:, :hidden]) & torch.isfinite(x[:, hidden:])
+              & torch.isfinite(scale))
+    _assert_bitexact((q[finite], scale), (old_q[finite], old_scale))
+
+
+@pytest.mark.parametrize("limit", [-10.0, 0.0, -0.0, float("nan")])
+def test_invalid_clamp_limit_still_rejected(limit):
+    x = torch.ones((256, 4096), device="cuda", dtype=torch.bfloat16)
+    with pytest.raises((ValueError, RuntimeError), match="positive"):
+        fuse_silu_mul_clamp_quant(x, limit)
+
+
 @pytest.mark.parametrize("round_silu", [True, False])
 def test_fp16_small_product_rounds_to_zero(round_silu):
     x = torch.zeros((256, 4096), dtype=torch.float16, device="cuda")
@@ -202,7 +228,7 @@ def test_small_grid_dispatch_boundary(ep, launch_rows, wave):
         _assert_bitexact(got, expected)
 
 
-@pytest.mark.parametrize("hidden", [1024, 1536, 2048])
+@pytest.mark.parametrize("hidden", [1024, 1536, 2048, 4096])
 @pytest.mark.parametrize("experts,tokens", [(5, 9), (32, 17)])
 @pytest.mark.parametrize("expect_m", [-1, 1, 3, 32])
 @pytest.mark.parametrize("round_silu", [True, False])

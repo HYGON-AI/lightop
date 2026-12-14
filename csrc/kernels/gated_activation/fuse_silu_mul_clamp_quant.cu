@@ -66,6 +66,28 @@ __device__ __forceinline__ scalar_t swiglu_clamp_cast(float value) {
   return static_cast<scalar_t>(value);
 }
 
+template <typename scalar_t, bool round_silu, bool native_bf16>
+__device__ __forceinline__ scalar_t swiglu_clamped_silu_product(
+    scalar_t gate_clamped, scalar_t up_clamped) {
+  constexpr float log2e = 1.44269504088896340736f;
+#ifdef USE_ROCM
+  const float exp_value =
+      __builtin_amdgcn_exp2f(-static_cast<float>(gate_clamped) * log2e);
+#else
+  const float exp_value = __expf(-static_cast<float>(gate_clamped));
+#endif
+  const float activated_fp32 =
+      static_cast<float>(gate_clamped) / (1.0f + exp_value);
+  if constexpr (round_silu) {
+    const scalar_t activated = swiglu_clamp_cast<scalar_t, native_bf16>(activated_fp32);
+    return swiglu_clamp_cast<scalar_t, native_bf16>(
+        static_cast<float>(activated) * static_cast<float>(up_clamped));
+  } else {
+    return swiglu_clamp_cast<scalar_t, native_bf16>(
+        activated_fp32 * static_cast<float>(up_clamped));
+  }
+}
+
 template <typename scalar_t, bool use_gelu, bool round_silu, bool native_bf16 = false>
 __device__ __forceinline__ scalar_t swiglu_clamp_value(
     scalar_t gate, scalar_t up, float limit) {
@@ -91,23 +113,8 @@ __device__ __forceinline__ scalar_t swiglu_clamp_value(
   up_f = up_f < -limit ? -limit : (up_f > limit ? limit : up_f);
   const scalar_t gate_clamped = swiglu_clamp_cast<scalar_t, native_bf16>(gate_f);
   const scalar_t up_clamped = swiglu_clamp_cast<scalar_t, native_bf16>(up_f);
-  constexpr float log2e = 1.44269504088896340736f;
-#ifdef USE_ROCM
-  const float exp_value =
-      __builtin_amdgcn_exp2f(-static_cast<float>(gate_clamped) * log2e);
-#else
-  const float exp_value = __expf(-static_cast<float>(gate_clamped));
-#endif
-  const float activated_fp32 =
-      static_cast<float>(gate_clamped) / (1.0f + exp_value);
-  if constexpr (round_silu) {
-    const scalar_t activated = swiglu_clamp_cast<scalar_t, native_bf16>(activated_fp32);
-    return swiglu_clamp_cast<scalar_t, native_bf16>(
-        static_cast<float>(activated) * static_cast<float>(up_clamped));
-  } else {
-    return swiglu_clamp_cast<scalar_t, native_bf16>(
-        activated_fp32 * static_cast<float>(up_clamped));
-  }
+  return swiglu_clamped_silu_product<scalar_t, round_silu, native_bf16>(
+      gate_clamped, up_clamped);
 }
 
 template <typename scalar_t, bool apply_smooth>
@@ -564,6 +571,15 @@ swiglu_clamp_quant_wave_kernel(
 
   using InputVec = at::native::memory::aligned_vector<scalar_t, VEC>;
   using OutputVec = at::native::memory::aligned_vector<uint32_t, VEC / 4>;
+#if defined(__gfx938__)
+  // EP d=4096 regressed in paired timing; keep its V7 arithmetic path.
+  constexpr bool kReuseClamp = std::is_same_v<scalar_t, c10::BFloat16> &&
+      (!ep || d == 2048);
+#else
+  constexpr bool kReuseClamp = false;
+#endif
+  const scalar_t upper_limit = swiglu_clamp_cast<scalar_t, true>(limit);
+  const scalar_t lower_limit = swiglu_clamp_cast<scalar_t, true>(-limit);
 
   for (; token_idx < token_end; token_idx += token_stride) {
     const scalar_t* __restrict__ gate_base = input + token_idx * 2 * d;
@@ -580,9 +596,22 @@ swiglu_clamp_quant_wave_kernel(
           *reinterpret_cast<const InputVec*>(up_base + idx);
 #pragma unroll
       for (int i = 0; i < VEC; ++i) {
-        y[c][i] = static_cast<float>(
-            swiglu_clamp_value<scalar_t, false, round_silu, true>(
-                gate_values.val[i], up_values.val[i], limit));
+        if constexpr (kReuseClamp) {
+          const scalar_t gate = gate_values.val[i];
+          const scalar_t up = up_values.val[i];
+          const float gate_f = static_cast<float>(gate);
+          const float up_f = static_cast<float>(up);
+          const scalar_t gate_clamped = gate_f > limit ? upper_limit : gate;
+          const scalar_t up_clamped = up_f < -limit ? lower_limit :
+              (up_f > limit ? upper_limit : up);
+          y[c][i] = static_cast<float>(
+              swiglu_clamped_silu_product<scalar_t, round_silu, true>(
+                  gate_clamped, up_clamped));
+        } else {
+          y[c][i] = static_cast<float>(
+              swiglu_clamp_value<scalar_t, false, round_silu, true>(
+                  gate_values.val[i], up_values.val[i], limit));
+        }
         row_max = fmaxf(row_max, fabsf(y[c][i]));
       }
     }
