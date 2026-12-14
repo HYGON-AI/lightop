@@ -170,11 +170,15 @@ def test_select_candidate_blocks_mask_free_allocates_no_mask():
     lens = torch.full((b,), w, device='cuda', dtype=torch.int32)
     dsv41_select_candidate_blocks(x, lens, k, return_mask=False)  # warm allocator
     torch.cuda.synchronize()
+    # The peak also covers a mask that was allocated and freed inside the
+    # call, which a memory_allocated() difference would miss entirely.
+    torch.cuda.reset_peak_memory_stats()
     before = torch.cuda.memory_allocated()
     ids = dsv41_select_candidate_blocks(x, lens, k, return_mask=False)
     torch.cuda.synchronize()
-    # Only the ids stay alive: b*k int32, far below the b*w byte mask.
-    assert torch.cuda.memory_allocated() - before < b * w
+    peak = torch.cuda.max_memory_allocated() - before
+    # Only the ids may be allocated: b*k int32, far below the b*w byte mask.
+    assert peak < b * w, f"transient mask allocation: peak {peak} >= {b * w}"
     assert ids.numel() == b * k
     del ids
 

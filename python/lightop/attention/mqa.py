@@ -257,6 +257,11 @@ def dsv41_select_candidate_blocks(logits, seq_lens, topk_blocks, block_size=8, *
     only the block ids are returned, which keeps the mask's B*W bytes off the
     device for callers that consume the ids alone. That needs a native build
     exposing the output_mask argument; see supports_mask_free.
+
+    An installed extension may predate the output_mask argument while this
+    Python module is newer (mixed wheel install). The default path therefore
+    falls back to the five-argument call on such a build, so return_mask=True
+    keeps working; only return_mask=False requires the rebuilt native.
     """
     from .. import op
     if not hasattr(op, "dsv41_select_candidate_blocks"):
@@ -281,9 +286,15 @@ def dsv41_select_candidate_blocks(logits, seq_lens, topk_blocks, block_size=8, *
         (logits.shape[0], topk_blocks), dtype=torch.int32, device=logits.device
     )
     out_mask = torch.empty(logits.shape, dtype=torch.bool, device=logits.device)
-    op.dsv41_select_candidate_blocks(
-        logits, seq_lens, block_size, out_mask, out_block_ids, True
-    )
+    if dsv41_select_candidate_blocks.supports_mask_free:
+        op.dsv41_select_candidate_blocks(
+            logits, seq_lens, block_size, out_mask, out_block_ids, True
+        )
+    else:
+        # The old binding takes five arguments and always writes the mask.
+        op.dsv41_select_candidate_blocks(
+            logits, seq_lens, block_size, out_mask, out_block_ids
+        )
     return out_mask, out_block_ids
 
 
