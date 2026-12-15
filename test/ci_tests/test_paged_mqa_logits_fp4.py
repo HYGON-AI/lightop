@@ -864,3 +864,95 @@ def test_subnormal_k_normal_product_exact(op, rows):
                  rows_per_request=rows)
     torch.testing.assert_close(actual, torch.full_like(actual, 2. ** -110),
                                rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("requests", [1, 7, 8, 16])
+@pytest.mark.parametrize("planner", ["legacy", "native", "grid"])
+@pytest.mark.parametrize("pattern", [
+    [0, 1, 2, 3, 4, 5],
+    [0, 0, 0, 0, 0, 257],
+    [4097, 0, 513, 0, 1, 4353],
+])
+def test_req6_leading_zero_matches_grid(op, requests, planner, pattern):
+    width = 4353
+    rows = requests * 6
+    case = make_case(rows, 32, width, 64, seed=313 + requests, scale_lo=125, scale_hi=129)
+    case[5] = case[5][::6].repeat_interleave(6, 0)
+    lengths = torch.tensor(pattern * requests, device="cuda", dtype=torch.int32)
+    case[4].copy_(lengths)
+    unread = torch.arange(case[5].shape[1], device="cuda")[None, :] * 64 >= lengths[:, None]
+    case[5][unread] = 0
+
+    sentinel = -12345.0
+    out = torch.full((rows, width + 17), sentinel, device="cuda")
+    sched = metadata(case, 6, planner)
+    got = run(op, case, width, 64, sched, out, rows_per_request=6)
+    expected = run(op, case, width, 64, None, None, rows_per_request=1)
+    valid = torch.arange(width, device="cuda")[None, :] < lengths[:, None]
+    torch.testing.assert_close(got[:, :width][valid], expected[valid], rtol=0, atol=0)
+    assert (out[:, :width][~valid] == sentinel).all()
+    assert (out[:, width:] == sentinel).all()
+    assert_logits_close(got[:, :width], case, width, 64)
+
+
+@pytest.mark.parametrize("mode", ["uniform", "mixed_scale", "bf16_subnormal"])
+@pytest.mark.parametrize("planner", ["legacy", "native", "grid"])
+def test_req6_matches_single_query_grid(op, mode, planner):
+    width = 4353
+    rows = 48  # 8 requests * 6 rows -> exercises paired routes too
+    if mode == "uniform":
+        case = make_case(rows, 32, width, 64, seed=401, scale_lo=125, scale_hi=126)
+        scales(case[2]).fill_(126)
+    elif mode == "mixed_scale":
+        case = make_case(rows, 32, width, 64, seed=402, scale_lo=121, scale_hi=129)
+    else:
+        case = make_case(rows, 32, width, 64, seed=403, scale_lo=100, scale_hi=140)
+        scales(case[2]).random_(0, 4)
+        case[1].view(torch.uint8).reshape(rows, 32, 4).random_(100, 110)
+
+    case[5] = case[5][::6].repeat_interleave(6, 0)
+    lengths = torch.tensor([0, 64, 257, 4096, 4157, width] * 8, device="cuda", dtype=torch.int32)
+    case[4].copy_(lengths)
+    unread = torch.arange(case[5].shape[1], device="cuda")[None, :] * 64 >= lengths[:, None]
+    case[5][unread] = 0
+
+    sched = metadata(case, 6, planner)
+    valid = torch.arange(width, device="cuda")[None, :] < lengths[:, None]
+
+    # One query per request selects the generic grid on the same data.
+    base = run(op, case, width, 64, None, None, rows_per_request=1)
+    req6 = run(op, case, width, 64, sched, None, rows_per_request=6)
+
+    if mode == "bf16_subnormal":
+        expected, _ = reference_with_bound(case, width, 64)
+        torch.testing.assert_close(
+            req6[:, :width][valid],
+            expected[:, :width][valid].float(),
+            rtol=0,
+            atol=2.0 ** -148,
+        )
+    else:
+        assert_logits_close(req6[:, :width], case, width, 64)
+    torch.testing.assert_close(req6[:, :width][valid], base[:, :width][valid], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("requests", [256, 257])
+def test_req6_partition_boundary_and_live_lengths(op, requests):
+    # Reuse a small physical pool to cover both sides of the CTA scan limit.
+    width = 4097
+    case = make_case(6, 32, width, 64, seed=29, scale_lo=124, scale_hi=130)
+    case[5] = case[5][:1].expand(6, -1).contiguous()
+    for i in (0, 1, 3, 4, 5):
+        case[i] = case[i].repeat(requests, *([1] * (case[i].ndim - 1)))
+    lengths = case[4]
+    out = torch.empty((6 * requests, width + 3), device="cuda")
+    for pattern in ([0, 1, 257, 512, 513, width], [width, 0, 123, 0, 0, 0]):
+        lengths.copy_(torch.tensor(pattern, device="cuda", dtype=torch.int32).repeat(requests))
+        lengths[:6] = 0
+        out.fill_(-12345)
+        actual = run(op, case, width, 64, None, out, rows_per_request=6)
+        expected = run(op, case, width, 64, None, None, rows_per_request=1)
+        valid = torch.arange(width, device="cuda")[None, :] < lengths[:, None]
+        torch.testing.assert_close(actual[:, :width][valid], expected[valid], rtol=0, atol=0)
+        assert (out[:, :width][~valid] == -12345).all()
+        assert (out[:, width:] == -12345).all()
