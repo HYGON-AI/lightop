@@ -100,18 +100,20 @@ def moe_fused_gate_sqrtsoftplus_v41_hcu_fused(
     num_token_non_padded=None,
     *,
     int32_ids=False,
+    logical_to_physical_map=None,
+    padding_id=0,
 ):
     """Route experts with zeroed padding. On gfx936, 512 experts support Top6.
 
-    Expert IDs are int64 by default. The gfx936 512-expert path accepts
-    int32_ids=True to produce int32 IDs directly.
+    Supports FP32/BF16 logits, optional logical_to_physical_map, and custom padding_id.
     """
-    kwargs = {"int32_ids": True} if int32_ids else {}
     return op.moe_fused_gate_sqrtsoftplus_v41_hcu_fused(
         x, bias, topk, num_fused_shared_experts, renormalize,
         routed_scaling_factor, apply_routed_scaling_factor_on_output,
         num_token_non_padded,
-        **kwargs,
+        int32_ids,
+        logical_to_physical_map,
+        padding_id,
     )
 
 

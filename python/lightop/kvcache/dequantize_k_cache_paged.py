@@ -136,13 +136,13 @@ def dsv4_scatter_cp_kv_out(wire, cache, slots, valid):
     lightop_native.dsv4_scatter_cp_kv_out(wire, cache, slots, valid)
 
 
-def x3_dequantize_attention_rows(
+def dequantize_selected_attention_rows(
     buffer, positions, requests, prefixes, valid, floors, selection, table,
     ratio, window, ring, swa_offset, main_offset, scratch_offset, direct_ring,
     alignment=64,
 ):
-    """Gather X3 SWA and selected main rows from page256 FP8 KV into BF16 and compact IDs."""
-    return lightop_native.x3_dequantize_attention_rows(
+    """Gather SWA and selected main rows from page256 FP8 KV into BF16 and compact IDs."""
+    return lightop_native.dequantize_selected_attention_rows(
         buffer, positions, requests, prefixes, valid, floors, selection, table,
         ratio, window, ring, swa_offset, main_offset, scratch_offset, direct_ring, alignment,
     )

@@ -555,13 +555,16 @@ def get_extensions():
     # 不用 csrc/**/*.cu 是因为 moe_marlin_gemm/w4a8/awq_marlin_repack_w4a8.cu
     # 是被 #include 引入的实现文件，递归 glob 会把它当成独立编译单元。
     _CSRC_DIRS = [
+        ('.', '*.cu'),
         ('asm', '*.cu'),
         ('awq_w4a16_gemm', '*.cu'),
         ('common', '*.cpp'),
         ('kernels', '*.cu'),
         ('kernels/blockwise_scaling', '*.cu'),
         ('kernels/bmm_scale', '*.cu'),
+        ('kernels/communication', '*.cu'),
         ('kernels/concat', '*.cu'),
+        ('kernels/communication', '*.cu'),
         ('kernels/cp_output', '*.cu'),
         ('kernels/gated_activation', '*.cu'),
         ('kernels/grid_sample', '*.cu'),
@@ -587,6 +590,7 @@ def get_extensions():
         ('lmslimquant_native/torch_bridge', '*.cu'),
         ('minimax31/decode_lt', '*.cpp'),
         ('moe_gemm/w16a16', '*.cu'),
+        ('moe_gemm/w4a4', '*.cu'),
         ('moe_gemm/w4a8', '*.cu'),
         ('moe_gemm/w8a8', '*.cu'),
         ('moe_marlin_gemm/w4a16', '*.cu'),
@@ -619,14 +623,29 @@ def get_extensions():
     rocm_home=_find_rocm_home()
     include_dirs.append(rocm_home+'/hiprand/include')
     include_dirs.append(rocm_home+'/rocrand/include')
-    
+    libraries = ['rocblas', 'hipblas', 'hipblaslt']
+    library_dirs = [os.path.join(rocm_home, 'lib')]
+    if IS_HIP_EXTENSION:
+        for root in (os.path.join(rocm_home, "rccl"), rocm_home):
+            rccl_include = os.path.join(root, "include")
+            rccl_lib = os.path.join(root, "lib")
+            if os.path.isfile(os.path.join(rccl_lib, "librccl.so")) and any(
+                os.path.isfile(os.path.join(rccl_include, header))
+                for header in ("rccl/rccl.h", "rccl.h")
+            ):
+                include_dirs.append(rccl_include)
+                library_dirs.append(rccl_lib)
+                libraries.append("rccl")
+                define_macros.append(("LIGHTOP_HAS_RCCL", None))
+                break
+
     # 核心库：lightop.op
     ext_ops = extension(
         name="lightop.op",
         sources=op_files,
         include_dirs=include_dirs,
-        libraries=['rocblas', 'hipblas', 'hipblaslt'],
-        library_dirs=[os.path.join(rocm_home, 'lib')],
+        libraries=libraries,
+        library_dirs=library_dirs,
         define_macros=define_macros,
         extra_compile_args=extra_compile_args)
 

@@ -407,6 +407,45 @@ def triton_scaled_mm(a: torch.Tensor,   #input
             output += bias
     return output
 
+
+@torch.library.custom_op("lightop::hipblaslt_gemm_per_token_per_tensor", mutates_args=())
+def _hipblaslt_gemm_per_token_per_tensor(
+    a: torch.Tensor,
+    weight: torch.Tensor,
+    activation_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    return lightop_native._lmslimquant_hipblaslt_gemm_per_token_per_tensor(
+        a, weight, activation_scale, weight_scale, bias
+    )
+
+
+@_hipblaslt_gemm_per_token_per_tensor.register_fake
+def _hipblaslt_gemm_per_token_per_tensor_fake(a, weight, activation_scale, weight_scale, bias=None):
+    return a.new_empty((a.shape[0], weight.shape[1]), dtype=torch.bfloat16)
+
+
+def hipblaslt_gemm_per_token_per_tensor(
+    a: torch.Tensor,
+    weight: torch.Tensor,
+    activation_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """gfx938 E4M3 GEMM with per-token A/scalar W scales and a fused BF16 epilogue.
+
+    A is contiguous [M,K], W is column-major [K,N], scales are FP32 [M,1]
+    and scalar/[1], and optional BF16 bias is [N]. K/N must be divisible by 16.
+    Warm up each shape and bias mode before graph capture. The backend caches
+    at most 16 plans per host thread and permits up to 32 MiB workspace per call.
+    """
+    if out_dtype != torch.bfloat16:
+        raise ValueError("hipblaslt_gemm_per_token_per_tensor currently supports BF16 output")
+    return _hipblaslt_gemm_per_token_per_tensor(a, weight, activation_scale, weight_scale, bias)
+
+
 # transpose_flag: support NT only now
 # input_type: fp8/int8
 # output_type: fp16/bf16

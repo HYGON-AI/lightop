@@ -11,7 +11,6 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <string>
 #include <tuple>
 #include <vector>
 
@@ -99,17 +98,8 @@ std::optional<torch::Tensor> scaled_mm(const torch::Tensor& input, const torch::
           && scale_weight.size(0) == n && scale_weight.size(1) == 1))
         return std::nullopt;
     const c10::cuda::CUDAGuard guard(input.device());
-    static thread_local std::map<int, bool> devices;
-    auto device = devices.find(input.get_device());
-    if (device == devices.end()) {
-        hipDeviceProp_t properties;
-        TORCH_CHECK(hipGetDeviceProperties(&properties, input.get_device()) == hipSuccess);
-        std::string arch(properties.gcnArchName);
-        arch = arch.substr(0, arch.find(':'));
-        device = devices.emplace(input.get_device(), arch == "gfx936" && properties.multiProcessorCount == 80).first;
-    }
-    if (!device->second)
-        return std::nullopt;
+    // Callers scope measured indices to the actual architecture and CU count.
+    // Plan validates the candidate against this device's hipBLASLt descriptors.
     using Key = std::tuple<int, int64_t, int64_t, int64_t, int>;
     // Each thread owns its mutable descriptors; every device and shape has a plan.
     static thread_local std::map<Key, std::unique_ptr<Plan>> plans;

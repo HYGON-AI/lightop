@@ -5,6 +5,7 @@
 
 from .._lmslim_native.quantize.quant_ops import (
     BlockSize,
+    hipblaslt_gemm_per_token_per_tensor,
     hipblaslt_w8a8_blockwise_gemm,
     hipblaslt_w8a8_channelwise_gemm,
     hipblaslt_w8a8_channelwise_gemm_kme,
@@ -15,6 +16,7 @@ from .._lmslim_native.quantize.quant_ops import (
 from .._lmslim_native.quantize.quant_tools import triton_int8_gemm_helper
 
 __all__ = [
+    "hipblaslt_gemm_per_token_per_tensor",
     "hipblaslt_w8a8_blockwise_gemm",
     "hipblaslt_w8a8_channelwise_gemm",
     "hipblaslt_w8a8_channelwise_gemm_kme",

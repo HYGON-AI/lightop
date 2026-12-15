@@ -10,7 +10,7 @@ std::vector<at::Tensor> prefill_sparse_native_prepare_query(
     int64_t ratio, int64_t width, bool fast_pow2,
     c10::optional<at::Tensor> source, c10::optional<at::Tensor> request_map,
     c10::optional<at::Tensor> request_id, int64_t context, int64_t page,
-    c10::optional<at::Tensor> flags, int64_t lanes);
+    c10::optional<at::Tensor> flags, int64_t lanes, bool native_int8 = false);
 
 std::vector<at::Tensor> prefill_sparse_native_prepare_candidates(
     const at::Tensor& source, int64_t width, const at::Tensor& request_map,

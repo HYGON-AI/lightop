@@ -79,7 +79,7 @@ __device__ void moe_fused_gate_impl(
   void* bias,
   float* output_ptr,
   int32_t* indices_ptr,
-  int num_rows,
+  int64_t num_rows,
   int topk_group,
   int topk,
   int n_share_experts_fusion,
@@ -90,7 +90,8 @@ __device__ void moe_fused_gate_impl(
  
   int tidx = threadIdx.x;
   int group_row = tidx / params.THREADS_PER_ROW; 
-  int thread_row = blockIdx.x * params.ROWS_PER_CTA + group_row;
+  const int64_t thread_row =
+      static_cast<int64_t>(blockIdx.x) * params.ROWS_PER_CTA + group_row;
 
    int topk_routed = topk - n_share_experts_fusion;
 
@@ -302,7 +303,7 @@ __device__ void moe_fused_gate_impl(
   }
  
   if (thread_group_idx < topk) {
-    int const idx = topk * thread_row + thread_group_idx;
+    const int64_t idx = topk * thread_row + thread_group_idx;
     float route_scale = apply_routed_scaling_factor_on_output &&
             routed_scaling_factor > 0.0
         ? static_cast<float>(routed_scaling_factor)
@@ -317,7 +318,7 @@ __device__ void moe_fused_gate_impl_expert_384(
   void* bias,
   float* output_ptr,
   int32_t* indices_ptr,
-  int num_rows,
+  int64_t num_rows,
   int topk_group,
   int topk,
   int n_share_experts_fusion,
@@ -327,7 +328,8 @@ __device__ void moe_fused_gate_impl_expert_384(
 {
   int tidx = threadIdx.x;
   int group_row = tidx / params.THREADS_PER_ROW; 
-  int thread_row = blockIdx.x * params.ROWS_PER_CTA + group_row;
+  const int64_t thread_row =
+      static_cast<int64_t>(blockIdx.x) * params.ROWS_PER_CTA + group_row;
 
   if (thread_row >= num_rows) {
     return;
@@ -546,7 +548,7 @@ __device__ void moe_fused_gate_impl_expert_384(
    }
   }
   if (thread_group_idx < topk) {
-    int const idx = topk * thread_row + thread_group_idx;
+    const int64_t idx = topk * thread_row + thread_group_idx;
     float route_scale = apply_routed_scaling_factor_on_output &&
             routed_scaling_factor > 0.0
         ? static_cast<float>(routed_scaling_factor)
@@ -583,7 +585,8 @@ __global__ void moe_fused_gate_kernel_gourp1(
 
   int tidx = threadIdx.x;
   int group_row = tidx / params.THREADS_PER_ROW; 
-  int thread_row = blockIdx.x * params.ROWS_PER_CTA + group_row;
+  const int64_t thread_row =
+      static_cast<int64_t>(blockIdx.x) * params.ROWS_PER_CTA + group_row;
   
   if (thread_row >= num_rows) {
       return;
@@ -693,7 +696,7 @@ __global__ void moe_fused_gate_kernel_gourp1(
   }
 
   if (thread_group_idx < TOPK) { 
-    int const out_idx = TOPK * thread_row + thread_group_idx;
+    const int64_t out_idx = TOPK * thread_row + thread_group_idx;
     // Scaling is an API option, not a property of the expert count.  In
     // particular, HY V4 uses 256 experts with routed_scaling_factor=2.827.
     float route_scale = apply_routed_scaling_factor_on_output &&
@@ -732,7 +735,8 @@ __global__ void moe_fused_gate_kernel_k3_896_group1_top16(
   const int tidx = threadIdx.x;
   const int wave_in_block = tidx / WARP_SIZE;
   const int lane = tidx % WARP_SIZE;
-  const int64_t row = blockIdx.x * WARPS_PER_BLOCK + wave_in_block;
+  const int64_t row =
+      static_cast<int64_t>(blockIdx.x) * WARPS_PER_BLOCK + wave_in_block;
   if (row >= num_rows) {
     return;
   }
@@ -844,7 +848,8 @@ __global__ void moe_fused_gate_kernel_254_group2(
   const int lane = lane_in_wave % THREADS_PER_ROW;
   const int row_in_block =
       wave_in_block * ROWS_PER_WARP + row_in_wave;
-  const int thread_row = blockIdx.x * ROWS_PER_BLOCK + row_in_block;
+  const int64_t thread_row =
+      static_cast<int64_t>(blockIdx.x) * ROWS_PER_BLOCK + row_in_block;
   if (thread_row >= num_rows) {
     return;
   }
@@ -1117,7 +1122,7 @@ __global__ void moe_fused_gate_kernel_254_group2(
   }
 
   if (lane < TOPK) {
-    const int out_idx = TOPK * thread_row + lane;
+    const int64_t out_idx = TOPK * thread_row + lane;
     const float route_scale = apply_routed_scaling_factor_on_output &&
             routed_scaling_factor > 0.0
         ? static_cast<float>(routed_scaling_factor)

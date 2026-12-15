@@ -11,6 +11,8 @@ from ..swiglu_oai_fp8_quant_contiguous import swiglu_oai_fp8_quant_contiguous
 
 from importlib import import_module
 
+from ..ops_basic import gelu, gelu_out, silu, silu_out, log, log_out
+
 from .existing import (
     AddDropout,
     DropPath,
@@ -54,7 +56,6 @@ def __getattr__(name):
 __all__ = [
     "fused_clamp_smooth",
     "swiglu_oai_fp8_quant_contiguous",
-
     "AddDropout",
     "DropPath",
     "fuse_silu_and_mul",
@@ -72,6 +73,12 @@ __all__ = [
     "FuseBiasGelu",
     "FuseBiasSwiGLU",
     "GNSilu",
+    "gelu",
+    "gelu_out",
+    "silu",
+    "silu_out",
+    "log",
+    "log_out",
     "gelu_and_mul_opt",
     "gelu_tanh_and_mul_opt",
     "lm_fuse_silu_mul_quant",

@@ -70,3 +70,17 @@ def dsv4_gather_upconvert_compact_k_cache_paged(
 
 
 __all__.append("dsv4_gather_upconvert_compact_k_cache_paged")
+
+
+def dsv41_gather_index_k_int8(cache, slots, page_size=64):
+    """Gather page-planar Indexer keys without dequantizing or requantizing.
+
+    ``cache`` is contiguous int8/uint8 [pages,page_size*132]; ``slots`` is
+    contiguous int32/int64 [T] on the same device. Returns INT8 [T,128] and
+    FP32 [T]. Negative or out-of-range slots produce zero payload and scale;
+    slot zero reads the reserved cache row, so its owner must initialize it.
+    """
+    return lightop_native.dsv41_gather_index_k_int8(cache, slots, page_size)
+
+
+__all__.append("dsv41_gather_index_k_int8")

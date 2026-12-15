@@ -19,8 +19,13 @@ from ..dsv4_prefill import (
     combine_topk_swa_indices_hcu,
     dsv41_rope_fake_quant_store,
 )
-from .mhc import mhc_repeat_cp_sglang, supports_mhc_repeat_cp_sglang
+from .fused_infer_attention import fused_infer_attention
+from .mhc import (fuse_mhc, mhc_repeat_cp_sglang, prepare_fuse_mhc_weight,
+                  supports_mhc_repeat_cp_sglang)
 from .mqa import (
+    dsv41_gather_index_k_int8,
+    dsv41_indexer_rope_int8,
+    flat_paged_mqa_top256_int8,
     fp8_fp4_paged_sparse_mqa_logits,
     prefill_sparse_mqa_fused,
     sparse_fp8_fp4_paged_mqa_logits,
@@ -30,14 +35,18 @@ from .mqa import (
     get_paged_sparse_mqa_logits_metadata,
     gather_paged_index_rows,
     mqa_logits,
-    x3_filter_paged_top256,
-    x3_paged_mqa_logits_int8,
+    filter_paged_top256,
+    request_paged_mqa_logits_int8,
     mqa_logits_topk_sampled_int8,
+    sampled_fp4_mqa_top512,
     paged_mqa_logits,
+    paged_mqa_logits_grouped_int8,
+    paged_mqa_logits_grouped_int8_fused_tail,
     paged_mqa_logits_persisten,
     paged_mqa_topk_sampled_int8,
     ordered_mqa_logits_bf16,
     paged_mqa_logits_fp4,
+    sparse_paged_mqa_logits,
     paged_mqa_logits_route_lens,
     page_mqa_logits_sparse_mask,
     dsv41_candidate_block_table,
@@ -91,6 +100,10 @@ from .rope import (
 )
 
 __all__ = [
+    "fused_infer_attention",
+    "dsv41_gather_index_k_int8",
+    "dsv41_indexer_rope_int8",
+    "sparse_paged_mqa_logits",
     "COMBINE_TOPK_SWA_INDICES_ABI",
     "combine_topk_swa_indices_hcu",
     "minimax31_project_qkv",
@@ -125,14 +138,19 @@ __all__ = [
     "get_paged_sparse_mqa_logits_metadata",
     "gammarms_rotary_embedding_fuse_with_kv_store",
     "gammarms_rotary_embedding_fuse_with_kv_store_fake",
+    "fuse_mhc",
+    "prepare_fuse_mhc_weight",
     "mhc_repeat_cp_sglang",
     "mimo_v2_split_rope_vscale_kv_store",
     "gather_paged_index_rows",
     "mqa_logits",
-    "x3_filter_paged_top256",
-    "x3_paged_mqa_logits_int8",
+    "filter_paged_top256",
+    "request_paged_mqa_logits_int8",
     "mqa_logits_topk_sampled_int8",
+    "sampled_fp4_mqa_top512",
     "paged_mqa_logits",
+    "paged_mqa_logits_grouped_int8",
+    "paged_mqa_logits_grouped_int8_fused_tail",
     "paged_mqa_logits_persisten",
     "ordered_mqa_logits_bf16",
     "paged_mqa_logits_fp4",
@@ -187,3 +205,6 @@ for _name in ('spark_mla_rope_cat_store', 'indexer_q_rope_hadamard_quant', 'mla_
     if hasattr(_qkv, _name):
         globals()[_name] = getattr(_qkv, _name)
         __all__.append(_name)
+
+__all__.append("flat_paged_mqa_top256_int8")
+

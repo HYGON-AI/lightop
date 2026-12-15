@@ -7,6 +7,7 @@
 #include <ATen/native/cuda/MemoryAccess.cuh>
 
 #include <cmath>
+#include <cstring>
 // #include "reduce.h"
 
 // #include "cuda_compat.h"
@@ -294,7 +295,27 @@ __global__ void moe_swiglu_dynamic_quant_kernel_one_warp(
 }
 
 
-template <typename scalar_t, int VEC, bool act_first, int block_size>
+static __device__ __forceinline__ int find_token_expert(
+    int64_t token_idx, int num_experts, const int* starts, const int* counts) {
+    int left = 0;
+    int right = num_experts - 1;
+    int expert = -1;
+    while (left <= right) {
+        int mid = left + (right - left) / 2;
+        if (starts[mid] <= token_idx) {
+            expert = mid;
+            left = mid + 1;
+        } else {
+            right = mid - 1;
+        }
+    }
+    if (expert >= 0 && token_idx - starts[expert] < counts[expert]) {
+        return expert;
+    }
+    return -1;
+}
+
+template <typename scalar_t, int VEC, bool act_first, int block_size, bool wave_metadata = false>
 __global__ void moe_swiglu_dynamic_quant_kernel(
     int64_t num_tokens,
     int8_t* __restrict__ out,          
@@ -321,38 +342,30 @@ __global__ void moe_swiglu_dynamic_quant_kernel(
     using VecInt8Type = at::native::memory::aligned_vector<int8_t, VEC>;
     using VecFloatType = at::native::memory::aligned_vector<float, VEC>;
 
-    if (tidx < num_experts && tidx < MAX_EXPERTS) {
-        sec[tidx] = experts_tokens_count[tidx];
-        ses[tidx] = experts_tokens_start[tidx];   
+    if constexpr (!wave_metadata) {
+        if (tidx < num_experts && tidx < MAX_EXPERTS) {
+            sec[tidx] = experts_tokens_count[tidx];
+            ses[tidx] = experts_tokens_start[tidx];
+        }
+        __syncthreads();
     }
-    __syncthreads(); 
 
-    for(; token_idx < num_tokens; token_idx += gridDim.x){
-      int local_expert_index = -1;
-      if (tidx == 0) {
-          int left = 0, right = num_experts - 1, res = -1;
-          while (left <= right) {
-              int mid = (left + right) >> 1;
-              int start = ses[mid];
-              if (start <= token_idx) { 
-                  res = mid;       
-                  left = mid + 1;  
-              } else { 
-                  right = mid - 1; 
-              }
-          }
-          
-          if (res != -1) {
-              int start = ses[res];
-              int count = sec[res];
-              if (token_idx >= start && token_idx < start + count) {
-                  local_expert_index = res;
-              } 
-          }
-          s_expert_index = local_expert_index;
+    for (; token_idx < num_tokens; token_idx += gridDim.x) {
+      int expert_index = -1;
+      if constexpr (wave_metadata) {
+        // Each wave obtains the same expert without block-wide metadata barriers.
+        if (tidx % C10_WARP_SIZE == 0) {
+          expert_index = find_token_expert(
+              token_idx, num_experts, experts_tokens_start, experts_tokens_count);
+        }
+        expert_index = __shfl(expert_index, 0, C10_WARP_SIZE);
+      } else {
+        if (tidx == 0) {
+          s_expert_index = find_token_expert(token_idx, num_experts, ses, sec);
+        }
+        __syncthreads();
+        expert_index = s_expert_index;
       }
-      __syncthreads();
-      int expert_index = s_expert_index;
       if (expert_index == -1) return;
 
       const int64_t y_index = token_idx * d + idx;
@@ -437,6 +450,17 @@ void moe_swiglu_dynamic_quant(torch::Tensor& scatter_tokens, torch::Tensor& smoo
   }                                                                            
   const at::cuda::OptionalCUDAGuard device_guard(device_of(scatter_tokens));            
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();                
+#ifdef USE_ROCM
+  if (d == 4096 && num_tokens >= 16384 && scatter_tokens.scalar_type() == at::kBFloat16 &&
+      std::strncmp(at::cuda::getCurrentDeviceProperties()->gcnArchName, "gfx936", 6) == 0) {
+    moe_swiglu_dynamic_quant_kernel<at::BFloat16, 16, true, 256, true>
+        <<<grid, 256, 0, stream>>>(num_tokens, output.data_ptr<int8_t>(),
+                                  scatter_tokens.data_ptr<at::BFloat16>(), scales.data_ptr<float>(),
+                                  smooth.data_ptr<float>(), experts_tokens_count.data_ptr<int>(),
+                                  experts_tokens_start.data_ptr<int>(), d, num_experts);
+    return;
+  }
+#endif
   VLLM_DISPATCH_FLOATING_TYPES(                                                
     scatter_tokens.scalar_type(), "moe_swiglu_dynamic_quant_kernel", [&] {                         
         if (d <= 512) {                                                      

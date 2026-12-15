@@ -39,6 +39,7 @@ run.sh
 **/*.txt
 test/**/*.json
 *.csv
+!configs/GEMM_Tunning/*_gemm.csv
 
 # PyTorch hipify outputs generated while building migrated LMSlimQuant sources.
 csrc/lmslimquant_native/**/*.hip

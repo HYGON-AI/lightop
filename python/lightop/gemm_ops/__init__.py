@@ -39,6 +39,7 @@ from .quantized import (
 )
 
 _NATIVE_APIS = {
+    "hipblaslt_gemm_per_token_per_tensor",
     "BlockSize",
     "hipblaslt_w8a8_blockwise_gemm",
     "hipblaslt_w8a8_channelwise_gemm",
@@ -58,6 +59,7 @@ def __getattr__(name):
     return value
 
 __all__ = [
+    "hipblaslt_gemm_per_token_per_tensor",
     "awq_gemm_marlin_weight_repack",
     "awq_marlin_repack",
     "awq_marlin_repack_w4a8",

@@ -7,12 +7,16 @@ import os
 from functools import lru_cache
 
 import torch
+from .. import op
+from ..kvcache.native import dsv41_gather_index_k_int8
 
 from ..gemmopt import (
     fp8_fp4_mqa_logits,
     get_paged_mqa_logits_metadata,
     mqa_logits,
     paged_mqa_logits as _paged_mqa_logits_nonpersistent,
+    paged_mqa_logits_grouped_int8,
+    paged_mqa_logits_grouped_int8_fused_tail,
     page_mqa_logits_sparse_mask,
 )
 
@@ -344,15 +348,20 @@ def dsv41_pair_partners(kv, score, req, pos, pad, state, ring_size):
 
 
 __all__ = [
+    "dsv41_gather_index_k_int8",
+    "dsv41_indexer_rope_int8",
+    "sparse_paged_mqa_logits",
     "fp8_fp4_mqa_logits",
     "get_paged_mqa_logits_metadata",
     "get_paged_mqa_logits_fp4_metadata",
     "get_paged_sparse_mqa_logits_metadata",
     "mqa_logits",
-    "x3_paged_mqa_logits_int8",
-    "x3_filter_paged_top256",
+    "request_paged_mqa_logits_int8",
+    "filter_paged_top256",
     "gather_paged_index_rows",
     "paged_mqa_logits",
+    "paged_mqa_logits_grouped_int8",
+    "paged_mqa_logits_grouped_int8_fused_tail",
     "paged_mqa_logits_persisten",
     "paged_mqa_logits_fp4",
     "paged_mqa_logits_route_lens",
@@ -482,27 +491,28 @@ def _prefill_sparse_query_lanes(q):
 
 
 def prepare_prefill_sparse_query(q, raw_weights, freqs_cis, positions, rope_dim,
-                                weight_scale, compress_ratio, width, *, query_tile=None, num_warps=4):
+                                weight_scale, compress_ratio, width, *, query_tile=None, num_warps=4, native_int8=False):
     """Native RoPE/FP4 packing, BF16 weight scaling and per-row metadata."""
     if not supports_prefill_sparse_fusion(q):
         raise ValueError("native sparse fusion requires gfx92a, gfx936 or gfx938")
     if query_tile is not None and query_tile not in (1, 2, 4, 8, 16, 32):
         raise ValueError("query_tile must be a power of two <=32")
-    return tuple(_native_prefill_fusion_backend().prefill_sparse_native_prepare_query(
+    return tuple((op if native_int8 else _native_prefill_fusion_backend()).prefill_sparse_native_prepare_query(
         q, raw_weights, freqs_cis, positions, rope_dim, weight_scale,
         compress_ratio, width, True,
-        None, None, None, 0, 64, None, _prefill_sparse_query_lanes(q)))
+        None, None, None, 0, 64, None, _prefill_sparse_query_lanes(q),
+        *([True] if native_int8 else [])))
 
 
 def _prepare_prefill_sparse_request(q, raw_weights, freqs_cis, positions, rope_dim,
                                    weight_scale, compress_ratio, width, source,
-                                   req_to_token, request_id, context_len, page_size, row_flags=None):
+                                   req_to_token, request_id, context_len, page_size, row_flags=None, native_int8=False):
     """Native combined Q/weights/row/candidate/page preparation for H=32."""
-    return tuple(_native_prefill_fusion_backend().prefill_sparse_native_prepare_query(
+    return tuple((op if native_int8 else _native_prefill_fusion_backend()).prefill_sparse_native_prepare_query(
         q, raw_weights, freqs_cis, positions, rope_dim, weight_scale,
         compress_ratio, width, True, source,
         req_to_token, request_id, context_len, page_size, row_flags,
-        _prefill_sparse_query_lanes(q)))
+        _prefill_sparse_query_lanes(q), *([True] if native_int8 else [])))
 
 
 def prepare_prefill_sparse_candidates(source, width, req_to_token, request_id,
@@ -548,8 +558,9 @@ def prefill_sparse_mqa_fused(
     out_raw_indices=None,
     budget_bytes=1 << 30,
     combine_preparation=True,
+    native_int8=False,
 ):
-    """MXFP4 sparse consumer after the two unchanged projection GEMMs.
+    """Paged sparse consumer after the two unchanged projection GEMMs.
 
     Geometry and metadata are refreshed on each call, including capture/replay;
     no cache of data values survives a forward. K is read in its original
@@ -557,10 +568,14 @@ def prefill_sparse_mqa_fused(
     As required by native metadata, warm up once on the capture stream before
     its first Graph capture. Request IDs/positions must reference valid input
     rows/frequencies; this API does not copy device values to the host.
+    With native_int8=True, Q is quantized once to INT8, Q scales are absorbed
+    into weights, and the native INT8 scorer reads the 132-byte K layout.
     """
     from ..fuse_topk_transform import topk_transform_ragged_v2
 
     rows, heads, _ = q.shape
+    if native_int8 and heads not in (16, 32):
+        raise ValueError("native INT8 sparse Prefill requires H=16 or H=32")
     width = num_max_sparse_blocks
     if (
         len(rows_per_request) != len(context_lens_per_request)
@@ -674,7 +689,7 @@ def prefill_sparse_mqa_fused(
             max_pages = max(max_pages, _cdiv(length, page_size))
         offset += count
     splits = _cdiv(width, 80)
-    query_bytes = heads * (64 + 4 + 4)
+    query_bytes = heads * ((128 if native_int8 else 64) + 4 + 4)
     row_bytes = (
         width * (8 * 4 + 4)
         + max_pages * 4
@@ -708,14 +723,14 @@ def prefill_sparse_mqa_fused(
                     q[start:finish], raw_weights[start:finish], freqs_cis,
                     positions[start:finish], rope_dim, weight_scale,
                     compress_ratio, width, source[first:last], req_to_token,
-                    request_id, length, page_size, row_flags=row_flags,
+                    request_id, length, page_size, row_flags=row_flags, native_int8=native_int8,
                 ))
                 pages = data.pop()
             else:
                 data = list(prepare_prefill_sparse_query(
                     q[start:finish], raw_weights[start:finish], freqs_cis,
                     positions[start:finish], rope_dim, weight_scale,
-                    compress_ratio, width,
+                    compress_ratio, width, native_int8=native_int8,
                 ))
                 blocks, pages = prepare_prefill_sparse_candidates(
                     source[first:last], width, req_to_token, request_id,
@@ -752,9 +767,12 @@ def prefill_sparse_mqa_fused(
         # allocation. Single-segment tensors remain owned by the packed fields.
         del parts, tables, flags, page_rows, data, pages, row_flags
         paired_rows = all((finish - start) % 2 == 0 for _, start, finish in segments[:-1])
-        logits = _prefill_current_sparse_backend().prefill_sparse_fp8_fp4_paged_mqa_logits(
-            payload, sf, k_cache, weights, lengths, page_table, pairs, blocks,
-            width, 8, num_sms, paired_rows, 0,
+        logits = sparse_paged_mqa_logits(
+            payload if native_int8 else (payload, sf),
+            k_cache, weights, lengths, page_table, width * 8,
+            is_prefill=True, table_block_size=page_size,
+            candidate_blocks=blocks, schedule_meta=pairs,
+            num_sms=num_sms, paired_rows=paired_rows,
         )
         compact = torch.empty(
             (stop - begin, index_topk), device=q.device, dtype=torch.int32
@@ -837,7 +855,7 @@ def paged_mqa_topk_sampled_int8(q, kv, weights, lengths, block_table,
     )
 
 
-def x3_paged_mqa_logits_int8(query, keys, scales, weights, positions, requests, valid, table, width):
+def request_paged_mqa_logits_int8(query, keys, scales, weights, positions, requests, valid, table, width):
     """Score paged INT8 index keys and return FP32 logits and per-query lengths.
 
     Keys and scales may be views of packed storage with independent row strides.
@@ -845,16 +863,16 @@ def x3_paged_mqa_logits_int8(query, keys, scales, weights, positions, requests, 
     """
     from .. import op
 
-    return op.x3_paged_mqa_logits_int8(
+    return op.request_paged_mqa_logits_int8(
         query, keys, scales, weights, positions, requests, valid, table, width,
     )
 
 
-def x3_filter_paged_top256(indices, scores, lengths):
+def filter_paged_top256(indices, scores, lengths):
     """Remove invalid indices from sorted Top256 selections and left-pad with -1."""
     from .. import op
 
-    return op.x3_filter_paged_top256(indices, scores, lengths)
+    return op.filter_paged_top256(indices, scores, lengths)
 
 
 def gather_paged_index_rows(keys, scales, table, requests, lengths, first, count):
@@ -862,3 +880,219 @@ def gather_paged_index_rows(keys, scales, table, requests, lengths, first, count
     from .. import op
 
     return op.gather_paged_index_rows(keys, scales, table, requests, lengths, first, count)
+
+
+def dsv41_indexer_rope_int8(
+    input, frequencies, positions, raw_weights=None, weight_scale=1.0,
+    cache=None, locations=None, page_size=64, ratio=1, norm_weight=None,
+    epsilon=1e-6,
+):
+    """Prepare BF16 [T,H,128] queries or store one-head Indexer keys as INT8.
+
+    All tensors are contiguous and on the input device. ``frequencies`` is
+    complex64 [P,32]; int32/int64 ``positions`` has T elements, each selecting
+    a valid frequency row after alignment to ``ratio`` (1 or 2).
+
+    Query mode returns INT8 [T,H,128], FP32 scales [T,H], and FP32 weights
+    [T,H] when BF16 ``raw_weights`` is supplied (otherwise an empty tensor).
+    Weights include BF16(raw_weights * weight_scale) times the Q scale.
+
+    K mode requires H=1, ``cache`` [pages,page_size*132] int8/uint8 and
+    int32/int64 ``locations`` [T]. Each page contains all INT8 payload rows
+    followed by all FP32 scales; it is not an interleaved 132-byte structure.
+    Locations <=0 or outside the cache are skipped. Outputs are empty and
+    the cache is updated in place. Optional BF16 ``norm_weight`` [128] applies
+    K RMSNorm before RoPE. RoPE rounds to BF16, then quantizes once to INT8
+    with scale max(amax,1e-6)/127 and round-to-nearest-even in [-127,127].
+    """
+    return op.dsv41_indexer_rope_int8(
+        input, frequencies, positions, raw_weights, weight_scale, cache,
+        locations, page_size, ratio, norm_weight, epsilon,
+    )
+
+
+def sparse_paged_mqa_logits(
+    q, k_cache, weights, context_lens, block_table, max_context_len, *,
+    is_prefill=False, table_block_size=None, candidate_blocks=None,
+    candidate_block_size=8, request_indices=None, cand_lens=None,
+    schedule_meta=None, num_sms=None, paired_rows=False, clean_logits=False,
+):
+    """Score candidate blocks directly from a paged FP4 or INT8 Indexer cache.
+
+    Native INT8 Q is a tensor [R,1,H,128] (or [R,H,128]); its FP32 Q scale
+    is already folded into weights. MXFP4 Q is (packed payload, UE8M0 scales),
+    with payload [R,1,H,64]. K stores page-planar payload followed by scales:
+    68 bytes/token for MXFP4, 132 for INT8. No format flag or conversion is used.
+
+    Decode supplies physical candidate block IDs and compact valid lengths;
+    table_block_size defaults to 8 independently of the K storage page size.
+    Prefill supplies a physical page table plus logical eight-token
+    candidate_blocks [R,M]; lengths bound original logical tokens. Its table
+    block size defaults to the storage page size and output width is M*8.
+    schedule_meta is the existing FP4 schedule (Decode) or query-pair vector
+    (Prefill); INT8 does not consume a schedule. num_sms/paired_rows preserve
+    the existing FP4 Prefill launch contract. No tensor values are read on CPU.
+
+    Returns FP32 logits with potentially padded row stride. By default only
+    each valid prefix is defined, as in the existing FP4 paged API. Setting
+    clean_logits=True fills invalid columns with -inf; FP4 Decode needs an
+    additional mask for this optional guarantee. No tensor values are read on
+    CPU. All original public APIs stay available.
+    """
+    if isinstance(k_cache, (tuple, list)):
+        if len(k_cache) != 2:
+            raise ValueError("separated K cache must be a (k_int8, k_scales) pair")
+        k_int8, k_scales = k_cache
+        if not isinstance(q, torch.Tensor) or q.dtype != torch.int8:
+            raise ValueError("separated K cache requires INT8 Q tensor")
+        if k_int8.ndim != 2 or k_int8.shape[1] != 128 or k_int8.dtype not in (torch.int8, torch.uint8):
+            raise ValueError("separated k_int8 must be INT8 [N, 128]")
+        if k_scales.ndim != 1 or k_scales.shape[0] != k_int8.shape[0] or k_scales.dtype != torch.float32:
+            raise ValueError("separated k_scales must be FP32 [N]")
+        block_size = 1 if table_block_size is None else table_block_size
+        if block_size != 1:
+            raise ValueError("separated K cache requires table_block_size == 1")
+        if candidate_block_size not in (4, 8):
+            raise ValueError("candidate_block_size must be 4 or 8")
+        if not hasattr(op, "_indexer_logits_paged_int8"):
+            raise RuntimeError("sparse INT8 Indexer requires a rebuilt LightOp extension")
+        if q.ndim == 3:
+            q = q.unsqueeze(1)
+        req_idx = None
+        if request_indices is not None:
+            req_idx = request_indices if request_indices.dtype == torch.int32 else request_indices.to(torch.int32)
+        c_lens = None
+        if cand_lens is not None:
+            c_lens = cand_lens if cand_lens.dtype == torch.int32 else cand_lens.to(torch.int32)
+        return op._indexer_logits_paged_int8(
+            q, k_int8, weights, context_lens, block_table, max_context_len,
+            block_size, candidate_blocks, candidate_block_size, clean_logits,
+            k_scales, req_idx, c_lens,
+        )
+
+    if k_cache.ndim != 4 or k_cache.shape[2] != 1:
+        raise ValueError("K cache must be [pages,page_size,1,packed_width]")
+    block_size = (k_cache.shape[1] if is_prefill else 8) if table_block_size is None else table_block_size
+    if not isinstance(block_size, int) or block_size <= 0 or block_size % 8:
+        raise ValueError("table_block_size must be a positive multiple of eight")
+    if is_prefill and candidate_blocks is None:
+        raise ValueError("sparse Prefill requires logical candidate_blocks")
+
+    if isinstance(q, torch.Tensor):
+        if q.dtype != torch.int8 or k_cache.dtype not in (torch.int8, torch.uint8) or k_cache.shape[3] != 132:
+            raise ValueError("native sparse INT8 requires INT8 Q and a 132-byte K cache")
+        if not hasattr(op, "_indexer_logits_paged_int8"):
+            raise RuntimeError("sparse INT8 Indexer requires a rebuilt LightOp extension")
+        if q.ndim == 3:
+            q = q.unsqueeze(1)
+        req_idx = None
+        if request_indices is not None:
+            req_idx = request_indices if request_indices.dtype == torch.int32 else request_indices.to(torch.int32)
+        c_lens = None
+        if cand_lens is not None:
+            c_lens = cand_lens if cand_lens.dtype == torch.int32 else cand_lens.to(torch.int32)
+        return op._indexer_logits_paged_int8(
+            q, k_cache, weights, context_lens, block_table, max_context_len,
+            block_size, candidate_blocks, candidate_block_size, clean_logits,
+            None, req_idx, c_lens,
+        )
+
+    if not isinstance(q, (tuple, list)) or len(q) != 2:
+        raise TypeError("Q must be an INT8 tensor or an MXFP4 (payload, scales) pair")
+    payload, scales = q
+    if (payload.dtype not in (torch.int8, torch.uint8) or payload.shape[-1] != 64
+            or scales.dtype != torch.int32 or k_cache.shape[3] != 68
+            or k_cache.dtype != torch.uint8):
+        raise ValueError("sparse MXFP4 requires packed Q, INT32 UE8M0 scales and a 68-byte K cache")
+    if payload.ndim == 3:
+        payload = payload.unsqueeze(1)
+    if scales.ndim == 2:
+        scales = scales.unsqueeze(1)
+    if is_prefill:
+        if max_context_len != candidate_blocks.shape[1] * 8:
+            raise ValueError("Prefill output width must match the eight-token candidates")
+        if block_size != k_cache.shape[1]:
+            raise ValueError("FP4 Prefill page table must address physical storage pages")
+        if schedule_meta is None:
+            raise ValueError("FP4 Prefill requires the existing query-pair metadata")
+        if num_sms is None:
+            num_sms = torch.cuda.get_device_properties(payload.device).multi_processor_count
+        return _prefill_current_sparse_backend().prefill_sparse_fp8_fp4_paged_mqa_logits(
+            payload, scales, k_cache, weights, context_lens, block_table,
+            schedule_meta, candidate_blocks, max_context_len // 8, 8,
+            num_sms, paired_rows, 0,
+        )
+    if candidate_blocks is not None:
+        raise ValueError("FP4 Decode expects its existing physical candidate block table")
+    logits = paged_mqa_logits_fp4(
+        payload, scales, k_cache, weights, context_lens, block_table,
+        schedule_meta, max_context_len, table_block_size=block_size,
+    )
+    if clean_logits:
+        columns = torch.arange(max_context_len, device=logits.device)
+        logits.masked_fill_(columns[None, :] >= context_lens.reshape(-1, 1), -torch.inf)
+    return logits
+def sampled_fp4_mqa_top512_plan(width, dense_rows):
+    sample_cols = ((width + 63) // 64 + 3) // 4 * 4
+    bytes_per_row = sample_cols * 4 + 2048 * 8 + 512 * 4 + 256
+    half_budget = max(1, dense_rows * width * 4 // 2)
+    sample_rows = max(1, min(8192, half_budget // bytes_per_row))
+    fallback_rows = max(1, dense_rows // 2)
+    return sample_rows, fallback_rows
+
+
+def sampled_fp4_mqa_top512(q, k, k_scale, weights, starts, ends, width, *, fallback_rows=None):
+    from .. import op
+    from ..fuse_topk_transform import topk_transform_ragged_v2
+
+    stride = 64
+    sample_width = ((width + stride - 1) // stride + 3) // 4 * 4
+    sample_starts = (starts + stride - 1) // stride
+    sample_ends = (ends + stride - 1) // stride
+    sample_scores = fp8_fp4_mqa_logits(
+        (q, None), (k[::stride].contiguous(), k_scale[::stride].contiguous()),
+        weights, sample_starts, sample_ends, False, sample_width,
+    )
+    rank = min(16, sample_width)
+    thresholds = sample_scores.topk(rank, dim=1).values[:, -1].contiguous()
+    retry_mask = torch.empty_like(starts, dtype=torch.bool)
+    indices, counts = op.fp4_mqa_emit_top512(
+        q, k, k_scale, weights, starts, ends, thresholds, width, retry_mask,
+    )
+    retry = torch.nonzero(retry_mask, as_tuple=True)[0]
+    if fallback_rows is None:
+        fallback_rows = max(1, retry.numel())
+    if fallback_rows < 1:
+        raise ValueError("fallback_rows must be positive")
+    for start in range(0, retry.numel(), fallback_rows):
+        rows = retry[start : start + fallback_rows]
+        retry_starts = starts.index_select(0, rows)
+        retry_ends = ends.index_select(0, rows)
+        logits = fp8_fp4_mqa_logits(
+            (q.index_select(0, rows), None), (k, k_scale),
+            weights.index_select(0, rows), retry_starts, retry_ends, False, width,
+        )
+        selected = torch.empty((rows.numel(), 512), device=q.device, dtype=torch.int32)
+        topk_transform_ragged_v2(
+            logits, retry_ends - retry_starts, out_offsets=retry_starts, out_indices=selected,
+        )
+        indices.index_copy_(0, rows, selected)
+        del logits
+    return indices, sample_scores, counts
+
+
+__all__.append("sampled_fp4_mqa_top512")
+
+
+def flat_paged_mqa_top256_int8(query, kv_cache, weights, positions, requests, valid, table, width):
+    """Compute sorted logical Top256 over the full visible ratio-4 sequence.
+
+    kv_cache accepts (signed INT8 keys [slots,128], FP32 scales [slots]) with
+    independent row strides, or the packed signed INT8 tensor [slots,132].
+    """
+    from .flat_index import select_flat_int8
+
+    return select_flat_int8(query, kv_cache, weights, positions, requests, valid, table, width)
+
+
+__all__.append("flat_paged_mqa_top256_int8")

@@ -660,6 +660,56 @@ def _benchmark(profile_shape, profile_mode):
             print(json.dumps(result, sort_keys=True), flush=True)
 
 
+@pytest.mark.parametrize("width", [8196, 16512, 262148])
+def test_sampled_fp4_top512_matches_dense_indices(logits_op, width):
+    from lightop.attention import sampled_fp4_mqa_top512
+    from lightop.fuse_topk_transform import topk_transform_ragged_v2
+
+    q, payload, scales, weights, starts, ends = (
+        x.cuda() for x in _case(33, 32, width, width)
+    )
+    starts[0:4] = 0
+    ends[0:4] = torch.tensor([0, 511, 512, width], device=q.device)
+    q[3].zero_()
+    logits = logits_op((q, None), (payload, scales), weights, starts, ends, False, width)
+    expected = torch.empty((len(q), 512), dtype=torch.int32, device=q.device)
+    topk_transform_ragged_v2(logits, ends - starts, out_offsets=starts, out_indices=expected)
+    actual, _, counts = sampled_fp4_mqa_top512(q, payload, scales, weights, starts, ends, width)
+    assert torch.equal(actual.sort(dim=-1).values, expected.sort(dim=-1).values)
+    assert counts[0].item() == 0
+    assert counts[3].item() > 2048
+
+
+def test_sampled_fp4_top512_tiled_exact_fallback(logits_op):
+    from lightop.attention import dsv41_ragged_topk_postprocess, sampled_fp4_mqa_top512
+    from lightop.fuse_topk_transform import topk_transform_ragged_v2
+
+    width = 11120
+    q, k, scales, weights, starts, ends = (
+        x.cuda() for x in _case(19, 32, width, width)
+    )
+    q.zero_()
+    starts.zero_()
+    ends.fill_(width)
+    ends[:3] = torch.tensor([0, 511, 512], device=q.device)
+    logits = logits_op((q, None), (k, scales), weights, starts, ends, False, width)
+    selections = torch.empty((len(q), 512), dtype=torch.int32, device=q.device)
+    topk_transform_ragged_v2(logits, ends - starts, out_offsets=starts, out_indices=selections)
+    actual, scores, counts = sampled_fp4_mqa_top512(
+        q, k, scales, weights, starts, ends, width, fallback_rows=3
+    )
+    assert torch.all(counts[3:] > 2048)
+    slots = torch.arange(width - 1, -1, -1, dtype=torch.int32, device=q.device)
+
+    def mapped(score, ids):
+        pages, logical = torch.empty_like(ids), torch.empty_like(ids)
+        dsv41_ragged_topk_postprocess(score, ids, starts, slots, pages, logical, False)
+        return pages, logical
+
+    for actual_ids, dense_ids in zip(mapped(scores, actual), mapped(logits, selections)):
+        assert torch.equal(actual_ids, dense_ids)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--benchmark", action="store_true")
@@ -670,3 +720,54 @@ if __name__ == "__main__":
         _benchmark(args.profile_shape, args.profile_mode)
     else:
         raise SystemExit(pytest.main([__file__, *pytest_args]))
+
+
+def test_sampled_fp4_short_retry_mask_matches_dense(logits_op):
+    from lightop import op
+    from lightop.fuse_topk_transform import topk_transform_ragged_v2
+
+    width = 4096
+    lengths = torch.tensor([0, 1, 511, 512, 513, 2048], device="cuda", dtype=torch.int32)
+    q, k, scales, weights, starts, ends = (
+        x.cuda() for x in _case(len(lengths), 32, width, width)
+    )
+    starts.fill_(7)
+    ends.copy_(starts + lengths)
+    threshold = torch.full((len(q),), torch.inf, device=q.device)
+    mask = torch.empty_like(starts, dtype=torch.bool)
+    args = (q, k, scales, weights, starts, ends, threshold, width)
+    old_ids, old_counts = op.fp4_mqa_emit_top512(*args)
+    ids, counts = op.fp4_mqa_emit_top512(*args, mask)
+    assert torch.equal(counts, old_counts)
+    assert torch.equal(mask, lengths > 512)
+    dense = logits_op((q, None), (k, scales), weights, starts, ends, False, width)
+    expected = torch.empty_like(ids)
+    topk_transform_ragged_v2(dense, lengths, out_offsets=starts, out_indices=expected)
+    assert torch.equal(ids[~mask], expected[~mask])
+    assert torch.equal(ids[mask], old_ids[mask])
+
+
+def test_sampled_fp4_counts_and_order_at_tile_boundaries(logits_op):
+    from lightop import op
+    from lightop.fuse_topk_transform import topk_transform_ragged_v2
+
+    width = 1536
+    q, k, scales, weights, starts, ends = (
+        x.cuda() for x in _case(65, 32, 2049, width)
+    )
+    starts[:32] = 256
+    starts[32:] = torch.arange(33, device=q.device, dtype=torch.int32) + 257
+    lengths = torch.full_like(starts, width)
+    edge = (0, 1, 255, 256, 257, 511, 512, 513, 767, 768, 769)
+    lengths[32:] = torch.tensor(edge * 3, device=q.device, dtype=torch.int32)
+    ends.copy_(starts + lengths)
+    weights.zero_()
+    thresholds = torch.zeros(len(q), device=q.device)
+    mask = torch.empty_like(starts, dtype=torch.bool)
+    ids, counts = op.fp4_mqa_emit_top512(q, k, scales, weights, starts, ends, thresholds, width, mask)
+    dense = logits_op((q, None), (k, scales), weights, starts, ends, False, width)
+    expected = torch.empty_like(ids)
+    topk_transform_ragged_v2(dense, lengths, out_offsets=starts, out_indices=expected)
+    assert torch.equal(counts, lengths)
+    assert not mask.any().item()
+    assert torch.equal(ids, expected)

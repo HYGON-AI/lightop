@@ -71,8 +71,8 @@ __device__ __forceinline__ scalar_t swiglu_clamp_value(
     return static_cast<scalar_t>(value);
   }
   // Preserve either a materialized SiLU or a single SiLU/multiply output rounding.
-  gate_f = gate_f > limit ? limit : gate_f;
-  up_f = up_f < -limit ? -limit : (up_f > limit ? limit : up_f);
+  gate_f = fminf(gate_f, limit);
+  up_f = fminf(fmaxf(up_f, -limit), limit);
   const scalar_t gate_clamped = static_cast<scalar_t>(gate_f);
   const scalar_t up_clamped = static_cast<scalar_t>(up_f);
   constexpr float log2e = 1.44269504088896340736f;
@@ -83,7 +83,7 @@ __device__ __forceinline__ scalar_t swiglu_clamp_value(
   const float exp_value = __expf(-static_cast<float>(gate_clamped));
 #endif
   const float activated_fp32 =
-      static_cast<float>(gate_clamped) / (1.0f + exp_value);
+      __fdividef(static_cast<float>(gate_clamped), 1.0f + exp_value);
   if constexpr (round_silu) {
     const scalar_t activated = static_cast<scalar_t>(activated_fp32);
     return static_cast<scalar_t>(activated * up_clamped);
@@ -102,6 +102,98 @@ __device__ __forceinline__ scalar_t swiglu_apply_smooth(
   }
   return value;
 }
+
+#ifdef USE_ROCM
+template <int kWavesPerRow>
+__global__ void swiglu_compact_rows(
+    const c10::BFloat16* __restrict__ input, int8_t* __restrict__ output,
+    float* __restrict__ scales, const int32_t* __restrict__ masked_m,
+    int experts, int capacity, float limit) {
+  using BF16 = c10::BFloat16;
+  constexpr int kHidden = 2304;
+  constexpr int kVec = 4;
+  constexpr int kWorkers = kWavesPerRow * 64;
+  constexpr int kChunks = (kHidden + kWorkers * kVec - 1) / (kWorkers * kVec);
+  struct alignas(8) InputVec {
+    BF16 v[kVec];
+  };
+  struct alignas(4) OutputVec {
+    int8_t v[kVec];
+  };
+
+  const int lane = threadIdx.x & 63;
+  const int wave = threadIdx.x / 64;
+  // Flatten the valid expert rows using one prefix sum per wave.
+  int prefix =
+      lane < experts ? ::max(0, ::min(masked_m[lane], capacity)) : 0;
+#pragma unroll
+  for (int delta = 1; delta < 64; delta *= 2) {
+    const int add = __shfl_up(prefix, delta, 64);
+    if (lane >= delta)
+      prefix += add;
+  }
+  const int total = __shfl(prefix, 63, 64);
+  const int rows_per_block = blockDim.x / kWorkers;
+  const int worker = threadIdx.x % kWorkers;
+  __shared__ float wave_max[2];
+  for (int task = blockIdx.x * rows_per_block + threadIdx.x / kWorkers;
+       task < total; task += gridDim.x * rows_per_block) {
+    const int expert = __popcll(__ballot(prefix <= task));
+    const int previous = __shfl(prefix, ::max(expert - 1, 0), 64);
+    // Keep the original expert-major layout for W2.
+    const int row = expert * capacity + task - (expert ? previous : 0);
+    const int64_t offset = static_cast<int64_t>(row) * kHidden;
+    BF16 values[kChunks][kVec];
+    float row_max = 0.0f;
+#pragma unroll
+    for (int chunk = 0; chunk < kChunks; ++chunk) {
+      const int col = (chunk * kWorkers + worker) * kVec;
+      if (col < kHidden) {
+        const auto g =
+            *reinterpret_cast<const InputVec*>(input + 2 * offset + col);
+        const auto u = *reinterpret_cast<const InputVec*>(
+            input + 2 * offset + kHidden + col);
+#pragma unroll
+        for (int j = 0; j < kVec; ++j) {
+          const auto v =
+              swiglu_clamp_value<BF16, false, true>(g.v[j], u.v[j], limit);
+          values[chunk][j] = v;
+          row_max = fmaxf(row_max, fabsf(static_cast<float>(v)));
+        }
+      }
+    }
+#pragma unroll
+    for (int delta = 32; delta > 0; delta /= 2)
+      row_max = fmaxf(row_max, __shfl_xor(row_max, delta, 64));
+    if constexpr (kWavesPerRow == 2) {
+      if (lane == 0)
+        wave_max[wave] = row_max;
+      __syncthreads();
+      row_max = fmaxf(wave_max[0], wave_max[1]);
+    }
+    row_max = fmaxf(row_max, 1.0e-10f);
+    if (worker == 0)
+      scales[row] = row_max / 127.0f;
+    const float inv_scale = 127.0f / row_max;
+#pragma unroll
+    for (int chunk = 0; chunk < kChunks; ++chunk) {
+      const int col = (chunk * kWorkers + worker) * kVec;
+      if (col < kHidden) {
+        OutputVec q;
+#pragma unroll
+        for (int j = 0; j < kVec; ++j)
+          q.v[j] = swiglu_clamp_float_to_int8_rn(
+              static_cast<float>(values[chunk][j]) * inv_scale);
+        *reinterpret_cast<OutputVec*>(output + offset + col) = q;
+      }
+    }
+    // Both waves must finish reading wave_max before either wave reuses it
+    // for the next grid-stride task. Keep this barrier inside the loop.
+    if constexpr (kWavesPerRow == 2)
+      __syncthreads();
+  }
+}
+#endif
 
 template <typename scalar_t,
           int vec,
@@ -287,19 +379,94 @@ __global__ void swiglu_clamp_quant_scalar_kernel(
 }
 
 #ifdef USE_ROCM
-// One device-local table stores the original GELU result for every BF16 bit
-// pattern. It is 128 KiB and does not change activation or quantization rounding.
+// Each table is immutable after initialization. Clamp SiLU inputs at lookup
+// time so streams using different limits can share the same 128 KiB table.
 __device__ uint16_t gelu_bf16_table_bits[65536];
-__global__ void initialize_gelu_bf16_table() {
+__device__ uint16_t silu_bf16_table_bits[65536];
+
+template <bool UseGelu>
+__global__ void initialize_activation_bf16_table() {
   const uint32_t bits = blockIdx.x * blockDim.x + threadIdx.x;
-  if (bits < 65536) {
-    c10::BFloat16 value;
-    value.x = bits;
+  c10::BFloat16 value;
+  value.x = bits;
+  if constexpr (UseGelu) {
     const float x = static_cast<float>(value);
     constexpr float kAlpha = M_SQRT1_2;
     const c10::BFloat16 activated = static_cast<c10::BFloat16>(
         x * 0.5f * (1.0f + std::erf(x * kAlpha)));
     gelu_bf16_table_bits[bits] = activated.x;
+  } else {
+    silu_bf16_table_bits[bits] =
+        swiglu_clamp_value<c10::BFloat16, false, true>(
+            value, c10::BFloat16(1.0f), INFINITY).x;
+  }
+}
+
+// Flat EP workspaces have one valid-row count. A wave handles a whole row,
+// keeping the rounded products in registers until the scale is available.
+__global__ void swiglu_clamp_quant_flat_lut_kernel(
+    const c10::BFloat16* __restrict__ input, int8_t* __restrict__ output,
+    float* __restrict__ scales, const int32_t* __restrict__ valid_rows,
+    int64_t capacity, float limit) {
+  using BF16 = c10::BFloat16;
+  constexpr int kHidden = 2304;
+  constexpr int kWave = 64;
+  constexpr int kVec = 4;
+  constexpr int kTile = kWave * kVec;
+  constexpr int kTiles = kHidden / kTile;
+  using InputVec = at::native::memory::aligned_vector<BF16, kVec>;
+  using OutputVec = at::native::memory::aligned_vector<int8_t, kVec>;
+  const int lane = threadIdx.x % kWave;
+  const int rows_per_block = blockDim.x / kWave;
+  const int64_t count = *valid_rows;
+  const int64_t rows = count < capacity ? count : capacity;
+  const BF16 upper = static_cast<BF16>(limit);
+  const BF16 lower = static_cast<BF16>(-limit);
+  for (int64_t row = blockIdx.x * rows_per_block + threadIdx.x / kWave;
+       row < rows; row += gridDim.x * rows_per_block) {
+    const int64_t offset = row * kHidden;
+    BF16 values[kTiles][kVec];
+    float maximum = 0.0f;
+#pragma unroll
+    for (int tile = 0; tile < kTiles; ++tile) {
+      const int col = tile * kTile + lane * kVec;
+      const auto gate =
+          *reinterpret_cast<const InputVec*>(input + 2 * offset + col);
+      const auto up = *reinterpret_cast<const InputVec*>(
+          input + 2 * offset + kHidden + col);
+#pragma unroll
+      for (int i = 0; i < kVec; ++i) {
+        const BF16 g = static_cast<float>(gate.val[i]) > limit
+                           ? upper : gate.val[i];
+        const float u = static_cast<float>(up.val[i]);
+        const BF16 clamped = u < -limit ? lower : (u > limit ? upper : up.val[i]);
+        BF16 activated;
+        activated.x = silu_bf16_table_bits[g.x];
+        const BF16 product = activated * clamped;
+        values[tile][i] = product;
+        maximum = fmaxf(maximum, fabsf(static_cast<float>(product)));
+      }
+    }
+#pragma unroll
+    for (int delta = kWave / 2; delta > 0; delta /= 2) {
+      maximum = fmaxf(maximum, __shfl_xor(maximum, delta, kWave));
+    }
+    maximum = fmaxf(maximum, 1.0e-10f);
+    if (lane == 0) {
+      scales[row] = maximum / 127.0f;
+    }
+    const float inverse = 127.0f / maximum;
+#pragma unroll
+    for (int tile = 0; tile < kTiles; ++tile) {
+      OutputVec result;
+#pragma unroll
+      for (int i = 0; i < kVec; ++i) {
+        result.val[i] = swiglu_clamp_float_to_int8_rn(
+            static_cast<float>(values[tile][i]) * inverse);
+      }
+      const int col = tile * kTile + lane * kVec;
+      *reinterpret_cast<OutputVec*>(output + offset + col) = result;
+    }
   }
 }
 
@@ -361,7 +528,8 @@ __global__ void gelu_clamp_quant_large_m_lut_kernel(
 
 // Initialization stays asynchronous. The event orders first use on other streams;
 // a first call during capture falls back to the original kernel without allocating.
-static bool prepare_gelu_bf16_table(cudaStream_t stream) {
+template <bool UseGelu>
+static bool prepare_activation_bf16_table(cudaStream_t stream) {
   static std::mutex mutex;
   static std::unordered_map<int, cudaEvent_t> ready_events;
   const std::lock_guard<std::mutex> lock(mutex);
@@ -374,7 +542,7 @@ static bool prepare_gelu_bf16_table(cudaStream_t stream) {
     if (capture != cudaStreamCaptureStatusNone) {
       return false;
     }
-    initialize_gelu_bf16_table<<<256, 256, 0, stream>>>();
+    initialize_activation_bf16_table<UseGelu><<<256, 256, 0, stream>>>();
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     cudaEvent_t ready;
     C10_CUDA_CHECK(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
@@ -400,7 +568,7 @@ void launch_swiglu_clamp_quant(
     cudaStream_t stream) {
 #ifdef USE_ROCM
   if constexpr (std::is_same_v<scalar_t, c10::BFloat16> && ep && use_gelu) {
-    if (d == 1024 && tokens_per_expert >= 8192 && prepare_gelu_bf16_table(stream)) {
+    if (d == 1024 && tokens_per_expert >= 8192 && prepare_activation_bf16_table<true>(stream)) {
       constexpr int kWaves = 4;
       const int64_t rows = std::min<int64_t>(tokens_per_expert, 16384);
       const dim3 large_grid(grid.x, static_cast<uint32_t>((rows + kWaves - 1) / kWaves));
@@ -504,7 +672,8 @@ static void fuse_silu_mul_clamp_quant_impl(
     int expect_m,
     bool use_ep,
     bool use_gelu,
-    const c10::optional<torch::Tensor>& smooth_scale) {
+    const c10::optional<torch::Tensor>& smooth_scale,
+    bool prefill_fast = false) {
   TORCH_CHECK(
       input.dim() == (use_ep ? 3 : 2),
       use_ep ? "EP input must have shape [experts, tokens, 2 * hidden]"
@@ -574,13 +743,78 @@ static void fuse_silu_mul_clamp_quant_impl(
       int64_t expected_blocks =
           expect_m >= 0 ? int64_t(expect_m) : tokens_per_expert;
 #ifdef USE_ROCM
-      // Provide parallel expert rows for routing imbalance while retaining
-      // the existing INT8 kernel and all row arithmetic.
+      if constexpr (round_silu) {
+        if (prefill_fast && num_experts == 1 && d == 2304 && !use_gelu &&
+            !smooth_scale_ptr && input.scalar_type() == at::kBFloat16 &&
+            std::isfinite(limit) &&
+            reinterpret_cast<uintptr_t>(input.data_ptr()) % 8 == 0 &&
+            reinterpret_cast<uintptr_t>(output.data_ptr()) % 4 == 0 &&
+            std::strncmp(
+                at::cuda::getDeviceProperties(input.get_device())->gcnArchName,
+                "gfx936", 6) == 0) {
+          const at::cuda::OptionalCUDAGuard guard(device_of(input));
+          const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+          if (prepare_activation_bf16_table<false>(stream)) {
+            constexpr int kThreads = 256;
+            constexpr int kRowsPerBlock = kThreads / 64;
+            const int blocks = std::min<int64_t>(
+                5120, (tokens_per_expert + kRowsPerBlock - 1) / kRowsPerBlock);
+            swiglu_clamp_quant_flat_lut_kernel<<<blocks, kThreads, 0, stream>>>(
+                input.data_ptr<c10::BFloat16>(), output.data_ptr<int8_t>(),
+                scales.data_ptr<float>(), mask_ptr, tokens_per_expert,
+                static_cast<float>(limit));
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            return;
+          }
+        }
+      }
+      // Local experts for 384-expert Verify and 128-expert Draft at
+      // EP8/EP16/EP32. All fit the compact kernel's 64-lane expert scan.
+      const bool verify_layout =
+          num_experts == 48 || num_experts == 24 || num_experts == 12;
+      const bool draft_layout =
+          num_experts == 16 || num_experts == 8 || num_experts == 4;
       if (input.scalar_type() == at::ScalarType::BFloat16 && d == 2304 &&
           !use_gelu && smooth_scale_ptr == nullptr &&
-          (num_experts == 16 || num_experts == 48) &&
-          std::strncmp(at::cuda::getDeviceProperties(input.get_device())->gcnArchName, "gfx936", 6) == 0) {
-        expected_blocks = std::max<int64_t>(expected_blocks, 16);
+          (verify_layout || draft_layout) &&
+          std::strncmp(
+              at::cuda::getDeviceProperties(input.get_device())->gcnArchName,
+              "gfx936", 6) == 0) {
+        // Bound the fast path by operator dimensions, not a single batch.
+        // Cover Decode through C256 and capacities produced by 128/256-row
+        // DeepEP buffers across EP8/EP16/EP32. Expected expert load is global;
+        // do not multiply its limit by EP size. Draft retains rounding headroom.
+        const int max_compact_expect_m = verify_layout ? 25 : 33;
+        const bool compact_shape =
+            (tokens_per_expert == 1024 || tokens_per_expert == 2048 ||
+             tokens_per_expert == 4096 || tokens_per_expert == 8192) &&
+            expect_m >= 1 && expect_m <= max_compact_expect_m;
+        if constexpr (round_silu) {
+          if (compact_shape) {
+            const at::cuda::OptionalCUDAGuard guard(device_of(input));
+            const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+            const bool two_waves = expect_m <= (verify_layout ? 3 : 6);
+            constexpr int blocks = 480;
+            const auto* in = input.data_ptr<c10::BFloat16>();
+            auto* out = output.data_ptr<int8_t>();
+            auto* scale = scales.data_ptr<float>();
+            const float limit_f = static_cast<float>(limit);
+            if (two_waves) {
+              swiglu_compact_rows<2><<<blocks, 128, 0, stream>>>(
+                  in, out, scale, mask_ptr, num_experts, tokens_per_expert,
+                  limit_f);
+            } else {
+              swiglu_compact_rows<1><<<blocks, 256, 0, stream>>>(
+                  in, out, scale, mask_ptr, num_experts, tokens_per_expert,
+                  limit_f);
+            }
+            return;
+          }
+        }
+        // Preserve the pre-compact launch grid for every non-target signature.
+        if (num_experts == 16 || num_experts == 48) {
+          expected_blocks = std::max<int64_t>(expected_blocks, 16);
+        }
       }
 #endif
       const int grid_y = static_cast<int>(std::max<int64_t>(
@@ -763,10 +997,12 @@ void fuse_silu_mul_clamp_quant_ep(torch::Tensor& input,
                                   int expect_m,
                                   bool use_gelu,
                                   const c10::optional<torch::Tensor>& smooth_scale,
-                                  bool round_silu) {
+                                  bool round_silu,
+                                  bool prefill_fast) {
   if (round_silu) {
     fuse_silu_mul_clamp_quant_impl<true>(
-        input, output, scales, limit, &mask_m, expect_m, true, use_gelu, smooth_scale);
+        input, output, scales, limit, &mask_m, expect_m, true, use_gelu,
+        smooth_scale, prefill_fast);
   } else {
     fuse_silu_mul_clamp_quant_impl<false>(
         input, output, scales, limit, &mask_m, expect_m, true, use_gelu, smooth_scale);
@@ -775,3 +1011,103 @@ void fuse_silu_mul_clamp_quant_ep(torch::Tensor& input,
 
 }  // namespace native
 }  // namespace at
+
+#ifdef USE_ROCM
+namespace {
+static __device__ __forceinline__ float _act2048_to_fp32(uint16_t b) {
+  return __uint_as_float(static_cast<unsigned>(b) << 16);
+}
+static __device__ __forceinline__ uint16_t _act2048_to_bf16(float f) {
+  unsigned x = __float_as_uint(f);
+  return static_cast<uint16_t>((x + 0x7fffu + ((x >> 16) & 1u)) >> 16);
+}
+struct alignas(16) _act2048_in8 { uint16_t x[8]; };
+struct alignas(8) _act2048_out8 { int8_t x[8]; };
+
+template <int waves, bool round_gate>
+__global__ void active_swiglu_2048_kernel(
+    const _act2048_in8* __restrict__ in,
+    _act2048_out8* __restrict__ out,
+    float* __restrict__ scales,
+    const int* __restrict__ active,
+    int capacity,
+    float limit) {
+  constexpr int rows = 4 / waves;
+  constexpr int workers = 64 * waves;
+  constexpr int nreg = 256 / workers;
+  const int warp = threadIdx.x / 64;
+  const int lane = threadIdx.x % 64;
+  const int id = warp / waves;
+  const int sub = warp % waves;
+  const int col = sub * 64 + lane;
+  __shared__ float wave_max[4];
+  const int count = min(*active, capacity);
+  for (int base = blockIdx.x * rows; base < count; base += gridDim.x * rows) {
+    const int row = base + id;
+    const bool valid = row < count;
+    uint16_t act[nreg][8];
+    float m = 0.0f;
+    if (valid) {
+#pragma unroll
+      for (int j = 0; j < nreg; ++j) {
+        const int c = col + j * workers;
+        const _act2048_in8 gates = in[static_cast<long>(row) * 512 + c];
+        const _act2048_in8 ups = in[static_cast<long>(row) * 512 + 256 + c];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          float g = _act2048_to_fp32(gates.x[i]);
+          float u = _act2048_to_fp32(ups.x[i]);
+          g = fminf(g, limit);
+          u = fminf(fmaxf(u, -limit), limit);
+          g = _act2048_to_fp32(_act2048_to_bf16(g));
+          u = _act2048_to_fp32(_act2048_to_bf16(u));
+          float h = __fdividef(
+              g, 1.0f + __builtin_amdgcn_exp2f(-g * 1.44269504088896340736f));
+          if constexpr (round_gate) h = _act2048_to_fp32(_act2048_to_bf16(h));
+          act[j][i] = _act2048_to_bf16(h * u);
+          m = fmaxf(m, fabsf(_act2048_to_fp32(act[j][i])));
+        }
+      }
+    }
+#pragma unroll
+    for (int d = 32; d; d /= 2) m = fmaxf(m, __shfl_xor(m, d, 64));
+    if constexpr (waves > 1) {
+      if (lane == 0) wave_max[warp] = m;
+      __syncthreads();
+#pragma unroll
+      for (int j = 0; j < waves; ++j) m = fmaxf(m, wave_max[id * waves + j]);
+      __syncthreads();
+    }
+    if (valid) {
+      m = fmaxf(m, 1.e-10f);
+      if (col == 0) scales[row] = m * (1.0f / 127.0f);
+      float inv = __fdividef(127.0f, m);
+#pragma unroll
+      for (int j = 0; j < nreg; ++j) {
+        _act2048_out8 v;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          v.x[i] = static_cast<int8_t>(__float2int_rn(_act2048_to_fp32(act[j][i]) * inv));
+        }
+        out[static_cast<long>(row) * 256 + col + j * workers] = v;
+      }
+    }
+  }
+}
+}  // namespace
+
+extern "C" __attribute__((visibility("default"))) int lightop_active_swiglu_2048(
+    const void* x, void* o, float* s, const int* a, int cap, float lim,
+    int waves, int blocks, int rg, void* stream_ptr) {
+  auto stream = reinterpret_cast<hipStream_t>(stream_ptr);
+  auto xi = reinterpret_cast<const _act2048_in8*>(x);
+  auto oi = reinterpret_cast<_act2048_out8*>(o);
+#define LIGHTOP_ACT2048_DISPATCH(w, r)   hipLaunchKernelGGL((active_swiglu_2048_kernel<w, r>), dim3(blocks), dim3(256), 0, stream, xi, oi, s, a, cap, lim)
+  if (waves == 1) { if (rg) { LIGHTOP_ACT2048_DISPATCH(1, true); } else { LIGHTOP_ACT2048_DISPATCH(1, false); } }
+  else if (waves == 2) { if (rg) { LIGHTOP_ACT2048_DISPATCH(2, true); } else { LIGHTOP_ACT2048_DISPATCH(2, false); } }
+  else if (waves == 4) { if (rg) { LIGHTOP_ACT2048_DISPATCH(4, true); } else { LIGHTOP_ACT2048_DISPATCH(4, false); } }
+  else return 1;
+#undef LIGHTOP_ACT2048_DISPATCH
+  return static_cast<int>(hipGetLastError());
+}
+#endif

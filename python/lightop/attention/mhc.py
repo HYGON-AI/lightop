@@ -21,3 +21,60 @@ __all__ = [
 ]
 if hasattr(lightop_native, "mhc_repeat_cp_sglang_out"):
     __all__.append("mhc_repeat_cp_sglang_out")
+
+
+def prepare_fuse_mhc_weight(fn):
+    """Pack FP32 [24,4*H] into MMAC tiles once after a weight update."""
+    import torch
+    from ..hc_mix_stats import _check_split_weight
+
+    _check_split_weight(fn)
+    if tuple(fn.shape) not in ((24, 16384), (24, 20480)):
+        raise ValueError("expected FP32 projection weight [24,16384] or [24,20480]")
+    with torch.no_grad():
+        hi = fn.bfloat16()
+        lo = (fn - hi.float()).bfloat16()
+        # Three 16-column MMAC tiles contain all 24 high and 24 low rows.
+        result = fn.new_empty((96, fn.size(1)), dtype=torch.bfloat16)
+        planar = result[48:]
+        planar[:24].copy_(hi)
+        planar[24:].copy_(lo)
+        tiles = planar.view(3, 16, -1, 4, 4).permute(2, 0, 3, 1, 4)
+        result[:48].view_as(tiles).copy_(tiles)
+        return result
+
+
+def fuse_mhc(x, residual, pre, post, comb, fn, mix_scales, mix_bases, rmsnorm_weight,
+             *, num_sinkhorn_iters=20, hc_norm_eps=1e-6,
+             hc_pre_eps=1e-6, hc_post_scale=2.0, sinkhorn_eps=1e-6,
+             rmsnorm_eps=1e-6, rmsnorm_scale=1.0, combine_fma=False):
+    """Four-route shifted mHC boundary on gfx936, H=4096 or 5120.
+
+    x[T,H], residual[T,4,H] and rmsnorm_weight[H] are BF16. pre/post
+    are FP32 [T,4] or [T,4,1], comb is [T,4,4] (source, destination).
+    fn accepts raw FP32 [24,4*H], a buffer from prepare_fuse_mhc_weight,
+    or a flat BF16 hi4/lo4 buffer.
+    combine_fma=True matches the original split Triton cross-route sum.
+    The default uses DeepGEMM's separate multiply and add.
+    mix_scales[3] and mix_bases[24] are FP32. Returns updated residual,
+    normalized hidden, next pre, next post and next comb, in that order.
+    Use prepare_fuse_mhc_weight once for a fixed weight to enable coalesced
+    MMAC loads. Inputs must be contiguous and vector-aligned.
+    """
+    if hasattr(lightop_native, "fuse_mhc"):
+        native = lightop_native
+    else:
+        from .. import op as native
+    from .. import tuning
+
+    solution = -1
+    lookup = getattr(tuning, "bf16_mhc_solution", None)
+    if lookup is not None and x.ndim == 2:
+        solution = lookup(x.size(0), 4 * x.size(1), x.device)
+    return tuple(native.fuse_mhc(x, residual, pre, post, comb, fn, mix_scales,
+                                 mix_bases, rmsnorm_weight,
+                                 num_sinkhorn_iters, hc_norm_eps, hc_pre_eps,
+                                 hc_post_scale, sinkhorn_eps, rmsnorm_eps, rmsnorm_scale, solution, combine_fma))
+
+
+__all__.extend(("fuse_mhc", "prepare_fuse_mhc_weight"))

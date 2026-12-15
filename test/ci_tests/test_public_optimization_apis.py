@@ -11,7 +11,9 @@ def test_category_exports_preserve_aliases():
     assert attention.mqa_logits_topk_sampled_int8 is mqa_logits_topk_sampled_int8
     assert kvcache.dsa_cp_prefill_metadata_plan is dsa_cp_prefill_metadata_plan
     for name in ("rms_norm_dynamic_per_token_quant_sglang",
-                 "mla_qkv_a_rms_norm_dynamic_per_token_quant_sglang"):
+                 "mla_qkv_a_rms_norm_dynamic_per_token_quant_sglang",
+                 "add_rms_norm_dynamic_quant",
+                 "addrmsnormdynamicquant"):
         assert getattr(norm, name) is getattr(lightop, name)
         assert name in norm.__all__
     for category, names in (

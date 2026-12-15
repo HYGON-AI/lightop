@@ -2,6 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "../../include/reduce.h"
+#include <ATen/MemoryOverlap.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/core/InferenceMode.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <cstring>
+#include <limits>
 
 namespace at {
 namespace native {
@@ -59,6 +66,17 @@ struct TopKTypeConfig<at::Half> {
   }
 };
 
+
+template <>
+struct TopKTypeConfig<at::BFloat16> {
+  using RadixType = uint16_t;
+
+  static inline __device__ RadixType convert(at::BFloat16 value) {
+    RadixType bits = value.x;
+    if ((bits & 0x7fffu) > 0x7f80u) return 0xffffu;
+    return bits ^ ((bits & 0x8000u) ? 0xffffu : 0x8000u);
+  }
+};
 
 template <typename scalar_t >
 struct DataIndice{
@@ -191,8 +209,8 @@ __device__ void radix_sort(T * ps_vector, int vec_length,T * sort_tmp_0, T * sor
     }
 }
 
-template <typename scalar_t,int VEC,int NUMBER_WARPS>
-__global__ void topk_kernel(scalar_t* x, scalar_t* ret,int* indice,int k, int cols,int stride,bool sorted){
+template <typename scalar_t, int VEC, int NUMBER_WARPS, typename index_t = int>
+__global__ void topk_kernel(const scalar_t* x, scalar_t* ret,index_t* indice,int k, int cols,int stride,bool sorted){
   x+=blockIdx.x*cols*stride+blockIdx.y;
   ret+=blockIdx.x*k*stride+blockIdx.y;
   indice+=blockIdx.x*k*stride+blockIdx.y;
@@ -283,8 +301,13 @@ __global__ void topk_kernel(scalar_t* x, scalar_t* ret,int* indice,int k, int co
   if(tidy==0){
     if(k>1&&sorted)radix_sort(s_topk_out,k,tmp1,tmp2,counter);
     for(int i=tidx;i<k;i++){
-      ret[i*stride]=TopKTypeConfig<scalar_t>::deconvert(s_topk_out[i].data);
-      indice[i*stride]=s_topk_out[i].indice;
+      const auto input_index = s_topk_out[i].indice;
+      if constexpr (std::is_same_v<index_t, int64_t>) {
+        ret[i*stride] = x[input_index*stride];
+      } else {
+        ret[i*stride] = TopKTypeConfig<scalar_t>::deconvert(s_topk_out[i].data);
+      }
+      indice[i*stride] = input_index;
     }
   }
 }
@@ -398,6 +421,68 @@ std::tuple<Tensor,Tensor> topk_opt(const Tensor& x,int k,int dim,bool sorted){
     });
   });
   return std::tuple<Tensor,Tensor>(ret,indice);
+}
+
+bool try_topk_k16_out(const Tensor& input, Tensor& values, Tensor& indices) {
+#ifdef USE_ROCM
+  if (!input.is_cuda() || input.dim() == 0 || !input.is_contiguous() ||
+      !values.is_contiguous() || !indices.is_contiguous() ||
+      values.device() != input.device() || indices.device() != input.device() ||
+      values.scalar_type() != input.scalar_type() || indices.scalar_type() != at::kLong ||
+      input.requires_grad() || values.requires_grad() || indices.requires_grad()) {
+    return false;
+  }
+  if (!c10::InferenceMode::is_enabled() && (values.is_inference() || indices.is_inference())) {
+    return false;
+  }
+
+  const auto dtype = input.scalar_type();
+  const auto width = input.size(-1);
+  if ((dtype != at::kFloat && dtype != at::kHalf && dtype != at::kBFloat16) ||
+      (width != 256 && width != 512 && width != 1024 && width != 2048) ||
+      input.numel() == 0 || input.numel() > std::numeric_limits<int>::max()) {
+    return false;
+  }
+  constexpr int k = 16;
+  auto output_shape = input.sizes().vec();
+  output_shape.back() = k;
+  if (values.sizes() != IntArrayRef(output_shape) || indices.sizes() != IntArrayRef(output_shape) ||
+      std::strncmp(at::cuda::getDeviceProperties(input.get_device())->gcnArchName,
+                   "gfx936", 6) != 0) {
+    return false;
+  }
+  at::assert_no_overlap(values, input);
+  at::assert_no_overlap(indices, input);
+  at::assert_no_overlap(values, indices);
+  const c10::cuda::CUDAGuard guard(input.device());
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  const int cols = static_cast<int>(width);
+  const int rows = static_cast<int>(input.numel() / width);
+  auto launch = [&](auto scalar) {
+    using scalar_t = decltype(scalar);
+    const auto* input_data = input.data_ptr<scalar_t>();
+    auto* values_data = values.data_ptr<scalar_t>();
+    auto* indices_data = indices.data_ptr<int64_t>();
+    constexpr int lds_size = sizeof(scalar_t) == 2 ? 4096 : 8192;
+    VEC_SWITCH(cols, [&] {
+      if constexpr (NUMBER_WARPS <= 4) {
+        topk_kernel<scalar_t, VEC, NUMBER_WARPS, int64_t>
+            <<<rows, dim3(64, NUMBER_WARPS), lds_size, stream>>>(
+                input_data, values_data, indices_data, k, cols, 1, false);
+      }
+    });
+  };
+  AT_DISPATCH_SWITCH(dtype, "topk_k16_out",
+      AT_DISPATCH_CASE(at::kFloat, [&] { launch(scalar_t{}); })
+      AT_DISPATCH_CASE(at::kHalf, [&] { launch(scalar_t{}); })
+      AT_DISPATCH_CASE(at::kBFloat16, [&] { launch(scalar_t{}); }));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  values.unsafeGetTensorImpl()->bump_version();
+  indices.unsafeGetTensorImpl()->bump_version();
+  return true;
+#else
+  return false;
+#endif
 }
 
 }
