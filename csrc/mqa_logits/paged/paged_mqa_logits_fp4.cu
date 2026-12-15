@@ -87,7 +87,7 @@ struct Fp4DeviceInfo {
     int physical_cus;
     int logical_sms;
     bool reuse_dense_rows;
-    bool is_gfx938_64cu;
+    bool is_gfx938;
 };
 
 std::optional<Fp4DeviceInfo> try_get_fp4_device_info(int device_id) {
@@ -107,10 +107,13 @@ std::optional<Fp4DeviceInfo> try_get_fp4_device_info(int device_id) {
         // Long gfx936 walks benefit from eight CTAs per CU; the planner
         // retains four for short walks and small unpaired batches.
         info = Fp4DeviceInfo{cus, 640, true, false};
-    } else if (arch.rfind("gfx938", 0) == 0 && cus == 64) {
-        info = Fp4DeviceInfo{cus, 256, true, true};
-    } else if (arch.rfind("gfx938", 0) == 0 && cus == 72) {
-        info = Fp4DeviceInfo{cus, 144, false, false};
+    } else if (arch.substr(0, arch.find(':')) == "gfx938" && cus > 0) {
+        // Only the existing dense row-reuse policy depends on the 64-CU
+        // profile. Req6 partitions by gridDim.x on every gfx938 device.
+        // Keep four CTAs/CU there and the 72-CU policy of two elsewhere.
+        const bool reuse_dense_rows = cus == 64;
+        const int ctas_per_cu = reuse_dense_rows ? 4 : 2;
+        info = Fp4DeviceInfo{cus, cus * ctas_per_cu, reuse_dense_rows, true};
     } else if ((arch.rfind("gfx928", 0) == 0 || arch.rfind("gfx92a", 0) == 0) && cus == 120) {
         info = Fp4DeviceInfo{cus, 240, false, false};
     }
@@ -1368,7 +1371,7 @@ torch::Tensor paged_mqa_logits_fp4(
         }
         return dev_info;
     };
-    const bool use_req6 = req6_candidate && get_dev().has_value() && get_dev()->is_gfx938_64cu;
+    const bool use_req6 = req6_candidate && get_dev().has_value() && get_dev()->is_gfx938;
 
     auto stream = at::hip::getCurrentHIPStream();
     dim3 grid;

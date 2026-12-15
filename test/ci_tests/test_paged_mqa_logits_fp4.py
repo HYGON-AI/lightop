@@ -956,3 +956,43 @@ def test_req6_partition_boundary_and_live_lengths(op, requests):
         torch.testing.assert_close(actual[:, :width][valid], expected[valid], rtol=0, atol=0)
         assert (out[:, :width][~valid] == -12345).all()
         assert (out[:, width:] == -12345).all()
+
+
+def test_req6_replay_across_cu_grid_boundaries(op):
+    """Cover one split below, at and above the two- and four-CTA/CU grids."""
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if props.gcnArchName.split(":")[0] != "gfx938":
+        pytest.skip("gfx938 six-query grid")
+    cus = props.multi_processor_count
+    requests, rows = 8, 6
+    width = max(4096, (4 * cus // requests + 1) * 256)
+    case = make_case(requests * rows, 32, width, seed=87, scale_lo=124, scale_hi=130)
+    case[5] = case[5][::rows].repeat_interleave(rows, 0)
+    out = torch.empty((requests * rows, width + 3), device="cuda")
+    lengths = case[4]
+    columns = torch.arange(width, device="cuda")
+
+    def launch():
+        meta = metadata(case, rows, "native")
+        run(op, case, width, 64, meta, out, rows_per_request=rows)
+
+    lengths.zero_()
+    launch()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch()
+
+    for blocks in (2 * cus, 4 * cus):
+        for delta in (-1, 0, 1):
+            # Each request contributes the maximum over its six rows.
+            q, r = divmod(blocks + delta, requests)
+            limits = [(q + (i < r)) * 256 for i in range(requests)]
+            values = [[0, n, 0, n // 2, 0, 0] for n in limits]
+            lengths.copy_(torch.tensor(values, dtype=torch.int32, device="cuda").flatten())
+            out.fill_(-12345)
+            graph.replay()
+            expected = run(op, case, width, rows_per_request=1)
+            valid = columns[None, :] < lengths[:, None]
+            torch.testing.assert_close(out[:, :width][valid], expected[valid], rtol=0, atol=0)
+            assert (out[:, :width][~valid] == -12345).all()
+            assert (out[:, width:] == -12345).all()
