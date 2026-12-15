@@ -207,6 +207,62 @@ def test_gather_byte_exact(prep_ops, page_size, padded, offset, empty):
     _assert_exact(actual, _gather_reference(cache, slots, page_size))
 
 
+def test_gather_invalid_slots_never_read(prep_ops):
+    """Holes (-1) and out-of-range slots must decode to zero, not to memory.
+
+    req_to_token uses -1 for a hole (SGLang); ratio=1 keeps it negative and
+    ratio=2 used to truncate it to page 0. Either way the gather must not form
+    a page offset from it.
+    """
+    page_size = 128
+    cache = _gpu_cache(_cache(page_size, padded=True, offset=True))
+    num_slots = cache.shape[0] * page_size
+    slots = torch.tensor([-1, -page_size, num_slots, num_slots + page_size - 1],
+                         dtype=torch.int64, device="cuda")
+    payload, scales = prep_ops.dsv41_gather_index_k_fp4(cache, slots, page_size)
+    torch.cuda.synchronize()
+    assert int(payload.abs().sum()) == 0, payload
+    assert int(scales.abs().sum()) == 0, scales
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_prefill_metadata_preserves_hole_sentinel(prep_ops, ratio):
+    """A -1 hole must stay -1 after compression; truncation would make it page 0."""
+    table = torch.tensor([[-1, 5, 7, -1, 3, 9, -1, 11]], dtype=torch.int32,
+                         device="cuda")
+    k = 8 // ratio
+    got = prep_ops.dsv41_mqa_prefill_metadata(
+        seq_lens=torch.tensor([8], dtype=torch.int32, device="cuda"),
+        q_lens=torch.tensor([1], dtype=torch.int32, device="cuda"),
+        positions=torch.tensor([0], dtype=torch.int64, device="cuda"),
+        req_pool_indices=torch.tensor([0], dtype=torch.int64, device="cuda"),
+        req_to_token=table, ratio=ratio, num_k_slots=k,
+        max_request_work=max(1, k))[-1]
+    torch.cuda.synchronize()
+    expected = [int(table[0, j * ratio]) // ratio for j in range(k)]
+    assert got.cpu().tolist() == expected
+
+
+def test_gather_holes_from_metadata_are_zero(prep_ops):
+    """End to end: hole token -> slots -> gather produces a zero row."""
+    page_size = 128
+    cache = _gpu_cache(_cache(page_size, padded=True, offset=True))
+    table = torch.tensor([[-1, 5, -1, 7, -1, 9, -1, 11]], dtype=torch.int32,
+                         device="cuda")
+    slots = prep_ops.dsv41_mqa_prefill_metadata(
+        seq_lens=torch.tensor([8], dtype=torch.int32, device="cuda"),
+        q_lens=torch.tensor([1], dtype=torch.int32, device="cuda"),
+        positions=torch.tensor([0], dtype=torch.int64, device="cuda"),
+        req_pool_indices=torch.tensor([0], dtype=torch.int64, device="cuda"),
+        req_to_token=table, ratio=1, num_k_slots=8, max_request_work=8)[-1]
+    payload, scales = prep_ops.dsv41_gather_index_k_fp4(cache, slots, page_size)
+    torch.cuda.synchronize()
+    holes = [j for j in range(8) if int(table[0, j]) < 0]
+    assert holes == [0, 2, 4, 6]
+    assert int(payload[holes].abs().sum()) == 0, payload[holes]
+    assert int(scales[holes].abs().sum()) == 0, scales[holes]
+
+
 def test_current_stream(prep_ops):
     case = _case(8, 3)
     cache = _cache(128, padded=True, offset=True)

@@ -924,7 +924,8 @@ __global__ void opt_gammarms_rope_qwen3_with_qkv(
     const int mrope_section_t,
     const int mrope_section_h,
     const int mrope_section_w,
-    const bool is_interleaved) 
+    const bool is_interleaved,
+    const int64_t num_locations)
 {
     
     extern __shared__ char smem_buffer[];
@@ -1124,7 +1125,9 @@ __global__ void opt_gammarms_rope_qwen3_with_qkv(
     const int total_threads_needed_kv = (num_heads + num_kv_heads) * THEAD_PER_HEAD;
     const int total_threads = total_threads_needed_kv + (num_kv_heads * THEAD_PER_HEAD);
     const int64_t cache_loc = kv_cache_loc[global_token_idx];
-    const int loc_id = cache_loc / page_size;
+    // Store path: reject both ends before any pointer arithmetic.
+    if (cache_loc < 0 || cache_loc >= num_locations) return;
+    const int loc_id = static_cast<int>(cache_loc / page_size);
     const int loc_offset = cache_loc % page_size;
 
     if (lane >= q_boundary && lane < total_threads_needed_kv && key != nullptr) {
@@ -1377,7 +1380,8 @@ __global__ void opt_gammarms_rope_qwen3_rotDim64_with_qkv(
     const int mrope_section_t,
     const int mrope_section_h,
     const int mrope_section_w,
-    const bool is_interleaved)
+    const bool is_interleaved,
+    const int64_t num_locations)
 {
     extern __shared__ char smem_buffer[];
     scalar_t* s_cos_sin_base = reinterpret_cast<scalar_t*>(smem_buffer);
@@ -1453,7 +1457,9 @@ __global__ void opt_gammarms_rope_qwen3_rotDim64_with_qkv(
     const int total_threads = total_threads_need_kv + (num_kv_heads * THEAD_PER_HEAD);
 
     const int64_t cache_loc = kv_cache_loc[global_token_idx];
-    const int loc_id = cache_loc / page_size;
+    // Store path: reject both ends before any pointer arithmetic.
+    if (cache_loc < 0 || cache_loc >= num_locations) return;
+    const int loc_id = static_cast<int>(cache_loc / page_size);
     const int loc_offset = cache_loc % page_size;
 
     if (lane < total_threads_need_kv) {
@@ -1721,7 +1727,8 @@ __global__ void opt_gammarms_rope_qwen3_headDim256_with_qkv(
     const int mrope_section_t,
     const int mrope_section_h,
     const int mrope_section_w,
-    const bool is_interleaved)
+    const bool is_interleaved,
+    const int64_t num_locations)
 {
     extern __shared__ char smem_buffer[];
     scalar_t* s_cos_sin_base = reinterpret_cast<scalar_t*>(smem_buffer);
@@ -1794,7 +1801,9 @@ __global__ void opt_gammarms_rope_qwen3_headDim256_with_qkv(
     const int total_threads = total_threads_need_kv + (num_kv_heads * THEAD_PER_HEAD);
 
     const int64_t cache_loc = kv_cache_loc[global_token_idx];
-    const int loc_id = cache_loc / page_size;
+    // Store path: reject both ends before any pointer arithmetic.
+    if (cache_loc < 0 || cache_loc >= num_locations) return;
+    const int loc_id = static_cast<int>(cache_loc / page_size);
     const int loc_offset = cache_loc % page_size;
 
     if (lane < total_threads_need_kv) {
@@ -2172,7 +2181,8 @@ __global__ void opt_gammarms_rope_qwen3_headDim256_rotDim64_with_qkv(
     const int mrope_section_t,
     const int mrope_section_h,
     const int mrope_section_w,
-    const bool is_interleaved)
+    const bool is_interleaved,
+    const int64_t num_locations)
 {
     extern __shared__ char smem_buffer[];
     scalar_t* s_cos_sin_base = reinterpret_cast<scalar_t*>(smem_buffer);
@@ -2244,7 +2254,9 @@ __global__ void opt_gammarms_rope_qwen3_headDim256_rotDim64_with_qkv(
     const int total_threads = total_threads_need_kv + (num_kv_heads * THEAD_PER_HEAD);
 
     const int64_t cache_loc = kv_cache_loc[global_token_idx];
-    const int loc_id = cache_loc / page_size;
+    // Store path: reject both ends before any pointer arithmetic.
+    if (cache_loc < 0 || cache_loc >= num_locations) return;
+    const int loc_id = static_cast<int>(cache_loc / page_size);
     const int loc_offset = cache_loc % page_size;
 
     if (lane < total_threads_need_kv) {
@@ -2595,6 +2607,7 @@ void launch_opt_gammarms_rope(
     int mrope_section_h,
     int mrope_section_w,
     bool is_interleaved,
+    const int64_t num_locations,
     cudaStream_t stream
 ) {
     bool has_residual = (residual_q_ptr != nullptr && residual_k_ptr != nullptr);
@@ -2641,7 +2654,7 @@ void launch_opt_gammarms_rope(
                         residual_q_ptr, residual_k_ptr,
                         eps, num_tokens, num_heads, num_kv_heads,
                         threads_per_token, tokens_per_block, cache_fp8_type,
-                        mrope_section_t, mrope_section_h, mrope_section_w, is_interleaved
+                        mrope_section_t, mrope_section_h, mrope_section_w, is_interleaved, num_locations
                     );
                     return;
                 }
@@ -2679,7 +2692,7 @@ void launch_opt_gammarms_rope(
                         residual_q_ptr, residual_k_ptr,
                         eps, num_tokens, num_heads, num_kv_heads,
                         threads_per_token, tokens_per_block, cache_fp8_type,
-                        mrope_section_t, mrope_section_h, mrope_section_w, is_interleaved
+                        mrope_section_t, mrope_section_h, mrope_section_w, is_interleaved, num_locations
                     );
                     return;
                 }
@@ -2717,7 +2730,7 @@ void launch_opt_gammarms_rope(
                         residual_q_ptr, residual_k_ptr,
                         eps, num_tokens, num_heads, num_kv_heads,
                         threads_per_token, tokens_per_block, cache_fp8_type,
-                        mrope_section_t, mrope_section_h, mrope_section_w, is_interleaved
+                        mrope_section_t, mrope_section_h, mrope_section_w, is_interleaved, num_locations
                     );
                     return;
                 }
@@ -2755,7 +2768,7 @@ void launch_opt_gammarms_rope(
                         residual_q_ptr, residual_k_ptr,
                         eps, num_tokens, num_heads, num_kv_heads,
                         threads_per_token, tokens_per_block, cache_fp8_type,
-                        mrope_section_t, mrope_section_h, mrope_section_w, is_interleaved
+                        mrope_section_t, mrope_section_h, mrope_section_w, is_interleaved, num_locations
                     );
                     return;
                 }
@@ -2950,6 +2963,7 @@ void gammarms_rotary_embedding_fuse_with_kv_store(
               mrope_section_h,
               mrope_section_w,
               is_interleaved,
+              static_cast<int64_t>(k_buffer.size(0)) * page_size,
               stream);
           return;
         } else {

@@ -156,7 +156,7 @@ __global__ void dequantize_selected_wave_kernel(
     const uint8_t *__restrict__ cache, const Index *__restrict__ token_ids,
     at::BFloat16 *__restrict__ output, int32_t num_tokens, int32_t page_size,
     int64_t bytes_per_page, int64_t output_stride, const int32_t *valid_count,
-    const int32_t *selected_rows, int32_t page_shift) {
+    const int32_t *selected_rows, int32_t page_shift, int64_t num_locations) {
   const int32_t count = *valid_count;
   const int32_t active = count < num_tokens ? count : num_tokens;
   const int lane = threadIdx.x & 63;
@@ -166,16 +166,39 @@ __global__ void dequantize_selected_wave_kernel(
     const int32_t slot = uniform_row(static_cast<int32_t>(slot64));
     const int32_t logical_row = active == num_tokens ? slot : uniform_row(selected_rows[slot]);
     if (logical_row < 0 || logical_row >= num_tokens) continue;
-    const int32_t loc = uniform_row(static_cast<int32_t>(token_ids[logical_row]));
-    const int32_t page = page_shift >= 0 ? loc >> page_shift : loc / page_size;
-    const int32_t offset = page_shift >= 0 ? loc & (page_size - 1) : loc % page_size;
-    const uint8_t *data = cache + static_cast<int64_t>(page) * bytes_per_page + offset * 576;
+    // Read the location at full width and validate it before any pointer
+    // arithmetic: a negative page (e.g. the -page_size+offset produced by an
+    // unmapped remap entry) must never reach the cache base.
+    const int64_t location = static_cast<int64_t>(token_ids[logical_row]);
+    const bool valid = location >= 0 && location < num_locations;
+    const int64_t safe = valid ? location : 0;
+    const int32_t page = page_shift >= 0 ? static_cast<int32_t>(safe >> page_shift)
+                                         : static_cast<int32_t>(safe / page_size);
+    const int32_t offset = page_shift >= 0 ? static_cast<int32_t>(safe & (page_size - 1))
+                                           : static_cast<int32_t>(safe % page_size);
+    const int64_t data_base = static_cast<int64_t>(page) * bytes_per_page +
+                              static_cast<int64_t>(offset) * 576;
     auto *dst = reinterpret_cast<uint16_t *>(output + static_cast<int64_t>(logical_row) * output_stride + column);
+    if (!valid) {  // real branch: no load at all, zero row keeps the flat contract
+      if constexpr (Aligned) {
+        *reinterpret_cast<uint4 *>(dst) = make_uint4(0, 0, 0, 0);
+      } else {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) dst[j] = 0;
+      }
+      continue;
+    }
+    const uint8_t *data = cache + data_base;
     uint32_t result[4];
     if (column < 448) {
       const uint32_t packed[2] = {reinterpret_cast<const uint32_t *>(data + column)[0],
                                   reinterpret_cast<const uint32_t *>(data + column)[1]};
-      const uint32_t scale = cache[static_cast<int64_t>(page) * bytes_per_page + page_size * 576 + offset * 8 + column / 64];
+      // Scale block: page base + the page's token-data area + one byte per
+      // 64-value group. Kept in int64 so the whole index range is addressable.
+      const int64_t scale_base = static_cast<int64_t>(page) * bytes_per_page +
+                                 static_cast<int64_t>(page_size) * 576 +
+                                 static_cast<int64_t>(offset) * 8 + column / 64;
+      const uint32_t scale = cache[scale_base];
       if (scale >= 11 && scale <= 246) {
 #pragma unroll
         for (int pair = 0; pair < 4; ++pair)
@@ -211,19 +234,33 @@ template <typename Index, bool Fnuz>
 __global__ void dequantize_k_cache_paged_hcu_kernel(
     const uint8_t *__restrict__ cache, const Index *__restrict__ token_ids,
     at::BFloat16 *__restrict__ output, int64_t num_tokens, int64_t page_size,
-    int64_t bytes_per_page, int64_t output_stride, const int32_t *valid_count) {
+    int64_t bytes_per_page, int64_t output_stride, const int32_t *valid_count,
+    int64_t num_locations) {
   const int64_t count = valid_count == nullptr ? num_tokens : *valid_count;
   const int64_t active = count < num_tokens ? count : num_tokens;
   for (int64_t row = static_cast<int64_t>(blockIdx.x) * 2 + threadIdx.x / 128;
        row < active; row += static_cast<int64_t>(gridDim.x) * 2) {
     const int column = (threadIdx.x % 128) * 4;
-    const int64_t loc = token_ids[row];
+    const int64_t location = token_ids[row];
+    const bool valid = location >= 0 && location < num_locations;
+    const int64_t loc = valid ? location : 0;
     const int64_t page = loc / page_size, offset = loc % page_size;
-    const uint8_t *data = cache + page * bytes_per_page + offset * 576;
+    const int64_t data_base = page * bytes_per_page + offset * 576;
     at::BFloat16 *dst = output + row * output_stride + column;
+    if (!valid) {  // no load on the padded path; identical contract to the flat op
+#pragma unroll
+      for (int i = 0; i < 4; ++i) dst[i] = at::BFloat16(0);
+      continue;
+    }
+    const uint8_t *data = cache + data_base;
     if (column < 448) {
       const uint32_t packed = *reinterpret_cast<const uint32_t *>(data + column);
-      const uint32_t scale_byte = cache[page * bytes_per_page + page_size * 576 + offset * 8 + column / 64];
+      // Scale block: page base + the page's token-data area + one byte per
+      // 64-value group. NOT data_base (which already contains offset * 576).
+      const int64_t scale_base = page * bytes_per_page +
+                                 static_cast<int64_t>(page_size) * 576 +
+                                 offset * 8 + column / 64;
+      const uint32_t scale_byte = cache[scale_base];
       const float scale = __uint_as_float(scale_byte << 23);
 #pragma unroll
       for (int i = 0; i < 4; ++i)
@@ -291,6 +328,7 @@ static void dequantize_k_cache_paged_hcu_impl(
     page_shift = 0;
     for (int64_t value = page_size; value > 1; value >>= 1) ++page_shift;
   }
+  const int64_t num_locations = (cache.numel() / cache.size(-1)) * page_size;
   const int64_t full_blocks = selected_rows.has_value() ? (n + 3) / 4 : (n + 1) / 2;
   const int64_t blocks =
       valid_count.has_value()
@@ -311,7 +349,7 @@ static void dequantize_k_cache_paged_hcu_impl(
                 <<<blocks, 256, 0, stream>>>(cache.data_ptr<uint8_t>(), token_ids.data_ptr<index_t>(),
                     output.data_ptr<at::BFloat16>(), static_cast<int32_t>(n), static_cast<int32_t>(page_size),
                     cache.size(-1), output.stride(0), valid_count->data_ptr<int32_t>(),
-                    selected_rows->data_ptr<int32_t>(), page_shift);
+                    selected_rows->data_ptr<int32_t>(), page_shift, num_locations);
           };
           if (fp8_fnuz) launch_selected(std::true_type{});
           else launch_selected(std::false_type{});
@@ -324,7 +362,8 @@ static void dequantize_k_cache_paged_hcu_impl(
                   output.data_ptr<at::BFloat16>(), n, page_size, cache.size(-1),
                   output.stride(0),
                   valid_count.has_value() ? valid_count->data_ptr<int32_t>()
-                                          : nullptr);
+                                          : nullptr,
+                  num_locations);
         } else {
           dequantize_k_cache_paged_hcu_kernel<index_t, false>
               <<<blocks, 256, 0, stream>>>(
@@ -332,7 +371,8 @@ static void dequantize_k_cache_paged_hcu_impl(
                   output.data_ptr<at::BFloat16>(), n, page_size, cache.size(-1),
                   output.stride(0),
                   valid_count.has_value() ? valid_count->data_ptr<int32_t>()
-                                          : nullptr);
+                                          : nullptr,
+                  num_locations);
         }
         };
         if (selected_rows.has_value()) {

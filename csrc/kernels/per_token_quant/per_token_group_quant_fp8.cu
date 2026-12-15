@@ -424,7 +424,8 @@ __global__ void fused_store_index_k_cache_small_kernel(
     const int64_t s_offset_nbytes_in_page,    
     const float eps,
     const bool use_ue8m0,
-    const int64_t num_tokens) {
+    const int64_t num_tokens,
+    const int64_t num_locations) {
 
     constexpr int VEC = 16;
     int global_tid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -436,6 +437,8 @@ __global__ void fused_store_index_k_cache_small_kernel(
 
 
     int64_t loc = loc_ptr[global_token_id];
+    // Store path: reject both ends, otherwise a bad loc writes outside the buffer.
+    if (loc < 0 || loc >= num_locations) return;
     int64_t page_idx = loc / page_size;
     int64_t token_offset = loc % page_size;
 
@@ -519,6 +522,9 @@ void fuse_act_quant_and_store_index_k_cache(
 
     int64_t s_offset_nbytes_in_page = page_size * hidden_size; 
     int64_t buf_numel_per_page = page_size * hidden_size + page_size * sizeof(float);
+    // WRITE-PATH GUARD (int64): buf may be a flat byte tensor; one page = buf_numel_per_page.
+    int64_t num_locations = static_cast<int64_t>(buf.numel()) * buf.element_size()
+                                / buf_numel_per_page * page_size;
 
     const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     auto buf_ptr = reinterpret_cast<uint8_t*>(buf.data_ptr());
@@ -537,7 +543,7 @@ void fuse_act_quant_and_store_index_k_cache(
                     <<<num_blocks, BLOCK_SIZE, 0, stream>>>(                               \
                         input.data_ptr<scalar_t>(), buf_ptr, loc_ptr,                      \
                         hidden_size, page_size, buf_numel_per_page,                        \
-                        s_offset_nbytes_in_page, eps, use_ue8m0, num_tokens)
+                        s_offset_nbytes_in_page, eps, use_ue8m0, num_tokens, num_locations)  \
 
             if (is_e4m3) {
                 if (threads_per_group == 1) { LAUNCH_SMALL_FUSED_KERNEL(1, true); }
@@ -589,7 +595,8 @@ __global__ void fused_qk_quant_weight_mul_and_store_index_k_cache(
     const bool use_ue8m0,
     const int64_t num_q_elements, 
     const int64_t num_tokens,     
-    const int q_blocks                     
+    const int q_blocks,
+    const int64_t num_locations
 ) {
     constexpr int VEC = 16;
     using VecType = at::native::memory::aligned_vector<scalar_t, VEC>;
@@ -659,6 +666,8 @@ __global__ void fused_qk_quant_weight_mul_and_store_index_k_cache(
         if (global_token_id >= num_tokens) return;
     
         int64_t loc = k_loc_ptr[global_token_id];
+        // Store path: reject both ends, otherwise a bad loc writes outside the buffer.
+        if (loc < 0 || loc >= num_locations) return;
         int64_t page_idx = loc / page_size;
         int64_t token_offset = loc % page_size;
 
@@ -764,6 +773,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fuse_qk_quant_and_store_
 
     int64_t s_offset_nbytes_in_page = page_size * k_hidden_size; 
     int64_t buf_numel_per_page = page_size * k_hidden_size + page_size * sizeof(float);
+    // WRITE-PATH GUARD (int64): k_buf is a flat byte tensor; one page = buf_numel_per_page.
+    int64_t num_locations = static_cast<int64_t>(k_buf.numel()) * k_buf.element_size()
+                                / buf_numel_per_page * page_size;
 
     const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     
@@ -801,7 +813,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fuse_qk_quant_and_store_
                         k_hidden_size, k_threads_per_group,
                         page_size, buf_numel_per_page, s_offset_nbytes_in_page,
                         
-                        eps, use_ue8m0, num_q_elements, num_tokens, q_blocks
+                        eps, use_ue8m0, num_q_elements, num_tokens, q_blocks,
+                        num_locations
                     );
             } else {
                 fused_qk_quant_weight_mul_and_store_index_k_cache<scalar_t, false>
@@ -818,7 +831,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fuse_qk_quant_and_store_
                         k_hidden_size, k_threads_per_group,
                         page_size, buf_numel_per_page, s_offset_nbytes_in_page,
                         
-                        eps, use_ue8m0, num_q_elements, num_tokens, q_blocks
+                        eps, use_ue8m0, num_q_elements, num_tokens, q_blocks,
+                        num_locations
                     );
             }
         }
