@@ -47,7 +47,19 @@ paged_mqa_verify_pair_pages(const unsigned char *q, const unsigned char *cache,
   constexpr int Rows = 2;
   int req = blockIdx.y;
   int logical_group = blockIdx.x / (6 / Rows);
-  if constexpr (MixRequests) {
+  // The launcher selects G8 only for gfx946, B=8, N=6. Keep requests
+  // interleaved and start with the final (usually partial) group. The cyclic
+  // shift is independent of lengths and still visits every tile exactly once.
+#if defined(__gfx946__)
+  constexpr bool lane_pages = Groups == 8 && MixRequests && EarlyPages && ContextPages == 1025;
+#else
+  constexpr bool lane_pages = false;
+#endif
+  if constexpr (lane_pages) {
+    req = blockIdx.x / (6 / Rows);
+    logical_group = blockIdx.y;
+    logical_group = logical_group == 0 ? int(gridDim.y) - 1 : logical_group - 1;
+  } else if constexpr (MixRequests) {
     // All CTAs must make the same choice: this changes visitation order only.
     // Dispatch allows at most 32 requests here. One lane samples each
     // request's first length; visibility still uses the two actual query lengths.
@@ -110,7 +122,16 @@ paged_mqa_verify_pair_pages(const unsigned char *q, const unsigned char *cache,
   // the two Q tiles enter LDS so the address loads can overlap query staging.
   int early_ids[Groups];
   bool all_present = true;
-  if constexpr (EarlyPages) {
+  // Distribute page-table lookups across lanes before staging Q. Only the
+  // first Groups lanes issue loads. Invalid pages keep the masked path.
+  int page_lane = -1;
+  if constexpr (lane_pages) {
+    const int logical = (group + lane * stride) * Waves + wave;
+    if (lane < Groups && logical < valid_pages)
+      page_lane = page_table[int64_t(req) * pages + logical];
+    constexpr unsigned long long present_mask = (1ull << Groups) - 1;
+    all_present = (__ballot(page_lane >= 0) & present_mask) == present_mask;
+  } else if constexpr (EarlyPages) {
 #pragma unroll
     for (int part = 0; part < Groups; ++part) {
       const int logical = (group + part * stride) * Waves + wave;
@@ -186,7 +207,8 @@ paged_mqa_verify_pair_pages(const unsigned char *q, const unsigned char *cache,
     all_present = (__ballot(gathered >= 0) & lane_mask) == lane_mask;
   }
   auto physical_page = [&](int part) {
-    if constexpr (EarlyPages) return early_ids[part];
+    if constexpr (lane_pages) return __builtin_amdgcn_readlane(page_lane, part);
+    else if constexpr (EarlyPages) return early_ids[part];
     return __builtin_amdgcn_readlane(gathered, part);
   };
   const bool full_range =
