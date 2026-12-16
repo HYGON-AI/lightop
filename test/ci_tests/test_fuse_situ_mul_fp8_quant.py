@@ -47,13 +47,17 @@ def _assert_matches(out, scales, y, fp8type, label):
     assert torch.allclose(scales, ref_scale, rtol=1e-4, atol=1e-7), (
         f"{label}: scale mismatch, max diff {(scales - ref_scale).abs().max().item()}"
     )
+    # One FP8 quantization step is 2^-3 (e4m3) / 2^-2 (e5m2) of the value.
+    # Fast-math exp/rcp can move a value by one code, and very small inputs may
+    # round to zero through the tanh-via-sigmoid cancellation; both are bounded
+    # by one code step plus two scales of absolute headroom.
     deq = out.float() * scales
-    diff = (deq - ref_q).abs()
-    tol = ref_scale * 1.5 + 1e-6
-    bad = diff > tol
+    step = 0.125 if fp8type == 0 else 0.25
+    tol = ref_scale * 2.0 + ref_q.abs() * step
+    bad = (deq - ref_q).abs() > tol
     assert not bad.any(), (
-        f"{label}: {int(bad.sum())} elements outside 1.5*scale tolerance, "
-        f"max diff {diff.max().item()}"
+        f"{label}: {int(bad.sum())} elements outside one-FP8-step tolerance, "
+        f"max diff {(deq - ref_q).abs().max().item()}"
     )
 
 

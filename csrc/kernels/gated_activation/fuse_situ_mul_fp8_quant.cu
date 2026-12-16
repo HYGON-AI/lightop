@@ -35,7 +35,7 @@ fuse_situ_mul_fp8_quant_kernel(const scalar_t* __restrict__ input,
                                float limit) {
   const int lane = threadIdx.x;
   const int row0 = blockIdx.x * kDenseRowsPerBlock;
-  const int row_end = min(row0 + kDenseRowsPerBlock, tokens);
+  const int row_end = (row0 + kDenseRowsPerBlock < tokens) ? (row0 + kDenseRowsPerBlock) : tokens;
   if (hidden == kHidden3072) {
     for (int row = row0; row < row_end; ++row) {
       situ_fp8_detail::situ_row_3072<scalar_t, E4M3>(
