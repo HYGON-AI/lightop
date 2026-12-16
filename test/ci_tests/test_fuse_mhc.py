@@ -1,6 +1,14 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""Shifted mHC on gfx936, including non-tiled token counts and packed weights."""
+"""Shifted mHC on gfx936, including non-tiled token counts and packed weights.
+
+Set LIGHTOP_MHC_PACKED_PROJECTION=1 before graph capture to use packed
+projection partials with prepare_fuse_mhc_weight, H=4096, 20 Sinkhorn steps
+and 30..80 rows in increments of 5. The default is off. Recapture graphs
+after changing the flag. Neither the weight format nor the outputs change.
+"""
+
+import json
 
 import pytest
 import torch
@@ -153,3 +161,103 @@ def test_decode_combine_rounding_boundary(fuse):
     differs = expected[0] != expected[1]
     assert differs.any()
     assert ((observed[0] == expected[0]) & (observed[1] == expected[1]) & differs).any()
+
+
+def _assert_bitwise_same(outputs, expected):
+    assert len(outputs) == len(expected) == 5
+    for got, ref in zip(outputs, expected, strict=True):
+        assert got.shape == ref.shape and got.dtype == ref.dtype
+        assert torch.equal(got.view(torch.int16), ref.view(torch.int16))
+
+
+@pytest.mark.parametrize(
+    "rows,projection,gate",
+    [(40, "mhc_project_lds", "mhc_gate_rms_tiles"), (80, "mhc_project_tiles", "mhc_gate_packed")],
+)
+def test_packed_projection_dispatch(fuse, monkeypatch, tmp_path, rows, projection, gate):
+    """Assert the optimized kernels actually ran, independently of parity."""
+    from lightop.attention import prepare_fuse_mhc_weight
+
+    monkeypatch.setenv("LIGHTOP_MHC_PACKED_PROJECTION", "1")
+    args = list(inputs(rows, 4096))
+    args[5] = prepare_fuse_mhc_weight(args[5])
+    fuse(*args)
+    torch.cuda.synchronize()
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
+    ) as prof:
+        fuse(*args)
+        torch.cuda.synchronize()
+    trace = tmp_path / "packed_mhc.json"
+    prof.export_chrome_trace(str(trace))
+    names = [
+        event["name"]
+        for event in json.loads(trace.read_text())["traceEvents"]
+        if event.get("cat") == "kernel"
+    ]
+    for kernel in (projection, gate):
+        assert any(kernel in name for name in names), names
+
+
+@pytest.mark.parametrize("rows", range(30, 81, 5))
+@pytest.mark.parametrize("combine_fma", [False, True])
+def test_packed_projection_replay(fuse, monkeypatch, rows, combine_fma):
+    """Compare all five outputs with the original kernels on changing inputs."""
+    from lightop.attention import prepare_fuse_mhc_weight
+
+    with torch.cuda.stream(torch.cuda.Stream()), torch.inference_mode():
+        args = list(inputs(rows, 4096))
+        args[5] = prepare_fuse_mhc_weight(args[5])
+        captured = []
+        reference_eager = None
+        for enabled in (False, True):
+            if enabled:
+                monkeypatch.setenv("LIGHTOP_MHC_PACKED_PROJECTION", "1")
+            else:
+                monkeypatch.delenv("LIGHTOP_MHC_PACKED_PROJECTION", raising=False)
+            eager = fuse(*args, combine_fma=combine_fma)
+            if reference_eager is None:
+                reference_eager = eager
+            else:
+                _assert_bitwise_same(eager, reference_eager)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+                outputs = fuse(*args, combine_fma=combine_fma)
+            captured.append((graph, outputs))
+
+        for step in range(3):
+            if step == 1:
+                args[0].zero_()
+                args[1].zero_()
+            elif step == 2:
+                args[0].fill_(-0.125)
+                args[1].fill_(0.25)
+                args[7].neg_()
+            for graph, _ in captured:
+                graph.replay()
+            _assert_bitwise_same(captured[1][1], captured[0][1])
+
+
+@pytest.mark.parametrize(
+    "rows,hidden,iters,prepare",
+    [
+        (1, 4096, 20, True),
+        (25, 4096, 20, True),
+        (41, 4096, 20, True),
+        (85, 4096, 20, True),
+        (40, 4096, 3, True),
+        (80, 4096, 3, True),
+        (40, 5120, 20, True),
+        (80, 4096, 20, False),
+    ],
+)
+def test_packed_projection_fallback(fuse, monkeypatch, rows, hidden, iters, prepare):
+    from lightop.attention import prepare_fuse_mhc_weight
+
+    args = list(inputs(rows, hidden))
+    if prepare:
+        args[5] = prepare_fuse_mhc_weight(args[5])
+    monkeypatch.setenv("LIGHTOP_MHC_PACKED_PROJECTION", "0")
+    expected = fuse(*args, num_sinkhorn_iters=iters)
+    monkeypatch.setenv("LIGHTOP_MHC_PACKED_PROJECTION", "1")
+    _assert_bitwise_same(fuse(*args, num_sinkhorn_iters=iters), expected)
