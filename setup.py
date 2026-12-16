@@ -205,6 +205,13 @@ def _write_ninja_file(path, cflags, post_cflags, cuda_cflags, cuda_post_cflags, 
         source_file = source_file.replace(" ", "$ ")
         object_file = object_file.replace(" ", "$ ")
         build.append(f'build {object_file}: {rule} {source_file}')
+        # Keep gfx946 paged MQA on conventional VGPR allocation. DTK 2704
+        # otherwise emits Ebarrier slot initialization at kernel entry.
+        if (source_file.endswith('/paged_mqa_logits/paged_mqa_logits.hip')
+                and cuda_post_cflags and '--offload-arch=gfx946' in cuda_post_cflags):
+            local_flags = [f for f in cuda_post_cflags if 'support-512-vgprs' not in f]
+            local_flags.append('-mllvm=-hcu-clear-ebarrier-slots-on-entry=false')
+            build.append('  cuda_post_cflags = ' + ' '.join(local_flags))
     if library_target is not None:
         link_rule = ['rule link']
         link_rule.append('  command = $cxx $in $ldflags -o $out')
@@ -659,6 +666,16 @@ def get_extensions():
         sources=["./csrc/router/router_gemm.cu"],
         extra_compile_args={"nvcc": ["-O3", "-fclang-abi-compat=17"]},
     ))
+    if any(flag in ("--offload-arch=gfx938", "--offload-arch=gfx946")
+           for flag in _get_rocm_arch_flags()):
+        topk_flags = ["-O3", "-fclang-abi-compat=17"]
+        if "--offload-arch=gfx946" in _get_rocm_arch_flags():
+            topk_flags.append("-mllvm=-hcu-clear-ebarrier-slots-on-entry=false")
+        extensions.append(extension(
+            name="lightop._topk_mla",
+            sources=["./csrc/topk_mla/decode.cu"],
+            extra_compile_args={"nvcc": topk_flags},
+        ))
     return extensions
 
 def _get_pytorch_version():
