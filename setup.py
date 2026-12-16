@@ -9,12 +9,13 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from torch.utils.cpp_extension import BuildExtension, CUDAExtension, ROCM_HOME
 from setuptools import find_packages, setup
 from setuptools.command.build_ext import build_ext
 from setuptools.command.build_py import build_py
 from packaging import version
-from get_version import get_version, get_dtk_version
+from get_version import get_version, get_dtk_version, get_git_repository
 
 def _get_pytorch_version_int():
     version=torch.__version__.split('.') # '2.9.0'
@@ -539,6 +540,37 @@ def torch_version_over2120():
     version=torch.__version__.split('.')
     return int(version[0])*100+int(version[1])>=212
 
+
+def _has_multidie_block_launch(rocm_home):
+    if not torch.version.hip or not rocm_home:
+        return False
+    hipcc = os.path.join(rocm_home, "bin", "hipcc")
+    source = """
+#include <hip/hip_runtime.h>
+int main() {
+    hipLaunchMultiDieConfig config{};
+    config.blockMode.mode = hipDispatchBlockMode;
+    config.blockMode.dieMask = hipDieAll;
+    int xccs = 0;
+    if (hipDeviceGetAttribute(&xccs, hipDeviceAttributeNumberOfXccs, 0) != hipSuccess)
+        return 1;
+    return hipLaunchKernelMultiDie(nullptr, dim3(1), dim3(1), nullptr, 0, nullptr, &config);
+}
+"""
+    with tempfile.TemporaryDirectory(prefix="lightop-multidie-") as tmp:
+        probe = os.path.join(tmp, "probe.cpp")
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write(source)
+        try:
+            result = subprocess.run(
+                [hipcc, "-std=c++17", probe, "-o", os.path.join(tmp, "probe")],
+                capture_output=True, check=False,
+            )
+        except OSError:
+            return False
+    return result.returncode == 0
+
+
 def get_extensions():
     extensions = []
     include_dirs = []
@@ -603,6 +635,10 @@ def get_extensions():
     include_dirs.append(os.path.abspath('./csrc/awq_w4a16_gemm/'))
     include_dirs.append(os.path.abspath('./csrc/sampling/'))
     rocm_home=_find_rocm_home()
+    if torch.version.hip:
+        multidie_source = ("multidie_launch_api.hip" if _has_multidie_block_launch(rocm_home)
+                           else "multidie_launch_compat.hip")
+        op_files.append(os.path.join("csrc", multidie_source))
     include_dirs.append(rocm_home+'/hiprand/include')
     include_dirs.append(rocm_home+'/rocrand/include')
     include_dirs.append(os.path.abspath('./csrc/mqa_logits/'))
@@ -671,6 +707,7 @@ class BuildPyWithResources(build_py):
 setup(
     name='lightop',
     version=get_version(ROCM_HOME),
+    url=get_git_repository(),
     description='Torch Fast Operator Foundation',
     keywords='CV, NLP',
     license_files=[

@@ -4,6 +4,7 @@
 import os
 import subprocess
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 import torch
 
@@ -28,8 +29,25 @@ def _get_version():
     return version
 
 
-def _make_version_file(version, sha, abi, dtk, torch_version, branch):
-    sha = "Unknown" if sha is None else sha
+def get_git_repository():
+    remote = _run_cmd(["git", "remote", "get-url", "origin"])
+    if not remote:
+        return None
+    if remote.startswith("git@"):
+        host, separator, path = remote[4:].partition(":")
+        if not separator:
+            return None
+        remote = f"https://{host}/{path}"
+    url = urlsplit(remote)
+    if url.scheme not in ("http", "https", "ssh", "git") or not url.hostname or not url.path:
+        return None
+    scheme = url.scheme if url.scheme in ("http", "https") else "https"
+    path = url.path[:-4] if url.path.endswith(".git") else url.path
+    return urlunsplit((scheme, url.netloc.rsplit("@", 1)[-1], path, "", ""))
+
+
+def _make_version_file(version, commit, abi, dtk, torch_version, branch, repository):
+    sha = commit[:7] if commit else "Unknown"
     torch_version = '.'.join(torch_version.split('.')[:2])
     
     if os.getenv("USE_LONG_VERSION", "false").lower() in ["1", "true"]:
@@ -43,7 +61,9 @@ def _make_version_file(version, sha, abi, dtk, torch_version, branch):
     with open(version_path, "w") as f:
         f.write(f"version = '{version}'\n")
         f.write(f"git_hash = '{sha}'\n")
-        f.write(f"git_branch = '{branch}'\n")
+        f.write(f"git_branch = {str(branch)!r}\n")
+        f.write(f"git_commit = {commit!r}\n")
+        f.write(f"git_repository = {repository!r}\n")
         f.write(f"abi = 'abi{abi}'\n")
         f.write(f"dtk = '{dtk}'\n")
         f.write(f"torch_version = '{torch_version}'\n")
@@ -64,13 +84,13 @@ def _get_pytorch_version():
     return torch.__version__
 
 def get_version(ROCM_HOME):
-    sha = _run_cmd(["git", "rev-parse", "HEAD"])
-    if sha is not None :
-        sha = sha[:7]
+    commit = _run_cmd(["git", "rev-parse", "HEAD"])
+    repository = get_git_repository()
     branch = _run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"])
     tag = _run_cmd(["git", "describe", "--tags", "--exact-match", "@"])
     print("-- Git branch:", branch)
-    print("-- Git SHA:", sha)
+    print("-- Git SHA:", commit)
+    print("-- Git repository:", repository)
     print("-- Git tag:", tag)
     torch_version = _get_pytorch_version()
     print("-- PyTorch:", torch_version)
@@ -82,4 +102,4 @@ def get_version(ROCM_HOME):
     dtk = ''.join(dtk.split('.'))
     print("-- DTK:", dtk)
 
-    return _make_version_file(version, sha, abi, dtk, torch_version, branch)
+    return _make_version_file(version, commit, abi, dtk, torch_version, branch, repository)

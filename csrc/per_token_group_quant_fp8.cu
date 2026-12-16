@@ -1,6 +1,8 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <c10/cuda/CUDAGuard.h>
+#include "multidie_launch.cuh"
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include "hip/hip_bf16.h"
@@ -338,6 +340,7 @@ void per_token_group_quant_fp8(
     float eps = 1e-5f,         
     bool use_ue8m0 = false)    
 {
+    const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
     input = input.is_contiguous() ? input : input.contiguous();
     TORCH_CHECK(out.scalar_type() == torch::kFloat8_e4m3fn || out.scalar_type() == torch::kFloat8_e5m2, 
                 "Output tensor must be of type float8_e4m3fn or float8_e5m2");
@@ -364,8 +367,8 @@ void per_token_group_quant_fp8(
                 int num_blocks = (num_groups + groups_per_block - 1) / groups_per_block;
 
                 #define LAUNCH_SMALL_KERNEL(THREADS, IS_E4M3_BOOL)                     \
-                    per_token_group_quant_fp8_small_kernel<scalar_t, THREADS, IS_E4M3_BOOL> \
-                        <<<num_blocks, BLOCK_SIZE, 0, stream>>>(                        \
+                    lightop::multidie::launch<>(per_token_group_quant_fp8_small_kernel<scalar_t, THREADS, IS_E4M3_BOOL>,\
+                        num_blocks, BLOCK_SIZE, 0, stream,                                \
                             input.data_ptr<scalar_t>(), out_ptr, scales.data_ptr<float>(), \
                             group_size, eps, use_ue8m0, num_groups)
 
@@ -390,8 +393,8 @@ void per_token_group_quant_fp8(
                 int block_size = threads_per_group;
 
                 #define LAUNCH_LARGE_KERNEL(BLOCK_SIZE, IS_E4M3_BOOL)                    \
-                    per_token_group_quant_fp8_kernel<scalar_t, BLOCK_SIZE, IS_E4M3_BOOL> \
-                        <<<num_groups, BLOCK_SIZE, 0, stream>>>(                         \
+                    lightop::multidie::launch<>(per_token_group_quant_fp8_kernel<scalar_t, BLOCK_SIZE, IS_E4M3_BOOL>,\
+                        num_groups, BLOCK_SIZE, 0, stream,                                \
                             input.data_ptr<scalar_t>(), out_ptr, scales.data_ptr<float>(), \
                             group_size, eps, use_ue8m0)
 

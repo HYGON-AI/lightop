@@ -142,7 +142,8 @@ __global__ void dsv4_mark_bitmap_lds_gfx936(
       const int previous = __shfl_up(scan, shift, 64);
       if (lane >= shift) scan += previous;
     }
-    const int total = __shfl(scan, 63, 64);
+    // Every lane sees lane 63's sum. Keep the wave's queue reservation scalar.
+    const int total = __builtin_amdgcn_readfirstlane(__shfl(scan, 63, 64));
     int start = 0;
     if (lane == 0 && total) start = atomicAdd(valid_count, total);
     start = __shfl(start, 0, 64) + scan - population;
