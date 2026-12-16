@@ -48,7 +48,7 @@ def fuse_mhc(x, residual, pre, post, comb, fn, mix_scales, mix_bases, rmsnorm_we
              *, num_sinkhorn_iters=20, hc_norm_eps=1e-6,
              hc_pre_eps=1e-6, hc_post_scale=2.0, sinkhorn_eps=1e-6,
              rmsnorm_eps=1e-6, rmsnorm_scale=1.0, combine_fma=False):
-    """Four-route shifted mHC boundary on gfx936, H=4096 or 5120.
+    """Four-route shifted mHC on wave64 devices, H=4096 or 5120.
 
     x[T,H], residual[T,4,H] and rmsnorm_weight[H] are BF16. pre/post
     are FP32 [T,4] or [T,4,1], comb is [T,4,4] (source, destination).

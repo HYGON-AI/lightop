@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""Run in a fresh process group on one idle gfx936 node.
+"""Run in a fresh process group on one idle wave64 HIP node.
 
 timeout 900s torchrun --standalone --nproc-per-node=8 -m pytest -q \
     test/ci_tests/test_moe_int8_exchange.py -k ipc_exchange
@@ -203,8 +203,8 @@ def test_ipc_exchange():
     rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
-    if torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] != "gfx936":
-        pytest.skip("requires gfx936")
+    if torch.cuda.get_device_properties(device).warp_size != 64:
+        pytest.skip("requires wave64")
     torch.set_num_threads(1)
     dist.init_process_group("gloo")
     try:

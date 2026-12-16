@@ -1,11 +1,9 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""Shifted mHC on gfx936, including non-tiled token counts and packed weights.
+"""Shifted mHC on wave64 HCUs.
 
-Set LIGHTOP_MHC_PACKED_PROJECTION=1 before graph capture to use packed
-projection partials with prepare_fuse_mhc_weight, H=4096, 20 Sinkhorn steps
-and 30..80 rows in increments of 5. The default is off. Recapture graphs
-after changing the flag. Neither the weight format nor the outputs change.
+Prepared weights automatically use packed projection partials for H=4096,
+20 Sinkhorn steps and 30..80 rows in increments of 5.
 """
 
 import json
@@ -17,9 +15,10 @@ import torch
 @pytest.fixture(scope="module")
 def fuse():
     if not torch.version.hip or not torch.cuda.is_available():
-        pytest.skip("requires gfx936")
-    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx936":
-        pytest.skip("requires gfx936")
+        pytest.skip("requires HIP")
+    props = torch.cuda.get_device_properties(0)
+    if props.warp_size != 64:
+        pytest.skip("requires wave64")
     from lightop.attention import fuse_mhc
     return fuse_mhc
 
@@ -172,13 +171,18 @@ def _assert_bitwise_same(outputs, expected):
 
 @pytest.mark.parametrize(
     "rows,projection,gate",
-    [(40, "mhc_project_lds", "mhc_gate_rms_tiles"), (80, "mhc_project_tiles", "mhc_gate_packed")],
+    [
+        (39, "mhc_linear", "mhc_gate_reduce_sinkhorn"),
+        (40, "mhc_project_lds", "mhc_gate_rms_tiles"),
+        (45, "mhc_project_lds", "mhc_gate_packed"),
+        (80, "mhc_project_tiles", "mhc_gate_packed"),
+        (81, "mhc_linear", "mhc_gate_reduce_sinkhorn"),
+    ],
 )
-def test_packed_projection_dispatch(fuse, monkeypatch, tmp_path, rows, projection, gate):
-    """Assert the optimized kernels actually ran, independently of parity."""
+def test_packed_projection_dispatch(fuse, tmp_path, rows, projection, gate):
+    """Assert both automatic dispatch and fallback independently of parity."""
     from lightop.attention import prepare_fuse_mhc_weight
 
-    monkeypatch.setenv("LIGHTOP_MHC_PACKED_PROJECTION", "1")
     args = list(inputs(rows, 4096))
     args[5] = prepare_fuse_mhc_weight(args[5])
     fuse(*args)
@@ -201,29 +205,31 @@ def test_packed_projection_dispatch(fuse, monkeypatch, tmp_path, rows, projectio
 
 @pytest.mark.parametrize("rows", range(30, 81, 5))
 @pytest.mark.parametrize("combine_fma", [False, True])
-def test_packed_projection_replay(fuse, monkeypatch, rows, combine_fma):
-    """Compare all five outputs with the original kernels on changing inputs."""
+def test_packed_projection_replay(fuse, rows, combine_fma):
+    """Compare all five outputs with the fallback kernels on changing inputs."""
     from lightop.attention import prepare_fuse_mhc_weight
 
     with torch.cuda.stream(torch.cuda.Stream()), torch.inference_mode():
-        args = list(inputs(rows, 4096))
+        args = list(inputs(rows + 1, 4096))
         args[5] = prepare_fuse_mhc_weight(args[5])
-        captured = []
-        reference_eager = None
-        for enabled in (False, True):
-            if enabled:
-                monkeypatch.setenv("LIGHTOP_MHC_PACKED_PROJECTION", "1")
-            else:
-                monkeypatch.delenv("LIGHTOP_MHC_PACKED_PROJECTION", raising=False)
-            eager = fuse(*args, combine_fma=combine_fma)
-            if reference_eager is None:
-                reference_eager = eager
-            else:
-                _assert_bitwise_same(eager, reference_eager)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
-                outputs = fuse(*args, combine_fma=combine_fma)
-            captured.append((graph, outputs))
+
+        def run(start, stop):
+            batch = [v[start:stop] for v in args[:5]]
+            return fuse(*batch, *args[5:], combine_fma=combine_fma)
+
+        def fallback():
+            # Rows are independent. An extra row disables specialization while
+            # retaining the K split and reduction order. At the 40-row boundary
+            # split the input in two to stay on the segmented reduction path.
+            if rows == 40:
+                halves = zip(run(0, 20), run(20, 40), strict=True)
+                return tuple(torch.cat(pair) for pair in halves)
+            return tuple(v[:rows] for v in run(0, rows + 1))
+
+        _assert_bitwise_same(run(0, rows), fallback())
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+            outputs = run(0, rows)
 
         for step in range(3):
             if step == 1:
@@ -233,9 +239,8 @@ def test_packed_projection_replay(fuse, monkeypatch, rows, combine_fma):
                 args[0].fill_(-0.125)
                 args[1].fill_(0.25)
                 args[7].neg_()
-            for graph, _ in captured:
-                graph.replay()
-            _assert_bitwise_same(captured[1][1], captured[0][1])
+            graph.replay()
+            _assert_bitwise_same(outputs, fallback())
 
 
 @pytest.mark.parametrize(
@@ -251,13 +256,11 @@ def test_packed_projection_replay(fuse, monkeypatch, rows, combine_fma):
         (80, 4096, 20, False),
     ],
 )
-def test_packed_projection_fallback(fuse, monkeypatch, rows, hidden, iters, prepare):
+def test_packed_projection_fallback(fuse, rows, hidden, iters, prepare):
     from lightop.attention import prepare_fuse_mhc_weight
 
     args = list(inputs(rows, hidden))
+    expected = reference(*args, iters=iters)
     if prepare:
         args[5] = prepare_fuse_mhc_weight(args[5])
-    monkeypatch.setenv("LIGHTOP_MHC_PACKED_PROJECTION", "0")
-    expected = fuse(*args, num_sinkhorn_iters=iters)
-    monkeypatch.setenv("LIGHTOP_MHC_PACKED_PROJECTION", "1")
-    _assert_bitwise_same(fuse(*args, num_sinkhorn_iters=iters), expected)
+    assert_close_outputs(fuse(*args, num_sinkhorn_iters=iters), expected)

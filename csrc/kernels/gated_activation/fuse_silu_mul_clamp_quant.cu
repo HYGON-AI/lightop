@@ -8,7 +8,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -756,21 +755,16 @@ static void fuse_silu_mul_clamp_quant_impl(
             input.scalar_type() == at::kBFloat16 && !use_gelu &&
             !smooth_scale_ptr && std::isfinite(limit) &&
             reinterpret_cast<uintptr_t>(input.data_ptr()) % 8 == 0 &&
-            reinterpret_cast<uintptr_t>(output.data_ptr()) % 4 == 0) {
-          const char* enable = std::getenv("LIGHTOP_SWIGLU_COMPACT_FOUR_WAVES");
-          if (enable && std::strcmp(enable, "1") == 0 &&
-              std::strncmp(
-                  at::cuda::getDeviceProperties(input.get_device())->gcnArchName,
-                  "gfx936", 6) == 0) {
-            const at::cuda::OptionalCUDAGuard guard(device_of(input));
-            const auto stream = at::cuda::getCurrentCUDAStream();
-            swiglu_compact_rows<4, 2048><<<320, 256, 0, stream>>>(
-                input.data_ptr<c10::BFloat16>(), output.data_ptr<int8_t>(),
-                scales.data_ptr<float>(), mask_ptr, num_experts,
-                tokens_per_expert, static_cast<float>(limit));
-            C10_CUDA_KERNEL_LAUNCH_CHECK();
-            return;
-          }
+            reinterpret_cast<uintptr_t>(output.data_ptr()) % 4 == 0 &&
+            at::cuda::getDeviceProperties(input.get_device())->warpSize == 64) {
+          const at::cuda::OptionalCUDAGuard guard(device_of(input));
+          const auto stream = at::cuda::getCurrentCUDAStream();
+          swiglu_compact_rows<4, 2048><<<320, 256, 0, stream>>>(
+              input.data_ptr<c10::BFloat16>(), output.data_ptr<int8_t>(),
+              scales.data_ptr<float>(), mask_ptr, num_experts,
+              tokens_per_expert, static_cast<float>(limit));
+          C10_CUDA_KERNEL_LAUNCH_CHECK();
+          return;
         }
         if (prefill_fast && num_experts == 1 && d == 2304 && !use_gelu &&
             !smooth_scale_ptr && input.scalar_type() == at::kBFloat16 &&

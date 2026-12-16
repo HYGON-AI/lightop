@@ -4,7 +4,6 @@
 #include <hip/hip_runtime.h>
 #include <hipblaslt/hipblaslt-ext.hpp>
 #include <hipblaslt/hipblaslt.h>
-#include <cstdlib>
 #include <map>
 #include <memory>
 #include <tuple>
@@ -232,10 +231,33 @@ __global__ __launch_bounds__(Threads, 1) void mhc_residual_mix_rmsnorm(Args p) {
 }
 
 __device__ inline F4 mmac(B4 a, B4 b, F4 c) {
-#if defined(__gfx936__)
+#if __has_builtin(__builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts)
+  using I4 = short __attribute__((ext_vector_type(4)));
+  I4 lhs = __builtin_bit_cast(I4, a), rhs = __builtin_bit_cast(I4, b);
+  return __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(lhs, rhs, c, false, false);
+#elif __has_builtin(__builtin_hcu_mmac_f32_16x16x16_bf16)
   return __builtin_hcu_mmac_f32_16x16x16_bf16(a, b, c);
+#elif __has_builtin(__builtin_amdgcn_mmac_f32_16x16x16bf16)
+  using I4 = short __attribute__((ext_vector_type(4)));
+  return __builtin_amdgcn_mmac_f32_16x16x16bf16(
+      __builtin_bit_cast(I4, a), __builtin_bit_cast(I4, b), c);
 #else
-  return c; // Host dispatch checks the device architecture.
+  // Preserve the 16x16 fragment layout on wave64 targets without BF16 MMAC.
+  // Lane 16*g+r owns row r and columns g, g+4, g+8 and g+12.
+  const int lane = threadIdx.x % 64;
+#pragma unroll 1
+  for (int part = 0; part < 4; ++part) {
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      float lhs = __shfl(widen(a[k]), 16 * part + lane % 16, 64);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float rhs = __shfl(widen(b[k]), 16 * part + 4 * j + lane / 16, 64);
+        c[j] = fmaf(lhs, rhs, c[j]);
+      }
+    }
+  }
+  return c;
 #endif
 }
 
@@ -886,9 +908,9 @@ fuse_mhc(const at::Tensor &x, const at::Tensor &residual, const at::Tensor &pre,
     check(fn, at::kBFloat16, {2 * 24 * 4 * h});
   else
     check(fn, at::kFloat, {24, 4 * h});
-  auto props = at::cuda::getCurrentDeviceProperties();
-  TORCH_CHECK(std::string(props->gcnArchName).find("gfx936") == 0,
-              "fuse_mhc requires gfx936");
+  const auto *props = at::cuda::getCurrentDeviceProperties();
+  TORCH_CHECK(props->warpSize == 64,
+              "fuse_mhc requires wave64 for projection and gate reductions");
   auto z = at::empty_like(residual), y = at::empty_like(x);
   auto po = at::empty_like(pre), qo = at::empty_like(post),
        co = at::empty_like(comb);
@@ -943,13 +965,10 @@ fuse_mhc(const at::Tensor &x, const at::Tensor &residual, const at::Tensor &pre,
          float(norm_eps),
          float(norm_scale)};
   auto stream = at::cuda::getCurrentCUDAStream();
-  // Opt in before graph capture. Both projection and reduction must select
-  // the same partial layout. No change to the public weight or output formats.
-  const char *opt = std::getenv("LIGHTOP_MHC_PACKED_PROJECTION");
+  // Projection and reduction must use the same partial layout.
   const bool packed_projection = compact && !vendor && h == 4096 && p.iters == 20 &&
                                  t >= 30 && t <= 80 && t % 5 == 0 &&
-                                 s == (segmented ? 64 : 128) &&
-                                 opt && opt[0] == '1' && !opt[1];
+                                 s == (segmented ? 64 : 128);
   if (packed_projection && t == 80) {
     if (combine_fma)
       mhc_residual_mix_rmsnorm<4096, 1024, 1, true, true, true>

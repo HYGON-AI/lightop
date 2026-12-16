@@ -42,7 +42,7 @@ def _layout(capacity: int, page_bytes: int) -> tuple[int, list[tuple[int, int]]]
 
 
 class MoeInt8Exchange:
-    """Collectively construct on one gfx936 host before capturing a graph.
+    """Collectively construct on one wave64 host with HIP IPC before graph capture.
 
     Each rank must call dispatch and combine in pairs, even with zero input
     tokens. Use one ordered stream per pair, no concurrent pairs or replays,
@@ -77,10 +77,10 @@ class MoeInt8Exchange:
         with torch.cuda.device(device):
             if torch.cuda.is_current_stream_capturing():
                 raise ValueError("Initialize the HCU exchange before graph capture")
-            arch = getattr(torch.cuda.get_device_properties(device), "gcnArchName", "")
+            wave_size = torch.cuda.get_device_properties(device).warp_size
             page_bytes = op.moe_int8_dispatch_workspace_bytes()
             info = (
-                arch.split(":")[0],
+                wave_size,
                 capacity if type(capacity) is int else None,
                 bool(early_publish),
                 page_bytes,
@@ -90,12 +90,12 @@ class MoeInt8Exchange:
             dist.all_gather_object(membership, (group.rank(), info), group=control)
             if (
                 membership != [(i, info) for i in range(_RANKS)]
-                or info[0] != "gfx936"
+                or wave_size != 64
                 or type(capacity) is not int
                 or not 1 <= capacity <= _MAX_CAPACITY
                 or page_bytes <= 0
             ):
-                raise ValueError("Expected matching gfx936 ranks, capacity 1..128 and IPC layout")
+                raise ValueError("Expected wave64 ranks, matching capacity 1..128 and IPC layout")
             self.device, self.rank = device, group.rank()
             self.capacity, self._early = capacity, bool(early_publish)
             self._wave_prefix = bool(wave_prefix)

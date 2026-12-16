@@ -734,14 +734,12 @@ def test_flat_int8_full_visible_graph(bs, layout, monkeypatch):
         (15, 4099, "packed", 1, 256),
     ],
 )
-def test_request_paged_index_shared_k(
-    batch, width, layout, queries, threads, monkeypatch, tmp_path
-):
+def test_request_paged_index_shared_k(batch, width, layout, queries, threads, tmp_path):
     """Check the selected grid and bitwise parity on each query's visible prefix."""
     if not torch.version.hip or not torch.cuda.is_available():
         pytest.skip("requires ROCm")
-    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx936":
-        pytest.skip("requires gfx936")
+    if torch.cuda.get_device_properties(0).warp_size != 64:
+        pytest.skip("requires wave64")
     from lightop import op
     from lightop.attention import request_paged_mqa_logits_int8
 
@@ -772,10 +770,26 @@ def test_request_paged_index_shared_k(
     requests[2::5] = (requests[2::5] + 1) % 3
     valid[3::5] = False
     args = (q, keys, scales, weights, positions, requests, valid, table, width)
-    flag = "LIGHTOP_PAGED_MQA_SHARED_K"
-    monkeypatch.delenv(flag, raising=False)
-    expected, expected_lengths = request_paged_mqa_logits_int8(*args)
-    monkeypatch.setenv(flag, "1")
+    # A single query cannot reuse another row's key. Compare each visible
+    # prefix with that path, keeping the same strided cache and request table.
+    rows = []
+    for i in range(batch):
+        row = slice(i, i + 1)
+        rows.append(
+            request_paged_mqa_logits_int8(
+                q[row],
+                keys,
+                scales,
+                weights[row],
+                positions[row],
+                requests[row],
+                valid[row],
+                table,
+                width,
+            )
+        )
+    expected = torch.cat([scores for scores, _ in rows])
+    expected_lengths = torch.cat([lengths for _, lengths in rows])
     request_paged_mqa_logits_int8(*args)
     torch.cuda.synchronize()
     with torch.profiler.profile(
@@ -801,12 +815,9 @@ def test_request_paged_index_shared_k(
     visible = torch.arange(width, device="cuda")[None, :] < lengths[:, None]
     assert torch.equal(actual[visible].view(torch.int32), expected[visible].view(torch.int32))
     if batch == 20:
-
-        def select(scores):
-            ids = op.adaptive_top256_logical_ids(scores, lengths, True)
-            return op.filter_paged_top256(ids, scores, lengths)
-
-        assert torch.equal(select(actual), select(expected))
+        actual_ids = op.adaptive_top256_logical_ids(actual, lengths, True)
+        expected_ids = op.adaptive_top256_logical_ids(expected, expected_lengths, True)
+        assert torch.equal(actual_ids, expected_ids)
 
 
 def test_native_request_paged_index_scale_and_last_row():

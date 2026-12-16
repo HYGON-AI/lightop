@@ -12,7 +12,6 @@
 #include "ATen/Dispatch.h"
 #include <ATen/hip/HIPContext.h>
 #include <algorithm>
-#include <cstdlib>
 #include <type_traits>
 
 #include "device_runtime.h"
@@ -1136,7 +1135,8 @@ std::vector<torch::Tensor> request_paged_mqa_logits_int8(
     for (const auto* v : {&positions,&requests,&valid})
         TORCH_CHECK(v->dim()==1 && v->size(0)==batch && v->is_contiguous(),"invalid paged batch metadata");
     const c10::DeviceGuard guard(q.device());
-    require_paged_index_device(q.get_device());
+    TORCH_CHECK(at::cuda::getDeviceProperties(q.get_device())->warpSize == 64,
+                "paged INT8 index requires wave64 for dot-product reductions");
     auto scores=torch::empty({batch,width},q.options().dtype(at::kFloat));
     auto lengths=torch::empty({batch},q.options().dtype(at::kInt));
     auto stream = at::cuda::getCurrentCUDAStream();
@@ -1156,20 +1156,16 @@ std::vector<torch::Tensor> request_paged_mqa_logits_int8(
                 table_ptr, table.size(0), table.stride(0), keys.size(0), keys.stride(0),
                 scales.stride(0), width, batch, scores.data_ptr<float>(), lengths.data_ptr<int32_t>());
     };
-    // Select before graph capture. The paired and five-query variants share
-    // keys only where the request and visible prefix permit reuse.
-    const bool pair = batch == 5 || batch == 10;
-    const bool five = batch == 20 || batch == 40 || batch == 60 || batch == 80;
-    const char* enable = width >= 4096 && (pair || five)
-        ? std::getenv("LIGHTOP_PAGED_MQA_SHARED_K") : nullptr;
-    const bool share = enable && std::string_view(enable) == "1";
+    // Within each group the kernel reuses keys only for matching visible slots.
+    const bool pair = width >= 4096 && (batch == 5 || batch == 10);
+    const bool five = width >= 4096 && (batch == 20 || batch == 40 || batch == 60 || batch == 80);
     auto dispatch = [&](auto table_ptr) {
-        if (share && five && reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0 &&
+        if (five && reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0 &&
             reinterpret_cast<uintptr_t>(keys.data_ptr()) % 4 == 0 && keys.stride(0) % 4 == 0) {
             launch(table_ptr, std::integral_constant<int, 5>{}, std::true_type{});
-        } else if (share && five) {
+        } else if (five) {
             launch(table_ptr, std::integral_constant<int, 5>{}, std::false_type{});
-        } else if (share && pair) {
+        } else if (pair) {
             launch(table_ptr, std::integral_constant<int, 2>{}, std::false_type{});
         } else {
             launch(table_ptr, std::integral_constant<int, 1>{}, std::false_type{});
