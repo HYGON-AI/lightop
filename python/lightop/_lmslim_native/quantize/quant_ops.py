@@ -1,9 +1,12 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
+import warnings
+from enum import IntEnum
+from typing import Optional, List
+
 import torch
 import torch.nn.functional as F
-from typing import Optional, List
 from ..layers.gemm.int8_utils import matmul_int8
 from lightop import envs as lsenvs
 # from vllm.utils.torch_utils import direct_register_custom_op
@@ -446,6 +449,57 @@ def hipblaslt_gemm_per_token_per_tensor(
     return _hipblaslt_gemm_per_token_per_tensor(a, weight, activation_scale, weight_scale, bias)
 
 
+def _hipblaslt_unavailable_error():
+    # Older extensions can return unwritten tensors without raising. Check the
+    # native contract before launching, without breaking unrelated ops at import.
+    error = getattr(lightop_native, "HipBlasLtUnavailableError", None)
+    if error is None:
+        raise RuntimeError("Incompatible LightOp extension: rebuild Python and hipBLASLt ops together")
+    return error
+
+
+def _warn_hipblaslt_fallback(path, target, m, n, k, exc):
+    warnings.warn(
+        f"hipBLASLt {path} unavailable (m={m}, n={n}, k={k}): {exc}; falling back to {target}",
+        RuntimeWarning, stacklevel=3,
+    )
+
+
+def _channelwise_gemm_torch(a, b, scale_a, scale_b, out_dtype, bias):
+    res = torch.matmul(a.float() * scale_a, (b.float() * scale_b).transpose(-1, -2))
+    if bias is not None:
+        res = res + bias.float().unsqueeze(-2)
+    return res.to(out_dtype)
+
+
+# Catch the typed pybind exception inside the custom op, so compiled graphs
+# also get the fallback and other errors (including OOM) propagate unchanged.
+def _channelwise_gemm(native, path, a, b, scale_a, scale_b, out_dtype,
+                      m, n, k, batch, transpose_flag, bias):
+    if a.dtype == torch.int8:
+        scalar_type = torch.int32
+    elif a.dtype == torch.float8_e4m3fn:
+        scalar_type = torch.float32
+    else:
+        raise ValueError("Unsupported input dtype")
+    alpha = torch.tensor(1, device='cpu', dtype=scalar_type)
+    beta = torch.tensor(0, device='cpu', dtype=scalar_type)
+    unavailable = _hipblaslt_unavailable_error()
+    try:
+        return native(a, b, scale_a, scale_b, out_dtype, m, n, k, batch,
+                      transpose_flag, alpha, beta, bias)
+    except unavailable as exc:
+        if transpose_flag != "TN":
+            raise
+        # Reverse BLAS order and retain the native [batch, rows, columns] shape.
+        _warn_hipblaslt_fallback(path, "Torch", n, m, k, exc)
+        return _channelwise_gemm_torch(
+            b.reshape(batch, n, k), a.reshape(batch, m, k),
+            scale_b.reshape(-1, n, 1), scale_a.reshape(-1, m, 1), out_dtype,
+            None if bias is None else bias.reshape(-1, m),
+        )
+
+
 # transpose_flag: support NT only now
 # input_type: fp8/int8
 # output_type: fp16/bf16
@@ -462,16 +516,10 @@ def hipblaslt_gemm_channelwise_wrapper(
         transpose_flag : str,
         bias: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
-    if a.dtype == torch.int8:
-        alpha = torch.tensor(1, device='cpu', dtype=torch.int32)
-        beta = torch.tensor(0, device='cpu', dtype=torch.int32)
-    elif a.dtype == torch.float8_e4m3fn:
-        alpha = torch.tensor(1, device='cpu', dtype=torch.float32)
-        beta = torch.tensor(0, device='cpu', dtype=torch.float32)
-    else:
-        raise ValueError("Unsupported input dtype")
-    return lightop_native._lmslimquant_hipblaslt_gemm_channelwise(
-            a, b, scale_a, scale_b, out_dtype, m, n, k, batch, transpose_flag, alpha, beta, bias)
+    return _channelwise_gemm(
+        lightop_native._lmslimquant_hipblaslt_gemm_channelwise, "channelwise",
+        a, b, scale_a, scale_b, out_dtype, m, n, k, batch, transpose_flag, bias,
+    )
 
 def hipblaslt_gemm_channelwise_fake(
         a : torch.Tensor,
@@ -516,16 +564,10 @@ def hipblaslt_gemm_channelwise_kme_wrapper(
         transpose_flag : str,
         bias: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
-    if a.dtype == torch.int8:
-        alpha = torch.tensor(1, device='cpu', dtype=torch.int32)
-        beta = torch.tensor(0, device='cpu', dtype=torch.int32)
-    elif a.dtype == torch.float8_e4m3fn:
-        alpha = torch.tensor(1, device='cpu', dtype=torch.float32)
-        beta = torch.tensor(0, device='cpu', dtype=torch.float32)
-    else:
-        raise ValueError("Unsupported input dtype")
-    return lightop_native._lmslimquant_hipblaslt_gemm_channelwise_kme(
-            a, b, scale_a, scale_b, out_dtype, m, n, k, batch, transpose_flag, alpha, beta, bias)
+    return _channelwise_gemm(
+        lightop_native._lmslimquant_hipblaslt_gemm_channelwise_kme, "channelwise KME",
+        a, b, scale_a, scale_b, out_dtype, m, n, k, batch, transpose_flag, bias,
+    )
 
 def hipblaslt_gemm_channelwise_kme_fake(
         a : torch.Tensor,
@@ -553,13 +595,25 @@ direct_register_custom_op(
     fake_impl = hipblaslt_gemm_channelwise_kme_fake,
 )
 
-from enum import IntEnum
+
 class BlockSize(IntEnum):
     block_128x128 = 1
     block_64x64 = 2
 
+
+def _blockwise_gemm_torch(a, b, scale_a, scale_b, out_dtype, n, k, block_size, bias):
+    width = 128 if BlockSize(block_size) == BlockSize.block_128x128 else 64
+    k_blocks = torch.arange(k, device=a.device) // width
+    n_blocks = torch.arange(n, device=a.device) // width
+    res = (a.float() * scale_a[..., k_blocks]) @ (
+        b.float() * scale_b[..., k_blocks, :][..., n_blocks]
+    )
+    if bias is not None:
+        res = res + bias.float().reshape(n)
+    return res.to(out_dtype)
+
+
 # not support batch now
-# not support bias now
 # transpose_flag: support NN only now
 # input_type: fp8
 # output_type: fp16/bf16
@@ -579,8 +633,17 @@ def hipblaslt_gemm_blockwise_wrapper(
     ) -> torch.Tensor:
     alpha = torch.tensor(1, device='cpu', dtype=torch.float32)
     beta = torch.tensor(0, device='cpu', dtype=torch.float32)
-    return lightop_native._lmslimquant_hipblaslt_gemm_blockwise(
-            a, b, scale_a, scale_b, torch.bfloat16, m, n, k, 1, 'NN', block_size, alpha, beta, bias)
+    unavailable = _hipblaslt_unavailable_error()
+    try:
+        return lightop_native._lmslimquant_hipblaslt_gemm_blockwise(
+            a, b, scale_a, scale_b, out_dtype, m, n, k, batch, transpose_flag,
+            block_size, alpha, beta, bias,
+        )
+    except unavailable as exc:
+        _warn_hipblaslt_fallback("blockwise", "Torch", n, m, k, exc)
+        return _blockwise_gemm_torch(
+            b, a, scale_b, scale_a, out_dtype, m, k, block_size, bias,
+        ).reshape(1, n, m)
 
 def hipblaslt_gemm_blockwise_fake(
         a : torch.Tensor,
@@ -597,9 +660,7 @@ def hipblaslt_gemm_blockwise_fake(
         bias: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
     assert a.is_contiguous() and b.is_contiguous()
-    alpha = torch.tensor(1, device='cpu', dtype=torch.float32)
-    beta = torch.tensor(0, device='cpu', dtype=torch.float32)
-    return torch.empty((batch, n, m), dtype = out_dtype, device = a.device)
+    return torch.empty((batch, n, m), dtype=out_dtype, device=a.device)
 
 direct_register_custom_op(
     op_name = "hipblaslt_gemm_blockwise",
@@ -608,6 +669,20 @@ direct_register_custom_op(
     target_lib = lmslim_lib,
     fake_impl = hipblaslt_gemm_blockwise_fake,
 )
+
+
+def _check_w8a8_inputs(a, b, scale_a, scale_b, transpose_flag, expected_flag, out_dtype, bias):
+    if transpose_flag != expected_flag:
+        raise ValueError(f"hipBLASLt W8A8 requires {expected_flag}")
+    if a.dim() not in (2, 3) or b.dim() not in (2, 3) or not a.is_contiguous() or not b.is_contiguous():
+        raise ValueError("hipBLASLt W8A8 requires contiguous 2D or 3D matrices")
+    if scale_a.dtype != torch.float32 or scale_b.dtype != torch.float32:
+        raise ValueError("hipBLASLt W8A8 requires FP32 scales")
+    if out_dtype not in (torch.bfloat16, torch.float16) or (bias is not None and bias.dtype != out_dtype):
+        raise ValueError("hipBLASLt W8A8 requires FP16 or BF16 output and matching bias dtype")
+    if a.shape[-1] != b.shape[-1 if expected_flag == "NT" else -2]:
+        raise ValueError("hipBLASLt W8A8 input K dimensions do not match")
+
 
 def hipblaslt_w8a8_channelwise_gemm(
         a : torch.Tensor,
@@ -620,12 +695,7 @@ def hipblaslt_w8a8_channelwise_gemm(
         transpose_flag : str,
         out_dtype : torch.dtype,
         bias : Optional[torch.Tensor] = None) -> tuple[bool, torch.Tensor]:
-    assert transpose_flag == 'NT'
-    assert a.is_contiguous() and b.is_contiguous()
-    assert scale_a.dtype is torch.float32 and scale_b.dtype is torch.float32
-    assert out_dtype is torch.bfloat16 or out_dtype is torch.float16
-    assert bias is None or bias.dtype == out_dtype
-    assert a.shape[-1] == b.shape[-1]
+    _check_w8a8_inputs(a, b, scale_a, scale_b, transpose_flag, "NT", out_dtype, bias)
 
     res = torch.ops.lmslim.hipblaslt_gemm_channelwise(
             b, a, scale_b, scale_a, out_dtype, n, m, k, b.shape[0] if b.dim() == 3 else 1, 'TN', bias)
@@ -642,24 +712,13 @@ def hipblaslt_w8a8_channelwise_gemm_kme(
         transpose_flag : str,
         out_dtype : torch.dtype,
         bias : Optional[torch.Tensor] = None) -> tuple[bool, torch.Tensor]:
-    assert transpose_flag == 'NT'
-    assert a.is_contiguous() and b.is_contiguous()
-    assert scale_a.dtype is torch.float32 and scale_b.dtype is torch.float32
-    assert out_dtype is torch.bfloat16 or out_dtype is torch.float16
-    assert bias is None or bias.dtype == out_dtype
-    assert a.shape[-1] == b.shape[-1]
+    _check_w8a8_inputs(a, b, scale_a, scale_b, transpose_flag, "NT", out_dtype, bias)
 
     arch = torch.cuda.get_device_properties(a.device).gcnArchName.split(":", 1)[0]
     if arch != "gfx928":
         # The migrated KME kernel is specific to gfx928.  The legacy extension
         # returned uninitialized output when hipBLASLt found no algorithm.
-        res = torch.matmul(
-            a.float() * scale_a,
-            (b.float() * scale_b).transpose(-1, -2),
-        )
-        if bias is not None:
-            res = res + bias.float().unsqueeze(-2)
-        return True, res.to(out_dtype)
+        return True, _channelwise_gemm_torch(a, b, scale_a, scale_b, out_dtype, bias)
 
     res = torch.ops.lmslim.hipblaslt_gemm_channelwise_kme(
             b, a, scale_b, scale_a, out_dtype, n, m, k, b.shape[0] if b.dim() == 3 else 1, 'TN', bias)
@@ -677,32 +736,40 @@ def hipblaslt_w8a8_blockwise_gemm(
         out_dtype : torch.dtype,
         block_size : BlockSize,
         bias : Optional[torch.Tensor] = None) -> tuple[bool, torch.Tensor]:
-    assert transpose_flag == 'NN'
-    assert a.is_contiguous() and b.is_contiguous()
-    assert scale_a.dtype is torch.float32 and scale_b.dtype is torch.float32
-    assert out_dtype is torch.bfloat16 or out_dtype is torch.float16
-    assert bias is None or bias.dtype == out_dtype
-    assert a.shape[-1] == b.shape[-2]
-
+    _check_w8a8_inputs(a, b, scale_a, scale_b, transpose_flag, "NN", out_dtype, bias)
+    if a.shape not in ((m, k), (1, m, k)) or b.shape not in ((k, n), (1, k, n)):
+        raise ValueError("hipBLASLt blockwise requires batch=1 and matching matrix shapes")
+    block_size = BlockSize(block_size)
 
     arch = torch.cuda.get_device_properties(a.device).gcnArchName.split(":", 1)[0]
     if arch == "gfx936":
-        block_width = 128 if block_size == BlockSize.block_128x128 else 64
-        k_blocks = torch.arange(k, device=a.device) // block_width
-        n_blocks = torch.arange(n, device=a.device) // block_width
-        res = (a.float() * scale_a[:, k_blocks]) @ (
-            b.float() * scale_b[k_blocks][:, n_blocks]
-        )
-        if bias is not None:
-            res = res + bias.float()
-        return True, res.to(out_dtype)
+        # Preserve the existing 2D result for 2D inputs; native returns [1, M, N].
+        return True, _blockwise_gemm_torch(a, b, scale_a, scale_b, out_dtype, n, k, block_size, bias)
 
+    if a.dtype != torch.float8_e4m3fn or b.dtype != torch.float8_e4m3fn:
+        raise ValueError("hipBLASLt blockwise requires FP8 E4M3FN inputs")
     res = torch.ops.lmslim.hipblaslt_gemm_blockwise(
             b, a, scale_b, scale_a,
             out_dtype,
             n, m, k, b.shape[0] if b.dim() == 3 else 1,
             transpose_flag, block_size, bias)
     return True, res
+
+
+def _legacy_w8a8_gemm(native, a, b, scale_a, scale_b, d, m, n, k, batch, transpose_flag, bias):
+    alpha = torch.tensor(1, dtype=torch.int32, device='cpu')
+    beta = torch.tensor(0, dtype=torch.int32, device='cpu')
+    unavailable = _hipblaslt_unavailable_error()
+    try:
+        native(a, b, scale_a, scale_b, d, m, n, k, batch, transpose_flag, alpha, beta, bias)
+    except unavailable as exc:
+        _warn_hipblaslt_fallback(f"W8A8 {d.dtype}", "channelwise", m, n, k, exc)
+        # The legacy op mutates d[M,N]. Only the channelwise op swaps m and n.
+        result = hipblaslt_gemm_channelwise_wrapper(
+            a, b, scale_a, scale_b, d.dtype, n, m, k, batch, transpose_flag, bias,
+        )
+        d.copy_(result[0])
+
 
 def blaslt_w8a8_fp16_gemm_wrapper(a : torch.Tensor,
         b : torch.Tensor,
@@ -716,12 +783,10 @@ def blaslt_w8a8_fp16_gemm_wrapper(a : torch.Tensor,
         transpose_flag : str,
         bias: Optional[torch.Tensor] = None
     ) -> None:
-    alpha = torch.tensor(1, dtype=torch.int32, device='cpu')
-    beta = torch.tensor(0, dtype=torch.int32, device='cpu')
-    lightop_native._lmslimquant_blaslt_w8a8_fp16_gemm(
-        a, b, scale_a, scale_b, d, m, n, k, batch, transpose_flag, alpha, beta, bias
+    _legacy_w8a8_gemm(
+        lightop_native._lmslimquant_blaslt_w8a8_fp16_gemm,
+        a, b, scale_a, scale_b, d, m, n, k, batch, transpose_flag, bias,
     )
-    return
 
 def blaslt_w8a8_fp16_gemm_fake(a : torch.Tensor,
         b : torch.Tensor,
@@ -750,12 +815,10 @@ def blaslt_w8a8_bf16_gemm_wrapper(a : torch.Tensor,
         transpose_flag : str,
         bias: Optional[torch.Tensor] = None
     ) -> None:
-    alpha = torch.tensor(1, dtype=torch.int32, device='cpu')
-    beta = torch.tensor(0, dtype=torch.int32, device='cpu')
-    lightop_native._lmslimquant_blaslt_w8a8_bf16_gemm(
-        a, b, scale_a, scale_b, d, m, n, k, batch, transpose_flag, alpha, beta, bias
+    _legacy_w8a8_gemm(
+        lightop_native._lmslimquant_blaslt_w8a8_bf16_gemm,
+        a, b, scale_a, scale_b, d, m, n, k, batch, transpose_flag, bias,
     )
-    return
 
 def blaslt_w8a8_bf16_gemm_fake(a : torch.Tensor,
         b : torch.Tensor,
@@ -799,25 +862,15 @@ def hipblaslt_w8a8_gemm(a : torch.Tensor,
         out_dtype : torch.dtype,
         bias : Optional[torch.Tensor] = None # reserve
     ) -> tuple[bool, torch.Tensor]:
-    assert transpose_flag == 'NT'
-    assert a.is_contiguous() and b.is_contiguous()
-    assert scale_a.dtype is torch.float32 and scale_b.dtype is torch.float32
-    assert out_dtype is torch.bfloat16 or out_dtype is torch.float16
-    assert bias is None or bias.dtype == out_dtype
-    assert a.shape[-1] == b.shape[-1]
+    _check_w8a8_inputs(a, b, scale_a, scale_b, transpose_flag, "NT", out_dtype, bias)
 
-    d = torch.empty((m, n), dtype=out_dtype, device = 'cuda')
-
-    if out_dtype == torch.float16:
-        torch.ops.lmslim.blaslt_w8a8_fp16_gemm(
-                b, a, scale_b, scale_a, d, m, n, k, b.shape[0] if b.dim() == 3 else 1, 'TN', bias)
-        return True, d
-    elif out_dtype == torch.bfloat16:
-        torch.ops.lmslim.blaslt_w8a8_bf16_gemm(
-                b, a, scale_b, scale_a, d, m, n, k, b.shape[0] if b.dim() == 3 else 1, 'TN', bias)
-        return True, d
-    else:
-        raise ValueError(f"Unsupported out_dtype: {out_dtype}")
+    if a.shape not in ((m, k), (1, m, k)) or b.shape not in ((n, k), (1, n, k)):
+        raise ValueError("Legacy W8A8 requires batch=1 and matching matrix shapes")
+    d = torch.empty((m, n), dtype=out_dtype, device=a.device)
+    op = (torch.ops.lmslim.blaslt_w8a8_fp16_gemm if out_dtype == torch.float16
+          else torch.ops.lmslim.blaslt_w8a8_bf16_gemm)
+    op(b, a, scale_b, scale_a, d, m, n, k, 1, 'TN', bias)
+    return True, d
 
 def lo_rms_norm_dynamic_per_token_quant_real(
     input: torch.Tensor,
