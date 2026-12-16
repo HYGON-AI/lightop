@@ -921,7 +921,8 @@ __global__ void opt_rms_rope_qwen3_with_qkv(
     // q does not enter the KV cache, so its output format is independent of
     // cache_fp8_type: 1 = fp8e4m3, 0 = fp8e5m2, 2 = native scalar_t.
     const int q_out_fp8_type
-)
+,
+    const int64_t num_locations)
 {
 
     extern __shared__ char smem_buffer[];
@@ -1075,7 +1076,9 @@ __global__ void opt_rms_rope_qwen3_with_qkv(
     const int total_threads_needed_kv = (num_heads + num_kv_heads) * THEAD_PER_HEAD;
     const int total_threads = total_threads_needed_kv + (num_kv_heads * THEAD_PER_HEAD);
     const int64_t cache_loc = kv_cache_loc[global_token_idx];
-    const int loc_id = cache_loc / page_size;
+    // Store path: reject both ends before any pointer arithmetic.
+    if (cache_loc < 0 || cache_loc >= num_locations) return;
+    const int loc_id = static_cast<int>(cache_loc / page_size);
     const int loc_offset = cache_loc % page_size;
 
     if (lane >= q_boundary && lane < total_threads_needed_kv && key != nullptr) {
@@ -1303,7 +1306,8 @@ __global__ void opt_rms_rope_qwen3_rotDim64_with_qkv(
     const int cache_fp8_type,
     // See the other kernel: q's output format is independent of the KV cache.
     const int q_out_fp8_type
-)
+,
+    const int64_t num_locations)
 {
     extern __shared__ char smem_buffer[];
     scalar_t* s_cos_sin_base = reinterpret_cast<scalar_t*>(smem_buffer);
@@ -1332,8 +1336,10 @@ __global__ void opt_rms_rope_qwen3_rotDim64_with_qkv(
     const int q_boundary = num_heads * THEAD_PER_HEAD;
     const int total_threads_need_kv = (num_heads + num_kv_heads) * THEAD_PER_HEAD;
     const int total_threads = total_threads_need_kv + (num_kv_heads * THEAD_PER_HEAD);
-    const int cache_loc = kv_cache_loc[global_token_idx];
-    const int loc_id = cache_loc / page_size;
+    const int64_t cache_loc = kv_cache_loc[global_token_idx];
+    // Store path: reject both ends before any pointer arithmetic.
+    if (cache_loc < 0 || cache_loc >= num_locations) return;
+    const int loc_id = static_cast<int>(cache_loc / page_size);
     const int loc_offset = cache_loc % page_size;
     if (lane < total_threads_need_kv) {
         const bool is_query = lane < q_boundary;
@@ -1585,6 +1591,7 @@ void launch_opt_rms_rope(
     const int num_kv_heads,
     int cache_fp8_type,
     int q_out_fp8_type,
+    const int64_t num_locations,
     cudaStream_t stream
 ) {
 
@@ -1618,7 +1625,7 @@ void launch_opt_rms_rope(
                         residual_q_ptr, residual_k_ptr, 
                         eps, num_tokens, num_heads, num_kv_heads,
                         threads_per_token, tokens_per_block, cache_fp8_type,
-                        q_out_fp8_type
+                        q_out_fp8_type, num_locations
                     );
                 });
             });
@@ -1640,7 +1647,7 @@ void launch_opt_rms_rope(
                         residual_q_ptr, residual_k_ptr, 
                         eps, num_tokens, num_heads, num_kv_heads,
                         threads_per_token, tokens_per_block, cache_fp8_type,
-                        q_out_fp8_type
+                        q_out_fp8_type, num_locations
                     );
                 });
             });
@@ -1817,6 +1824,7 @@ void rms_rotary_embedding_fuse_with_kv_store(
                     num_kv_heads,
                     cache_fp8_type,
                     q_out_fp8_type,
+                    static_cast<int64_t>(k_buffer.size(0)) * page_size,
                     stream
                 );
                 return;

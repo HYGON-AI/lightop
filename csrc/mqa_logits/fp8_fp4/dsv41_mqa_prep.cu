@@ -165,18 +165,33 @@ __global__ void prefill_metadata_kernel(
     }
     if (index < key_length) {
         const int64_t address = pool_request * request_stride + index * Ratio;
-        slots[key_start + index] = static_cast<int64_t>(req_to_token[address]) / Ratio;
+        const int32_t mapped = req_to_token[address];
+        // A hole (SGLang uses -1) must survive the compression ratio: C++
+        // truncation would turn -1 / 2 into 0 and silently point at page 0.
+        // Floor division keeps the sentinel negative, matching the reference.
+        slots[key_start + index] =
+            mapped < 0 ? (static_cast<int64_t>(mapped) - (Ratio - 1)) / Ratio
+                       : static_cast<int64_t>(mapped) / Ratio;
     }
 }
 
 __global__ void gather_index_k_fp4_kernel(
     const uint8_t* cache, const int64_t* slots,
     uint8_t* payload, uint32_t* scales,
-    int64_t length, int64_t page_size, int64_t page_stride) {
+    int64_t length, int64_t page_size, int64_t page_stride,
+    int64_t num_slots) {
     const int64_t row = static_cast<int64_t>(blockIdx.x) * 4 + threadIdx.x / 64;
     if (row >= length) return;
     const int column = threadIdx.x % 64;
     const int64_t slot = slots[row];
+    // Validate before any pointer arithmetic: a negative slot reads before the
+    // cache base, an out-of-range slot reads past the last page.
+    const bool valid = slot >= 0 && slot < num_slots;
+    if (!valid) {  // no load at all; zeros keep the flat contract
+        payload[row * 64 + column] = static_cast<uint8_t>(0);
+        if (column == 0) scales[row] = 0u;
+        return;
+    }
     const int64_t page = slot / page_size;
     const int64_t offset = slot % page_size;
     const int64_t base = page * page_stride;
@@ -311,7 +326,7 @@ std::tuple<torch::Tensor, torch::Tensor> dsv41_gather_index_k_fp4(
         cache.data_ptr<uint8_t>(), slots.data_ptr<int64_t>(),
         reinterpret_cast<uint8_t*>(payload.data_ptr<int8_t>()),
         reinterpret_cast<uint32_t*>(scales.data_ptr<int32_t>()),
-        length, page_size, cache.stride(0));
+        length, page_size, cache.stride(0), cache.size(0) * page_size);
     TORCH_CHECK(hipGetLastError() == hipSuccess, "DSV41 FP4 gather kernel launch failed");
     return {payload, scales};
 }
