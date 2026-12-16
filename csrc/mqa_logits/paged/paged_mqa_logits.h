@@ -36,6 +36,11 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
                                const bool& clean_logits,
                                const bool& is_prefill = false);
 
+torch::Tensor paged_mqa_logits_verify_fp8(
+    const torch::Tensor& q, const torch::Tensor& cache,
+    const torch::Tensor& weights, const torch::Tensor& lengths,
+    const torch::Tensor& block_table, int64_t max_context_len, bool clean_logits);
+
 // Request-grouped gfx936 launch with native fallback for other valid layouts.
 // Device/layout eligibility is checked once at this native API boundary.
 torch::Tensor paged_mqa_logits_grouped_int8(

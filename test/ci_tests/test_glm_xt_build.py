@@ -46,7 +46,9 @@ def writer(tmp_path, aicc=True):
     return namespace["_write_ninja_file"]
 
 
-@pytest.mark.parametrize("name", ["kda", "mqa", "sparse"])
+@pytest.mark.parametrize("name", [
+    "glm_xt_kda", "glm_xt_mqa", "glm_xt_sparse", "paged_mqa_logits_verify_fp8",
+])
 def test_compiler_routing_and_llvm_argv(tmp_path, name):
     write = writer(tmp_path)
     target = tmp_path / "build.ninja"
@@ -56,7 +58,7 @@ def test_compiler_routing_and_llvm_argv(tmp_path, name):
         [],
         [],
         ["'-mllvm -enable-num-vgprs-512=true'", "'-I/a path'"],
-        [f"glm_xt_{name}.hip", "ordinary.hip"],
+        [f"{name}.hip", "paged_mqa_logits.hip"],
         ["new.o", "old.o"],
         [],
         None,

@@ -149,6 +149,26 @@ def paged_mqa_logits(
     )
 
 
+def paged_mqa_logits_verify_fp8(
+    q, cache, weights, lengths, block_table, max_context_len, *, clean_logits=True,
+):
+    """Score independent Verify rows sharing one P32 table per request on gfx938.
+
+    Q is E4M3FN [B, S, 64, 128]. FP32 weights [B*S, 64] include Q scales.
+    Each uint8 cache page [32, 1, 132] stores 32x128 E4M3FN bytes followed
+    by 32 FP32 scales. Q, weights and int32 lengths [B, S] are contiguous.
+    The int32 table [B, pages] covers max_context_len in 32-token pages.
+    Negative and out-of-range physical page IDs score zero in the live prefix.
+
+    Returns FP32 [B*S, max_context_len]. Lengths are clipped to the output
+    width. By default masked scores are -inf. With clean_logits=False only
+    columns below each row's length are defined. Use a length-aware consumer.
+    """
+    return op.paged_mqa_logits_verify_fp8(
+        q, cache, weights, lengths, block_table, max_context_len, clean_logits
+    )
+
+
 def ordered_mqa_logits_bf16(q, k, weights, lengths, width, *, slots=None, blocks=None):
     """Score BF16 index keys using ordered FP32 dot and 32-head reductions.
 
@@ -364,6 +384,7 @@ __all__ = [
     "filter_paged_top256",
     "gather_paged_index_rows",
     "paged_mqa_logits",
+    "paged_mqa_logits_verify_fp8",
     "paged_mqa_logits_grouped_int8",
     "paged_mqa_logits_grouped_int8_fused_tail",
     "paged_mqa_logits_persisten",

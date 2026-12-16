@@ -1918,6 +1918,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("candidate_query_lens") = std::nullopt);
   m.attr("_fp8_fp4_mqa_logits_supports_candidates") = true;
   m.def("paged_mqa_logits", &lightop::deep_gemm::paged_mqa_logits,"paged_mqa_logits");
+  m.def("paged_mqa_logits_verify_fp8", &lightop::deep_gemm::paged_mqa_logits_verify_fp8,
+        "FP8 Verify scores with independent lengths and one page table per request",
+        py::arg("q"), py::arg("cache"), py::arg("weights"), py::arg("lengths"),
+        py::arg("block_table"), py::arg("max_context_len"), py::arg("clean_logits") = true);
   m.attr("PAGED_MQA_GROUPED_INT8_VERSION") = 3;
   m.def("paged_mqa_logits_grouped_int8",
         &lightop::deep_gemm::paged_mqa_logits_grouped_int8,

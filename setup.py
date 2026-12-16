@@ -196,6 +196,8 @@ def _write_ninja_file(path, cflags, post_cflags, cuda_cflags, cuda_post_cflags, 
     # the FP8 MQA assembly failed numerical checks under that compiler.
     aicc_sources = {f'glm_xt_{name}{suffix}' for name in ('kda', 'mqa', 'sparse')
                     for suffix in ('.cu', '.hip')}
+    # Keep the paired FP8 scorer on the same MMAC scheduling path as prefill.
+    aicc_sources.update({'paged_mqa_logits_verify_fp8.cu', 'paged_mqa_logits_verify_fp8.hip'})
     use_aicc = with_cuda and any(os.path.basename(s) in aicc_sources for s in sources)
     aicc_compile_rule = []
     if use_aicc:

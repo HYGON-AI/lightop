@@ -89,6 +89,7 @@ ADDITIONAL_ATTENTION_APIS = [
     "minimax31_project_qkv",
     "minimax_qk_norm_rope_fp8_cache",
     "ordered_mqa_logits_bf16",
+    "paged_mqa_logits_verify_fp8",
     "ordered_top256_logical_ids",
     "filter_paged_top256",
     "request_paged_mqa_logits_int8",
