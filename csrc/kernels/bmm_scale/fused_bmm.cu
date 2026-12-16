@@ -382,7 +382,7 @@ __global__ void __launch_bounds__(1024) FUSED_BMM_B8_B16_PERCHANNEL_HIP_NT_DECOD
         float value = C_reg[0][min_tile_m * WARP_N/mfma_n + min_tile_n].scalar_array[reg_id] * a_scale * b_scale;
         int index = (warp_m_id * WARP_M + min_tile_m * mfma_m + (lane_id & 15 )) * BLOCK_SIZE_N + min_tile_n * mfma_n + warp_n_id * WARP_N 
             + reg_id * 4 + lane_id / 16 + (min_tile_m * mfma_m + warp_m_id * WARP_M + (lane_id % 16) )/2 * 2/*padding*/;
-        bhalf_t acc_scale_value = f32_to_bf16(value);
+        bhalf_t acc_scale_value = __builtin_bit_cast(bhalf_t, f32_to_bf16(value));
         // if (has_bias){
         //   bhalf_t bias_value = bias_ptr[min_tile_n * mfma_n + col_id + reg_id * 4];
         //   acc_scale_value = acc_scale_value + bias_value;
