@@ -182,10 +182,14 @@ def paged_mqa_logits_fp4(q, q_sf, kv_cache, weights, context_lens, block_table,
     visible prefix. Each row only needs its visible table entries filled.
     With at least PAGED_MQA_LOGITS_FP4_PAIR_MIN_REQUESTS requests the
     schedule uses paired routes; fewer requests use individual row routes.
-    The long dense persistent path can reuse same-request rows with either
-    layout on gfx936 (80 CUs) and gfx938 (64 CUs). gfx936 uses BF16 MMAC and
-    uses 320 or 640 CTAs depending on batch and live split count. A legacy schedule must be planned on
-    paged_mqa_logits_route_lens(context_lens, n) instead of context_lens.
+    On gfx938, long dense H=32 inputs with six rows per request can reuse
+    a KV tile across all six rows. This path partitions the work on device
+    independently of schedule_meta and the physical CU count. Pass the
+    actual CU count when building metadata with get_paged_mqa_logits_fp4_metadata.
+    Other long dense inputs can use the existing row-reuse path on gfx936
+    (80 CUs) and gfx938 (64 CUs). gfx936 uses BF16 MMAC and 320 or 640 CTAs
+    depending on batch and live split count. A legacy schedule must be planned
+    on paged_mqa_logits_route_lens(context_lens, n) instead of context_lens.
     """
     from .. import op
     if not hasattr(op, "paged_mqa_logits_fp4"):
