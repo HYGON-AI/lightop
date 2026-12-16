@@ -41,7 +41,10 @@ selects `float8_e5m2` (`fp8_max = 57344`), matching `fuse_silu_mul_fp8_quant`.
 `masked_m` (int32, `[experts]`) gives the valid token count per expert.
 Only rows `row < masked_m[e]` are read and written. Padding rows keep the
 caller's buffer contents; they are never touched. Rows are clamped to the
-container width defensively (`0 <= count <= tokens`).
+container width defensively (`0 <= count <= tokens`). When `scales` is not
+provided, the default allocation is prefilled with `1.0` (same convention as
+the INT8 EP wrapper) so any consumer that scans the whole tensor still sees a
+finite scale on padding rows.
 
 The kernel reads the counts on device and compacts the valid rows into a
 logical range `[0, total)`, then walks that range with a fixed 1024-block

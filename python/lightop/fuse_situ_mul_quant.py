@@ -131,6 +131,8 @@ def _validate_situ_fp8_args(input, fp8type, situ_beta, situ_linear_beta, limit):
         )
     if input.shape[-1] % 2 != 0:
         raise ValueError("input last dimension must be even")
+    if (input.shape[-1] // 2) % 64 != 0:
+        raise ValueError("hidden (input last dimension / 2) must be a multiple of 64")
     if not input.is_contiguous():
         raise ValueError("input must be contiguous")
     if fp8type not in (0, 1):
@@ -172,6 +174,16 @@ def fuse_situ_mul_fp8_quant(
     tokens, doubled_hidden = input.shape
     hidden = doubled_hidden // 2
 
+    if output is not None:
+        if output.shape != (tokens, hidden):
+            raise ValueError(f"output must have shape {(tokens, hidden)}, got {tuple(output.shape)}")
+        if output.dtype != _fp8_output_dtype(fp8type):
+            raise ValueError(f"output dtype must be {_fp8_output_dtype(fp8type)}, got {output.dtype}")
+    if scales is not None:
+        if scales.shape != (tokens, 1):
+            raise ValueError(f"scales must have shape {(tokens, 1)}, got {tuple(scales.shape)}")
+        if scales.dtype != torch.float32:
+            raise ValueError(f"scales dtype must be float32, got {scales.dtype}")
     if output is None:
         output = torch.empty((tokens, hidden), dtype=_fp8_output_dtype(fp8type), device=input.device)
     if scales is None:
@@ -206,7 +218,10 @@ def fuse_situ_mul_fp8_quant_ep(
     int32 ``[experts]`` giving the valid token count of each expert (the same
     tensor as ``masked_m`` in the INT8 SiTU API). Only rows
     ``row < masked_m[e]`` are written; padding rows keep the caller's buffer
-    contents. ``expect_m`` is accepted for interface parity with the SiLU FP8
+    contents. Like the INT8 EP wrapper, the default ``scales`` allocation is
+    prefilled with 1.0 so padding rows always hold a finite scale for any
+    consumer that scans the whole tensor; padding ``output`` rows are
+    untouched. ``expect_m`` is accepted for interface parity with the SiLU FP8
     EP path; the current implementation derives the worklist from the device
     counts and does not need the hint.
     """
@@ -225,12 +240,29 @@ def fuse_situ_mul_fp8_quant_ep(
     experts, tokens, doubled_hidden = input.shape
     hidden = doubled_hidden // 2
 
+    if output is not None:
+        if output.shape != (experts, tokens, hidden):
+            raise ValueError(
+                f"output must have shape {(experts, tokens, hidden)}, got {tuple(output.shape)}"
+            )
+        if output.dtype != _fp8_output_dtype(fp8type):
+            raise ValueError(f"output dtype must be {_fp8_output_dtype(fp8type)}, got {output.dtype}")
+    if scales is not None:
+        if scales.shape != (experts, tokens, 1):
+            raise ValueError(
+                f"scales must have shape {(experts, tokens, 1)}, got {tuple(scales.shape)}"
+            )
+        if scales.dtype != torch.float32:
+            raise ValueError(f"scales dtype must be float32, got {scales.dtype}")
     if output is None:
         output = torch.empty(
             (experts, tokens, hidden), dtype=_fp8_output_dtype(fp8type), device=input.device
         )
     if scales is None:
-        scales = torch.empty((experts, tokens, 1), dtype=torch.float32, device=input.device)
+        # Padding rows are never written; prefill 1.0 so a consumer that scans
+        # the whole tensor sees a finite scale (same convention as the INT8 EP
+        # wrapper).
+        scales = torch.full((experts, tokens, 1), 1.0, dtype=torch.float32, device=input.device)
 
     op.fuse_situ_mul_fp8_quant_ep(
         input,

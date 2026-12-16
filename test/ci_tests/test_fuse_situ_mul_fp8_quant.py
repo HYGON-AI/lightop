@@ -147,6 +147,44 @@ def test_invalid_arguments_raise():
     with pytest.raises(Exception):
         fuse_situ_mul_fp8_quant_ep(x, fp8type=0, tokens_per_expert=None)
 
+    # hidden must be a multiple of 64
+    with pytest.raises(ValueError):
+        fuse_situ_mul_fp8_quant(torch.randn(4, 200, device="cuda", dtype=torch.bfloat16))
+    with pytest.raises(ValueError):
+        fuse_situ_mul_fp8_quant_ep(
+            torch.randn(2, 4, 200, device="cuda", dtype=torch.bfloat16),
+            fp8type=0, tokens_per_expert=counts,
+        )
+
+    # output / scales shape or dtype mismatch
+    x2 = torch.randn(8, 6144, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError):
+        fuse_situ_mul_fp8_quant(
+            x2, output=torch.empty((8, 16), device="cuda", dtype=torch.float8_e4m3fn)
+        )
+    with pytest.raises(ValueError):
+        fuse_situ_mul_fp8_quant(x2, scales=torch.empty((8, 2), device="cuda", dtype=torch.float32))
+    with pytest.raises(ValueError):
+        fuse_situ_mul_fp8_quant_ep(
+            x, fp8type=0, tokens_per_expert=counts,
+            scales=torch.empty((2, 8), device="cuda", dtype=torch.float32),
+        )
+
+
+def test_ep_default_scales_padding_is_one():
+    torch.manual_seed(7)
+    experts, tokens = 4, 16
+    x = torch.randn(experts, tokens, 6144, device="cuda", dtype=torch.bfloat16)
+    counts = torch.randint(0, 4, (experts,), device="cuda", dtype=torch.int32)
+
+    _, scales = fuse_situ_mul_fp8_quant_ep(x, fp8type=0, tokens_per_expert=counts)
+
+    assert torch.isfinite(scales).all()
+    for expert in range(experts):
+        count = int(counts[expert])
+        if count < tokens:
+            assert (scales[expert, count:] == 1.0).all()
+
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 def test_ep_float16_float32(dtype):
