@@ -17,6 +17,8 @@ from ..fuse_silu_mul_quant import (
     relu2,
 )
 from ..fuse_situ_mul_quant import (
+    fuse_situ_mul_fp8_quant,
+    fuse_situ_mul_fp8_quant_ep,
     fuse_situ_mul_quant_contiguous,
     fuse_situ_mul_quant_ep,
 )
@@ -41,6 +43,8 @@ __all__ = [
     "fuse_silu_mul_per_token_quant",
     "fuse_silu_mul_quant",
     "fuse_silu_mul_quant_ep",
+    "fuse_situ_mul_fp8_quant",
+    "fuse_situ_mul_fp8_quant_ep",
     "fuse_situ_mul_quant_contiguous",
     "fuse_situ_mul_quant_ep",
     "FuseBiasDropoutAdd",

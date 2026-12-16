@@ -30,6 +30,8 @@ EXISTING_ACTIVATION_APIS = [
     "LnDropPath",
     "relu2",
     "ReluDropout",
+    "fuse_situ_mul_fp8_quant",
+    "fuse_situ_mul_fp8_quant_ep",
     "fuse_situ_mul_quant_contiguous",
     "fuse_situ_mul_quant_ep",
     "swiglu_oai_fp8_quant_contiguous",
