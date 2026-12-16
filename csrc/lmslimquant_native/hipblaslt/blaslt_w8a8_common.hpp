@@ -18,6 +18,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace hipblaslt_gemm {
@@ -50,10 +51,9 @@ public:
         return mgr;
     }
 
-    hipblasLtHandle_t getHandleForCurrentDevice() {
-        int dev;
-        TORCH_CHECK(hipGetDevice(&dev) == hipSuccess && dev >= 0 &&
-                    static_cast<size_t>(dev) < handles.size(), "Cannot get current HIP device");
+    // The caller holds a DeviceGuard for dev; avoid a second HIP device query.
+    hipblasLtHandle_t getHandleForGuardedDevice(int dev) {
+        TORCH_CHECK(dev >= 0 && static_cast<size_t>(dev) < handles.size(), "Invalid HIP device");
         std::call_once(*init_flags[dev], [&](){
             check(hipblasLtCreate(&handles[dev]), "hipblasLtCreate");
         });
@@ -124,8 +124,9 @@ inline void check_inputs(const torch::Tensor& a, const torch::Tensor& b,
     TORCH_CHECK(!bias || (bias->scalar_type() == out_dtype && bias->is_contiguous() &&
                 (bias->numel() == m || bias->numel() == batch * m)), "Invalid hipBLASLt bias");
     TORCH_CHECK(alpha.device().is_cpu() && beta.device().is_cpu() && alpha.numel() == 1 && beta.numel() == 1 &&
-                alpha.scalar_type() == beta.scalar_type() &&
-                (alpha.scalar_type() == at::kInt || alpha.scalar_type() == at::kFloat) && beta.item<float>() == 0,
+                alpha.scalar_type() == beta.scalar_type() && beta.const_data_ptr() != nullptr &&
+                ((beta.scalar_type() == at::kInt && *beta.const_data_ptr<int32_t>() == 0) ||
+                 (beta.scalar_type() == at::kFloat && *beta.const_data_ptr<float>() == 0.0f)),
                 "Expected CPU INT32/FP32 scalars with beta=0");
     TORCH_CHECK(a.is_cuda() && a.device() == b.device() && a.device() == scale_a.device() &&
                 a.device() == scale_b.device() && (!bias || bias->device() == a.device()),
@@ -188,6 +189,31 @@ struct ScopedMatmulDesc {
         }
         set(HIPBLASLT_MATMUL_DESC_EPILOGUE, bias ? HIPBLASLT_EPILOGUE_BIAS : HIPBLASLT_EPILOGUE_DEFAULT);
     }
+};
+
+// The caller owns the descriptor until a successful launch. Any exception
+// destroys it, and a reentrant call cannot see partially configured state.
+// Keep bias-free and biased descriptors separate (#232); configure() rewrites
+// all scale pointers and, for the biased slot, the bias pointer and dtype.
+class MatmulDescSlot {
+public:
+    std::unique_ptr<ScopedMatmulDesc> acquire(int device, hipblasComputeType_t compute) {
+        if (idle_ && device_ == device && compute_ == compute) return std::move(idle_);
+        auto desc = std::make_unique<ScopedMatmulDesc>();
+        desc->init(compute, HIP_R_32F);
+        return desc;
+    }
+
+    void release(int device, hipblasComputeType_t compute, std::unique_ptr<ScopedMatmulDesc> desc) {
+        device_ = device;
+        compute_ = compute;
+        idle_ = std::move(desc);
+    }
+
+private:
+    int device_ = -1;
+    hipblasComputeType_t compute_{};
+    std::unique_ptr<ScopedMatmulDesc> idle_;
 };
 
 struct ScopedMatmulPreference {

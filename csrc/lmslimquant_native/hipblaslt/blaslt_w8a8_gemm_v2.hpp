@@ -17,20 +17,6 @@ enum class BlockMode {
 
 enum class GemmPath { Standard, Kme, Fast };
 
-// Keep the V2 thread-local cache for bias-free calls. Never retain a bias
-// pointer (including on a failed call). All W8A8 scales are FP32.
-inline hipblaslt_gemm::ScopedMatmulDesc& cached_desc(hipblasComputeType_t compute) {
-    using hipblaslt_gemm::ScopedMatmulDesc;
-    static thread_local std::map<hipblasComputeType_t, std::unique_ptr<ScopedMatmulDesc>> cache;
-    auto& desc = cache[compute];
-    if (!desc) {
-        auto fresh = std::make_unique<ScopedMatmulDesc>();
-        fresh->init(compute, HIP_R_32F);
-        desc = std::move(fresh);
-    }
-    return *desc;
-}
-
 // Channelwise, KME and blockwise share the same checked setup and launch.
 // Inputs arrive in BLAS order: A is the weight, B is the activation.
 inline torch::Tensor scaled_gemm(const torch::Tensor& a, const torch::Tensor& b,
@@ -71,7 +57,7 @@ inline torch::Tensor scaled_gemm(const torch::Tensor& a, const torch::Tensor& b,
     const c10::DeviceGuard guard(a.device());
     auto output = at::empty({batch, n, m}, a.options().dtype(out_dtype));
     if (output.numel() == 0) return output;
-    auto handle = hipblaslt_gemm::HipBlasLtHandleManager::instance().getHandleForCurrentDevice();
+    auto handle = hipblaslt_gemm::HipBlasLtHandleManager::instance().getHandleForGuardedDevice(a.get_device());
     const auto input_type = a.scalar_type() == at::kChar ? HIP_R_8I : HIP_R_8F_E4M3;
     const auto out_type = out_dtype == at::kHalf ? HIP_R_16F : HIP_R_16BF;
     const auto c_type = input_type == HIP_R_8I && path != GemmPath::Kme ? HIP_R_32I : out_type;
@@ -100,18 +86,20 @@ inline torch::Tensor scaled_gemm(const torch::Tensor& a, const torch::Tensor& b,
         return output;
     }
 
-    hipblaslt_gemm::ScopedMatmulDesc local_desc;
-    if (bias) local_desc.init(compute, HIP_R_32F);
-    auto& desc = bias ? local_desc : cached_desc(compute);
-    desc.configure(trans_a, trans_b, mode_a, mode_b, scale_a, scale_b, bias, out_type);
+    // Keep the two compute modes independent when alternating INT8 and FP8.
+    static thread_local hipblaslt_gemm::MatmulDescSlot slots[2][2];
+    auto& slot = slots[compute == HIPBLAS_COMPUTE_32F][bias.has_value()];
+    auto desc = slot.acquire(a.get_device(), compute);
+    desc->configure(trans_a, trans_b, mode_a, mode_b, scale_a, scale_b, bias, out_type);
 
     // KME uses FP32 compute/scalars even for INT8 inputs, and C has D's dtype.
     const bool kme = path == GemmPath::Kme;
     float alpha_f = kme ? alpha.item<float>() : 0.0f;
     float beta_f = 0.0f;
-    hipblaslt_gemm::run_matmul(handle, desc.desc, m, n, k, batch, trans_a, trans_b,
+    hipblaslt_gemm::run_matmul(handle, desc->desc, m, n, k, batch, trans_a, trans_b,
             input_type, c_type, out_type, kme ? &alpha_f : alpha.data_ptr(),
             kme ? &beta_f : beta.data_ptr(), a, b, output.data_ptr(), output);
+    slot.release(a.get_device(), compute, std::move(desc));
     return output;
 }
 

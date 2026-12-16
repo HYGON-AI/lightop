@@ -233,3 +233,19 @@ def test_unchecked_extension_is_rejected_before_launch(monkeypatch, host_ops):
     with pytest.raises(RuntimeError, match="Incompatible LightOp extension"):
         gemm_ops.hipblaslt_w8a8_gemm(a, a, s, s, 2, 2, 2, "NT", torch.float16)
     legacy.assert_not_called()
+
+
+@pytest.mark.parametrize("dtype,value", [
+    (torch.int32, 1), (torch.int32, -1), (torch.float32, 0.25),
+    (torch.float32, float("nan")), (torch.float32, float("inf")), (torch.int64, 0),
+])
+def test_direct_pybind_rejects_invalid_beta_before_device_check(dtype, value):
+    # CPU matrices deliberately stop even an incorrectly accepted scalar before launch.
+    x = torch.ones((2, 2), dtype=torch.int8)
+    scale = torch.ones((2, 1), dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="beta=0") as error:
+        op._lmslimquant_hipblaslt_gemm_channelwise(
+            x, x, scale, scale, torch.float16, 2, 2, 2, 1, "TN",
+            torch.tensor(1, dtype=dtype), torch.tensor(value, dtype=dtype), None,
+        )
+    assert not isinstance(error.value, op.HipBlasLtUnavailableError)

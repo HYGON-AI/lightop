@@ -28,17 +28,18 @@ inline void w8a8_gemm_impl(const torch::Tensor& mat_a, const torch::Tensor& mat_
                 output.dim() == 2 && output.size(0) == m && output.size(1) == n, "Invalid legacy W8A8 output");
     if (output.numel() == 0) return;
     const c10::DeviceGuard guard(mat_a.device());
-    auto handle = HipBlasLtHandleManager::instance().getHandleForCurrentDevice();
+    auto handle = HipBlasLtHandleManager::instance().getHandleForGuardedDevice(mat_a.get_device());
 
-    // A fresh descriptor prevents bias state from leaking between calls (#232).
-    ScopedMatmulDesc desc;
-    desc.init(HIPBLAS_COMPUTE_32I, HIP_R_32F);
+    static thread_local MatmulDescSlot slots[2];
+    auto& slot = slots[bias.has_value()];
+    auto desc = slot.acquire(mat_a.get_device(), HIPBLAS_COMPUTE_32I);
     const auto mode = HIPBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F;
-    desc.configure(HIPBLAS_OP_T, HIPBLAS_OP_N, mode, mode, scale_a, scale_b, bias, out_type);
+    desc->configure(HIPBLAS_OP_T, HIPBLAS_OP_N, mode, mode, scale_a, scale_b, bias, out_type);
     // Legacy INT32 C is unused (beta == 0); retain the existing placeholder.
-    run_matmul(handle, desc.desc, n, m, k, batch, HIPBLAS_OP_T, HIPBLAS_OP_N,
+    run_matmul(handle, desc->desc, n, m, k, batch, HIPBLAS_OP_T, HIPBLAS_OP_N,
                HIP_R_8I, HIP_R_32I, out_type, alpha.data_ptr(), beta.data_ptr(),
                mat_a, mat_b, reinterpret_cast<void*>(0x01), output);
+    slot.release(mat_a.get_device(), HIPBLAS_COMPUTE_32I, std::move(desc));
 }
 
 void w8a8_fp16_gemm(const torch::Tensor& mat_a, const torch::Tensor& mat_b,

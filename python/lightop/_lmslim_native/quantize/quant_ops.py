@@ -472,18 +472,24 @@ def _channelwise_gemm_torch(a, b, scale_a, scale_b, out_dtype, bias):
     return res.to(out_dtype)
 
 
+# These host scalars are read-only inputs to hipBLASLt. Keep them private to
+# the real custom-op wrappers, outside the traced graph and the per-call path.
+_W8A8_INT_SCALARS = (torch.tensor(1, dtype=torch.int32, device="cpu"),
+                     torch.tensor(0, dtype=torch.int32, device="cpu"))
+_W8A8_FLOAT_SCALARS = (torch.tensor(1.0, dtype=torch.float32, device="cpu"),
+                       torch.tensor(0.0, dtype=torch.float32, device="cpu"))
+
+
 # Catch the typed pybind exception inside the custom op, so compiled graphs
 # also get the fallback and other errors (including OOM) propagate unchanged.
 def _channelwise_gemm(native, path, a, b, scale_a, scale_b, out_dtype,
                       m, n, k, batch, transpose_flag, bias):
     if a.dtype == torch.int8:
-        scalar_type = torch.int32
+        alpha, beta = _W8A8_INT_SCALARS
     elif a.dtype == torch.float8_e4m3fn:
-        scalar_type = torch.float32
+        alpha, beta = _W8A8_FLOAT_SCALARS
     else:
         raise ValueError("Unsupported input dtype")
-    alpha = torch.tensor(1, device='cpu', dtype=scalar_type)
-    beta = torch.tensor(0, device='cpu', dtype=scalar_type)
     unavailable = _hipblaslt_unavailable_error()
     try:
         return native(a, b, scale_a, scale_b, out_dtype, m, n, k, batch,
@@ -757,8 +763,7 @@ def hipblaslt_w8a8_blockwise_gemm(
 
 
 def _legacy_w8a8_gemm(native, a, b, scale_a, scale_b, d, m, n, k, batch, transpose_flag, bias):
-    alpha = torch.tensor(1, dtype=torch.int32, device='cpu')
-    beta = torch.tensor(0, dtype=torch.int32, device='cpu')
+    alpha, beta = _W8A8_INT_SCALARS
     unavailable = _hipblaslt_unavailable_error()
     try:
         native(a, b, scale_a, scale_b, d, m, n, k, batch, transpose_flag, alpha, beta, bias)
