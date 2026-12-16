@@ -137,8 +137,8 @@ def _validate_situ_fp8_args(input, fp8type, situ_beta, situ_linear_beta, limit):
         raise ValueError(f"fp8type must be 0 (float8_e4m3fn) or 1 (float8_e5m2), got {fp8type}")
     if situ_beta <= 0 or situ_linear_beta <= 0:
         raise ValueError("SiTU beta and linear_beta must be positive")
-    if limit is not None and limit <= 0:
-        raise ValueError(f"limit must be disabled (None/-1) or positive, got {limit}")
+    if limit is not None and float(limit) != -1.0 and limit <= 0:
+        raise ValueError(f"limit must be disabled (None or -1) or positive, got {limit}")
 
 
 def _fp8_output_dtype(fp8type):

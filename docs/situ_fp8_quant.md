@@ -23,7 +23,8 @@ y    = gate * up
 ```
 
 If `limit > 0`, `g` and `u` are clamped to `[-limit, limit]` before the
-activation (same convention as the SiLU FP8 `limit`).
+activation (same convention as the SiLU FP8 `limit`). `limit=None` and
+`limit=-1` both disable the clamp; other non-positive values are rejected.
 
 Per-token FP8 quantization:
 
@@ -74,3 +75,16 @@ Standalone build on gfx938 (BW1300_LC), E=28, m_capacity=4096, valid rows
 
 These numbers characterize the scheduling design; the CI run is the source of
 truth for the integrated operator.
+
+## Reproducing the measurement
+
+```bash
+# after building and installing LightOp (scripts/build_hcu_wheel.sh)
+python3 test/benchmarks/benchmark_situ_fp8_quant.py \
+    --capacities 512 4096 --distributions decode skewed full \
+    --tokens 96 --output /tmp/situ-fp8-quant.json
+```
+
+The benchmark checks correctness against an independent FP32 reference before
+timing, reports median microseconds per call for the EP masked and contiguous
+paths plus a PyTorch reference, and writes environment/package hashes to JSON.

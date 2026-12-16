@@ -110,15 +110,16 @@ def test_ep_padding_rows_untouched(fp8type):
 
 
 @pytest.mark.parametrize("fp8type", [0, 1])
-def test_contiguous_matches_reference(fp8type):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_contiguous_matches_reference(fp8type, dtype):
     torch.manual_seed(2)
     tokens = 96
-    x = torch.randn(tokens, 6144, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(tokens, 6144, device="cuda", dtype=dtype)
 
     out, scales = fuse_situ_mul_fp8_quant(x, fp8type=fp8type, situ_beta=4.0, situ_linear_beta=25.0)
 
     y = _reference_activation(x, 4.0, 25.0, None)
-    _assert_matches(out, scales, y, fp8type, f"contiguous/{fp8type}")
+    _assert_matches(out, scales, y, fp8type, f"contiguous/{fp8type}/{dtype}")
 
 
 def test_limit_and_generic_hidden():
@@ -145,3 +146,66 @@ def test_invalid_arguments_raise():
         fuse_situ_mul_fp8_quant_ep(x, fp8type=0, tokens_per_expert=counts.long())
     with pytest.raises(Exception):
         fuse_situ_mul_fp8_quant_ep(x, fp8type=0, tokens_per_expert=None)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_ep_float16_float32(dtype):
+    torch.manual_seed(4)
+    experts, tokens = 8, 64
+    x = torch.randn(experts, tokens, 6144, device="cuda", dtype=dtype) * 0.6
+    counts = torch.randint(0, 8, (experts,), device="cuda", dtype=torch.int32)
+
+    out, scales = fuse_situ_mul_fp8_quant_ep(x, fp8type=0, tokens_per_expert=counts)
+
+    y = _reference_activation(x, 4.0, 25.0, None)
+    valid = torch.arange(tokens, device=x.device).view(1, tokens) < counts.view(experts, 1)
+    _assert_matches(out[valid], scales[valid], y[valid], 0, f"ep/dtype={dtype}")
+
+
+def test_default_and_explicit_disabled_limit():
+    x = torch.randn(8, 6144, device="cuda", dtype=torch.bfloat16)
+    out_default, _ = fuse_situ_mul_fp8_quant(x)  # limit defaults to -1.0
+    out_neg1, _ = fuse_situ_mul_fp8_quant(x, limit=-1.0)
+    out_none, _ = fuse_situ_mul_fp8_quant(x, limit=None)
+    assert torch.equal(out_default.view(torch.uint8), out_neg1.view(torch.uint8))
+    assert torch.equal(out_default.view(torch.uint8), out_none.view(torch.uint8))
+    with pytest.raises(ValueError):
+        fuse_situ_mul_fp8_quant(x, limit=-2.0)
+
+
+def test_strong_negative_inputs_saturate():
+    torch.manual_seed(5)
+    experts, tokens, hidden = 4, 16, 3072
+    x = torch.randn(experts, tokens, 2 * hidden, device="cuda", dtype=torch.bfloat16) * 0.6
+    x[..., :hidden] = -400.0  # exp(-2g/beta) overflows float32; must saturate, not NaN
+    x[..., hidden:] = -400.0
+    counts = torch.full((experts,), tokens, device="cuda", dtype=torch.int32)
+
+    out, scales = fuse_situ_mul_fp8_quant_ep(x, fp8type=0, tokens_per_expert=counts)
+
+    assert torch.isfinite(out.float()).all()
+    assert torch.isfinite(scales).all()
+    y = _reference_activation(x, 4.0, 25.0, None)
+    _assert_matches(out, scales, y, 0, "saturating/negative")
+
+
+def test_contiguous_limit_and_generic_hidden():
+    torch.manual_seed(6)
+    tokens, hidden = 40, 512
+    x = torch.randn(tokens, 2 * hidden, device="cuda", dtype=torch.bfloat16) * 2.0
+
+    out, scales = fuse_situ_mul_fp8_quant(
+        x, fp8type=1, limit=10.0, situ_beta=4.0, situ_linear_beta=25.0
+    )
+
+    y = _reference_activation(x, 4.0, 25.0, 10.0)
+    _assert_matches(out, scales, y, 1, "contiguous/generic/limit10")
+
+
+def test_public_api_exports():
+    import lightop
+    import lightop.activation as activation
+
+    for name in ("fuse_situ_mul_fp8_quant", "fuse_situ_mul_fp8_quant_ep"):
+        assert name in activation.__all__
+        assert getattr(activation, name) is getattr(lightop, name)

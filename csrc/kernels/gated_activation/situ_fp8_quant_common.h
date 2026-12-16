@@ -105,8 +105,10 @@ struct RowLoader<float> {
 // SiTU(SoftCap-GLU): gate = beta * tanh(g / beta) * sigmoid(g),
 //                    up   = linear_beta * tanh(u / linear_beta),
 //                    y    = gate * up.
-// tanh(z) = 2 * sigmoid(2z) - 1 keeps the parity with the Triton reference
-// while using only exp + reciprocal on device.
+// tanh(z) = 2 * sigmoid(2z) - 1 = 2 / (1 + exp(-2z)) - 1 keeps the parity
+// with the Triton reference while staying saturating for very negative z
+// (exp overflows to +inf, 2 / (1 + inf) - 1 = -1; the (1 - e) / (1 + e)
+// form would evaluate -inf * 0 and produce NaN).
 template <typename scalar_t>
 inline __device__ float situ_value(float g,
                                    float u,
@@ -120,10 +122,10 @@ inline __device__ float situ_value(float g,
     u = fminf(fmaxf(u, -limit), limit);
   }
   const float eg = dev_exp(-2.0f * g * inv_beta);
-  const float tg = (1.0f - eg) * dev_rcp(1.0f + eg);
+  const float tg = 2.0f * dev_rcp(1.0f + eg) - 1.0f;
   const float sg = dev_rcp(1.0f + dev_exp(-g));
   const float eu = dev_exp(-2.0f * u * inv_linear_beta);
-  const float up = linear_beta * (1.0f - eu) * dev_rcp(1.0f + eu);
+  const float up = linear_beta * (2.0f * dev_rcp(1.0f + eu) - 1.0f);
   return beta * tg * sg * up;
 }
 
