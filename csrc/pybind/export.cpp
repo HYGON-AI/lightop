@@ -2536,6 +2536,19 @@ m.def("mimo_v2_split_rope_vscale_kv_store", &at::native::mimo_v2_split_rope_vsca
   m.def("vocab_embedding_scatter", &lightop::communication::vocab_embedding_scatter,
         py::arg("ids"), py::arg("weight"), py::arg("peers"), py::arg("vocab_start"),
         py::arg("vocab_end"), py::arg("vocab_size"), py::arg("rank"), py::arg("waves"));
+  m.def("moe_int8_dispatch_workspace_bytes",
+        &lightop::communication::moe_int8_dispatch_workspace_bytes);
+  m.def("moe_int8_dispatch", &lightop::communication::moe_int8_dispatch,
+        py::arg("peers"), py::arg("address"), py::arg("rank"), py::arg("x"), py::arg("ids"),
+        py::arg("y"), py::arg("scales"), py::arg("counts"), py::arg("src"), py::arg("ranges"),
+        py::arg("weights"), py::arg("meta"), py::arg("meta_bytes"),
+        py::arg("workspace_bytes"), py::arg("wave_prefix") = false);
+  m.def("moe_int8_combine_compact", &lightop::communication::moe_int8_combine_compact,
+        py::arg("peer_meta"), py::arg("peer_data"), py::arg("peer_epoch"), py::arg("meta"),
+        py::arg("data"), py::arg("epoch"), py::arg("down"), py::arg("src"), py::arg("ranges"),
+        py::arg("ids"), py::arg("weights"), py::arg("out"), py::arg("rank"), py::arg("capacity"),
+        py::arg("meta_bytes"), py::arg("data_bytes"), py::arg("epoch_bytes"),
+        py::arg("published") = false);
   m.def("moe_int8_combine_send", &lightop::communication::moe_int8_combine_send,
         py::arg("peers"), py::arg("inverse"), py::arg("weights"), py::arg("down"),
         py::arg("cap"), py::arg("hidden"), py::arg("rank"), py::arg("topk"),
