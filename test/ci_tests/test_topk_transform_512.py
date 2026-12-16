@@ -263,9 +263,72 @@ def test_long_rows_graph_replay():
     assert_fixed_pairs(mapped, raw, args, expected_raw)
 
 
+def test_topk_transform_512_candidate_overflow_and_ties():
+    from lightop.fuse_topk_transform import topk_transform_ragged_v2
+
+    def ordered_top512_ids(row_scores: torch.Tensor) -> torch.Tensor:
+        u32 = row_scores.view(torch.uint32).to(torch.int64)
+        ordered = torch.where((u32 & 0x80000000) != 0, (~u32) & 0xFFFFFFFF, u32 | 0x80000000)
+        return ordered.argsort(descending=True, stable=True)[:TOPK].int()
+
+    assert torch.cuda.is_available(), "CUDA/ROCm device is required"
+    rows, width = 6, 32768
+    row_pad = 13
+    scores_backing = torch.full((rows, width + row_pad), -50.0, dtype=torch.float32, device="cuda")
+    scores = scores_backing[:, :width]
+    torch.manual_seed(20261210)
+    scores.normal_(-10.0, 1.0)
+    # For the aligned first row the proposal samples four consecutive
+    # values every 32 columns. Force the other 28 into the candidate set,
+    # overflowing the 3072 slots and tying at the selection boundary.
+    scores[0].fill_(10.0)
+    scores[0].view(-1, 32)[:, :4] = -1.0
+    scores[1, 300:900] = float("inf")
+    scores[2, :] = 0.0
+    scores[2, 1::2] = -0.0
+    scores[3, :7000] = torch.linspace(1.0, 100.0, 7000, device="cuda")
+    scores[3, 5000:5400] = scores[3, 6500]
+    scores[4, ::3] = -float("inf")
+    scores[4, 2000:6800:3] = 5.0
+
+    seq_lens = torch.full((rows,), width, dtype=torch.int32, device="cuda")
+    seq_lens[5] = 12345
+    pages = torch.arange((width + PAGE_SIZE - 1) // PAGE_SIZE, dtype=torch.int32, device="cuda")
+    pages = (pages * 3 + 7).unsqueeze(0).expand(rows, -1).contiguous()
+
+    ref_raw_list = []
+    ref_page_list = []
+    for r in range(rows):
+        ids = ordered_top512_ids(scores[r, : int(seq_lens[r].item())])
+        ref_raw_list.append(ids)
+        mapped = pages[r, ids.long() // PAGE_SIZE] * PAGE_SIZE + (ids % PAGE_SIZE)
+        ref_page_list.append(mapped.int())
+    ref_raw_indices = torch.stack(ref_raw_list)
+    ref_page_indices = torch.stack(ref_page_list)
+
+    out_page = torch.empty((rows, TOPK), dtype=torch.int32, device="cuda")
+    out_raw = torch.empty_like(out_page)
+    topk_transform_512(scores, seq_lens, pages, out_page, PAGE_SIZE, out_raw)
+    assert torch.equal(out_page.sort(dim=1).values, ref_page_indices.sort(dim=1).values)
+    assert torch.equal(out_raw.sort(dim=1).values, ref_raw_indices.sort(dim=1).values)
+
+    offsets = torch.arange(rows, dtype=torch.int32, device="cuda") * 100000
+    starts = torch.tensor([0, 3, 7, 1, 5, 11], dtype=torch.int32, device="cuda")
+    rag_lens = torch.tensor([width, width - 19, 8193, 12000, width - 31, 9001], dtype=torch.int32, device="cuda")
+    rag_out = torch.empty((rows, TOPK), dtype=torch.int32, device="cuda")
+    topk_transform_ragged_v2(scores, rag_lens, out_offsets=offsets, out_indices=rag_out, row_starts=starts)
+
+    for r in range(rows):
+        s = int(starts[r].item())
+        l = int(rag_lens[r].item())
+        ref_ids = ordered_top512_ids(scores[r, s : s + l]) + offsets[r]
+        assert torch.equal(rag_out[r].sort().values, ref_ids.sort().values)
+
+
 if __name__ == "__main__":
     test_topk_transform_512()
     test_long_rows_exact_adaptive_sampler()
     test_long_rows_graph_replay()
+    test_topk_transform_512_candidate_overflow_and_ties()
     run_performance()
     run_performance(batch_size=6, seq_len=131072)
