@@ -31,6 +31,18 @@ __device__ __forceinline__ void paged_mqa_issue_page_fragment(v4u descriptor,
       : "memory");
 }
 
+// Both instructions use the same descriptor. Allow the SGPR inputs to
+// settle once before issuing the two independent loads to disjoint banks.
+template <int Start>
+__device__ __forceinline__ void paged_mqa_issue_pair(
+    v4u descriptor, uint32_t dst, uint32_t dst2) {
+  asm volatile("s_nop 4\n\t"
+               "matrix_load_128x16_b8 %0, %1, moffset:%3 t lds\n\t"
+               "matrix_load_128x16_b8 %0, %2, moffset:%4 t lds"
+               :: "s"(descriptor), "s"(dst), "s"(dst2), "n"(Start), "n"(Start + 16)
+               : "memory");
+}
+
 template <int Groups, bool PageOffsets = false, bool Pipeline = false,
           bool PackedReduction = false, bool AdjacentPages = false,
           bool MixRequests = false, bool EarlyPages = false,
@@ -228,7 +240,14 @@ paged_mqa_verify_pair_pages(const unsigned char *q, const unsigned char *cache,
     // The partial path keeps per-page bounds checks and the original first
     // load.
     constexpr bool Ring = Full && Pipeline;
+    // Only the gfx946 G8 fast path has two guaranteed valid LDS banks
+    // and an even number of full pages. Retain single-fragment scheduling
+    // for masked or incomplete groups and the large-weight fallback.
+    constexpr bool dual = lane_pages && Ring && !Masked && OverlapFragments &&
+                          PackedReduction && BufferScoreStore && decltype(fast_tag)::value;
     static_assert(!Pipeline || PageOffsets);
+    using Payload = float __attribute__((ext_vector_type(2)));
+    Payload buffered[Groups];
     float ahead_scale = 0.f;
     int id = physical_page(0);
 #pragma unroll
@@ -274,7 +293,7 @@ paged_mqa_verify_pair_pages(const unsigned char *q, const unsigned char *cache,
           paged_mqa_issue_page_fragment<0>(uniform_desc, destination);
           paged_mqa_issue_page_fragment<16>(uniform_desc, second);
           // Fragment 16 was issued after fragment 0; only 0 is consumed first.
-          if constexpr (OverlapFragments && !Masked)
+          if constexpr (OverlapFragments && !Masked && !dual)
             asm volatile("s_waitcnt vmcnt(1)" ::: "memory");
           else
             PAGED_MQA_FP8_WAIT_VMCNT_0();
@@ -314,37 +333,60 @@ paged_mqa_verify_pair_pages(const unsigned char *q, const unsigned char *cache,
           continue;
         }
       }
+      Payload lower_pair;
       float local[Rows][4];
+      f8x16_t pending[2];
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         f8x16_t kr[2] = {};
-        if (valid) {
-          paged_mqa_read_k_pair<0>(tile_lds + (Ring ? (i & 1) * 8192 : 0), kr);
-        }
-        PAGED_MQA_FP8_WAIT_LGKMCNT_0();
-        if constexpr (Ring) {
-          // The LDS read has retired. Refill that bank while the other bank is
-          // consumed.
-          if (i == 0)
-            paged_mqa_issue_page_fragment<32>(uniform_desc, destination);
-          if (i == 1)
-            paged_mqa_issue_page_fragment<48>(uniform_desc, second);
-          if (part + 1 < Groups && (!Masked || id >= 0) && i == 2)
-            paged_mqa_issue_page_fragment<0>(next_desc, destination);
-          if (part + 1 < Groups && (!Masked || id >= 0) && i == 3)
-            paged_mqa_issue_page_fragment<16>(next_desc, second);
-        } else if (i < 3 && valid) {
-          if constexpr (PageOffsets) {
-            if (i == 0)
-              paged_mqa_issue_page_fragment<16>(uniform_desc, destination);
-            if (i == 1)
-              paged_mqa_issue_page_fragment<32>(uniform_desc, destination);
-            if (i == 2)
-              paged_mqa_issue_page_fragment<48>(uniform_desc, destination);
+        if constexpr (dual) {
+          // Read both banks before refilling them. Each wave owns disjoint LDS.
+          if ((i & 1) == 0) {
+            paged_mqa_read_k_pair<0>(tile_lds, kr);
+            paged_mqa_read_k_pair<0>(tile_lds + 8192, pending);
+            // lgkmcnt(0) before either LDS bank can be overwritten.
+            // Express the wait to the scheduler as well as the hardware.
+            __builtin_amdgcn_sched_barrier(0);
+            __builtin_amdgcn_s_waitcnt(0xc07f);
+            __builtin_amdgcn_sched_barrier(0);
+            if (i == 0) {
+              paged_mqa_issue_pair<32>(uniform_desc, destination, second);
+            } else if (part + 1 < Groups) {
+              paged_mqa_issue_pair<0>(next_desc, destination, second);
+            }
           } else {
-            matrix_load_128x16_b8_t(
-                tile_lds,
-                make_mls_128x16_b8_srsrc(base + (i + 1) * MlsBytes, 128, 0));
+            kr[0] = pending[0];
+            kr[1] = pending[1];
+          }
+        } else {
+          if (valid) {
+            paged_mqa_read_k_pair<0>(tile_lds + (Ring ? (i & 1) * 8192 : 0), kr);
+          }
+          PAGED_MQA_FP8_WAIT_LGKMCNT_0();
+          if constexpr (Ring) {
+            // The LDS read has retired. Refill that bank while the other bank is
+            // consumed.
+            if (i == 0)
+              paged_mqa_issue_page_fragment<32>(uniform_desc, destination);
+            if (i == 1)
+              paged_mqa_issue_page_fragment<48>(uniform_desc, second);
+            if (part + 1 < Groups && (!Masked || id >= 0) && i == 2)
+              paged_mqa_issue_page_fragment<0>(next_desc, destination);
+            if (part + 1 < Groups && (!Masked || id >= 0) && i == 3)
+              paged_mqa_issue_page_fragment<16>(next_desc, second);
+          } else if (i < 3 && valid) {
+            if constexpr (PageOffsets) {
+              if (i == 0)
+                paged_mqa_issue_page_fragment<16>(uniform_desc, destination);
+              if (i == 1)
+                paged_mqa_issue_page_fragment<32>(uniform_desc, destination);
+              if (i == 2)
+                paged_mqa_issue_page_fragment<48>(uniform_desc, destination);
+            } else {
+              matrix_load_128x16_b8_t(
+                  tile_lds,
+                  make_mls_128x16_b8_srsrc(base + (i + 1) * MlsBytes, 128, 0));
+            }
           }
         }
         if constexpr (Pipeline && decltype(fast_tag)::value) {
@@ -366,30 +408,55 @@ paged_mqa_verify_pair_pages(const unsigned char *q, const unsigned char *cache,
                                            dot[r]);
             }
             F2 left[Rows], right[Rows];
+            if constexpr (lane_pages) {
+              // The accumulator is an independent input. This lets the
+              // first four FMAs share zero without copying it per result.
 #pragma unroll
-            for (int r = 0; r < Rows; ++r)
-              asm volatile("v_pk_mul_f32 %0,%1,%2 clamp"
-                           : "=v"(left[r])
-                           : "v"(dot[r].xy), "v"(down));
+              for (int r = 0; r < Rows; ++r)
+                asm("v_pk_mul_f32 %0,%1,%2 clamp"
+                    : "=v"(left[r]) : "v"(dot[r].xy), "v"(down));
 #pragma unroll
-            for (int r = 0; r < Rows; ++r)
-              asm volatile("v_pk_mul_f32 %0,%1,%2 clamp"
-                           : "=v"(right[r])
-                           : "v"(dot[r].zw), "v"(down));
+              for (int r = 0; r < Rows; ++r)
+                asm("v_pk_mul_f32 %0,%1,%2 clamp"
+                    : "=v"(right[r]) : "v"(dot[r].zw), "v"(down));
 #pragma unroll
-            for (int r = 0; r < Rows; ++r)
-              asm volatile("v_pk_fma_f32 %0,%1,%2,%0"
-                           : "+v"(lo[r])
-                           : "v"(left[r]), "v"(gate[r][h].xy));
+              for (int r = 0; r < Rows; ++r)
+                asm("v_pk_fma_f32 %0,%1,%2,%3"
+                    : "=v"(lo[r]) : "v"(left[r]), "v"(gate[r][h].xy), "v"(lo[r]));
 #pragma unroll
-            for (int r = 0; r < Rows; ++r)
-              asm volatile("v_pk_fma_f32 %0,%1,%2,%0"
-                           : "+v"(hi[r])
-                           : "v"(right[r]), "v"(gate[r][h].zw));
+              for (int r = 0; r < Rows; ++r)
+                asm("v_pk_fma_f32 %0,%1,%2,%3"
+                    : "=v"(hi[r]) : "v"(right[r]), "v"(gate[r][h].zw), "v"(hi[r]));
+            } else {
+#pragma unroll
+              for (int r = 0; r < Rows; ++r)
+                asm volatile("v_pk_mul_f32 %0,%1,%2 clamp"
+                             : "=v"(left[r])
+                             : "v"(dot[r].xy), "v"(down));
+#pragma unroll
+              for (int r = 0; r < Rows; ++r)
+                asm volatile("v_pk_mul_f32 %0,%1,%2 clamp"
+                             : "=v"(right[r])
+                             : "v"(dot[r].zw), "v"(down));
+#pragma unroll
+              for (int r = 0; r < Rows; ++r)
+                asm volatile("v_pk_fma_f32 %0,%1,%2,%0"
+                             : "+v"(lo[r])
+                             : "v"(left[r]), "v"(gate[r][h].xy));
+#pragma unroll
+              for (int r = 0; r < Rows; ++r)
+                asm volatile("v_pk_fma_f32 %0,%1,%2,%0"
+                             : "+v"(hi[r])
+                             : "v"(right[r]), "v"(gate[r][h].zw));
+            }
           }
 #pragma unroll
           for (int r = 0; r < Rows; ++r) {
-            if constexpr (OverlapFragments) {
+            if constexpr (lane_pages) {
+              F2 sum;
+              asm("v_pk_add_f32 %0,%1,%2" : "=v"(sum) : "v"(lo[r]), "v"(hi[r]));
+              asm("v_add_f32 %0,%1,%2" : "=v"(local[r][i]) : "v"(sum[0]), "v"(sum[1]));
+            } else if constexpr (OverlapFragments) {
               F2 sum;
               asm volatile("v_pk_add_f32 %0,%1,%2"
                            : "=v"(sum) : "v"(lo[r]), "v"(hi[r]));
@@ -447,8 +514,26 @@ paged_mqa_verify_pair_pages(const unsigned char *q, const unsigned char *cache,
             local[r][i] = sum;
           }
         }
+        if constexpr (dual) {
+          // Start the XOR16 exchange as soon as fragments 0 and 1 are ready.
+          if (i == 1) {
+            const bool odd = (lane & 16) != 0;
+            using F2 = Payload;
+            const F2 a = {local[0][0], local[1][0]};
+            const F2 b = {local[0][1], local[1][1]};
+            const F2 src = odd ? a : b;
+            F2 peer;
+#pragma unroll
+            for (int r = 0; r < Rows; ++r)
+              peer[r] = __int_as_float(__builtin_amdgcn_ds_swizzle(
+                  __float_as_int(src[r]), 0x401f));
+            asm("v_pk_add_f32 %0,%1,%2"
+                : "=v"(lower_pair) : "v"(odd ? b : a), "v"(peer));
+            __builtin_amdgcn_sched_barrier(0);
+          }
+        }
         if constexpr (Ring) {
-          if constexpr (OverlapFragments && !Masked) {
+          if constexpr (OverlapFragments && !Masked && !dual) {
             // Two banks alternate. The next read can begin with one newer MLS
             // outstanding. The last fragment has no younger load behind it.
             if (i == 2 && part + 1 == Groups)
@@ -486,7 +571,7 @@ paged_mqa_verify_pair_pages(const unsigned char *q, const unsigned char *cache,
 #pragma unroll
         for (int i = 0; i < 4; ++i)
           partial[i] = F2{local[0][i], local[1][i]};
-        const F2 lower = fold_pair(partial[0], partial[1]);
+        const F2 lower = dual ? lower_pair : fold_pair(partial[0], partial[1]);
         const F2 upper = fold_pair(partial[2], partial[3]);
         const F2 source = high ? lower : upper;
         F2 peer;
@@ -497,7 +582,23 @@ paged_mqa_verify_pair_pages(const unsigned char *q, const unsigned char *cache,
         F2 result = add_pair(high ? upper : lower, peer);
         const F2 scales = {scale, scale};
         asm("v_pk_mul_f32 %0,%0,%1" : "+v"(result) : "v"(scales));
-        if ((Full && !Masked) || key < width) {
+        // Hold the page group in registers so the intervening MLS waits
+        // do not have to drain a new pair of stores after each page.
+        if constexpr (dual) {
+          buffered[part] = result;
+          if (part == Groups - 1) {
+#pragma unroll
+            for (int n = 0; n < Groups; ++n) {
+              const int loc = key - (Groups - 1 - n) * Tile * stride;
+#pragma unroll
+              for (int r = 0; r < Rows; ++r) {
+                const auto& desc = r == 0 ? out_desc : second_desc;
+                asm volatile("buffer_store_dword %0,%1,%2,0 offen slc"
+                             :: "v"(buffered[n][r]), "v"(loc * int(sizeof(float))), "s"(desc) : "memory");
+              }
+            }
+          }
+        } else if ((Full && !Masked) || key < width) {
 #pragma unroll
           for (int r = 0; r < Rows; ++r)
             if constexpr (BufferScoreStore) {
