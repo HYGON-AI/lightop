@@ -4,6 +4,9 @@
 //delete when compile whl
 #include "fused_bmm_utils.h"
 #include "fused_bmm_config.h"
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <string_view>
 
 namespace at {
 namespace native {
@@ -379,7 +382,7 @@ __global__ void __launch_bounds__(1024) FUSED_BMM_B8_B16_PERCHANNEL_HIP_NT_DECOD
         float value = C_reg[0][min_tile_m * WARP_N/mfma_n + min_tile_n].scalar_array[reg_id] * a_scale * b_scale;
         int index = (warp_m_id * WARP_M + min_tile_m * mfma_m + (lane_id & 15 )) * BLOCK_SIZE_N + min_tile_n * mfma_n + warp_n_id * WARP_N 
             + reg_id * 4 + lane_id / 16 + (min_tile_m * mfma_m + warp_m_id * WARP_M + (lane_id % 16) )/2 * 2/*padding*/;
-        bhalf_t acc_scale_value = f32_to_bf16(value);
+        bhalf_t acc_scale_value = __builtin_bit_cast(bhalf_t, f32_to_bf16(value));
         // if (has_bias){
         //   bhalf_t bias_value = bias_ptr[min_tile_n * mfma_n + col_id + reg_id * 4];
         //   acc_scale_value = acc_scale_value + bias_value;
@@ -504,10 +507,7 @@ void launch_fused_bmm_decode(const GemmParams<T, V>& params) {
         );
     }
 
-    auto err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        printf("CUDA error in gemm1: %s\n", cudaGetErrorString(err));
-    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 // 模板抽象
@@ -522,11 +522,28 @@ torch::Tensor fused_bmm(torch::Tensor q_nope,                    // [b, n, p]
                         torch::Tensor a_scale,                   // [1, b, 1]
                         torch::Tensor b_scale,                   // [1, l, 1]
                         std::optional<torch::Tensor> bias,       // [b, l]
-                        at::ScalarType dtype,                   // fp8_e4m3fn or fp8_e5m2
+                        at::ScalarType dtype,                   // fp8_e4m3fn or bf16
                         bool transpose_bm,
                         bool transpose_bm_in,
                         int mode
   ) {
+    TORCH_CHECK(q_nope.is_cuda() && w_uv.device() == q_nope.device() &&
+                output.device() == q_nope.device() && a_scale.device() == q_nope.device() &&
+                b_scale.device() == q_nope.device() && (!bias || bias->device() == q_nope.device()),
+                "fused BMM tensors must be on the same GPU");
+    const bool fp8 = q_nope.scalar_type() == at::kFloat8_e4m3fn;
+    TORCH_CHECK((fp8 || q_nope.scalar_type() == at::kChar) &&
+                w_uv.scalar_type() == q_nope.scalar_type() && output.scalar_type() == dtype,
+                "fused BMM requires matching INT8 or FP8 E4M3 inputs and the requested output dtype");
+    const c10::cuda::CUDAGuard guard(q_nope.device());
+    const auto* props = at::cuda::getDeviceProperties(q_nope.get_device());
+    const std::string_view arch(props->gcnArchName);
+    const auto target = arch.substr(0, arch.find(':'));
+    const bool has_fp8 = target == "gfx938" || target == "gfx946";
+    TORCH_CHECK(!fp8 || has_fp8, "FP8 E4M3 fused BMM requires gfx938 or gfx946, got ", target);
+    TORCH_CHECK(has_fp8 || target == "gfx928" || target == "gfx936" || target == "gfx92a",
+                "No INT8 fused BMM implementation for ", target);
+
     int batch_size = q_nope.size(0); 
     int n_size = q_nope.size(1);
     const int p_size = w_uv.size(2);
