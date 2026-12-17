@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Architecture identity and numerical smoke tests for the explicit gfx946 build."""
 import runpy
+from importlib.metadata import distribution
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -9,22 +10,28 @@ import pytest
 import torch
 
 
-SOURCE = Path(__file__).resolve().parents[2] / "python" / "lightop"
+@pytest.fixture(scope="module")
+def lightop_dir():
+    source = Path(__file__).resolve().parents[2] / "python" / "lightop"
+    if source.is_dir():
+        return source
+    # PR CI checks out only test/. Locate the wheel without importing the native extension.
+    return Path(distribution("lightop").locate_file("lightop"))
 
 
 @pytest.mark.parametrize("cu", [48, 64, 72, 128])
-def test_gfx946_identity_and_geometry(monkeypatch, cu):
+def test_gfx946_identity_and_geometry(monkeypatch, lightop_dir, cu):
     props = SimpleNamespace(gcnArchName="gfx946:sramecc+:xnack-", multi_processor_count=cu)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
     monkeypatch.delenv("LMSLIM_USE_LIGHTOP", raising=False)
-    envs = runpy.run_path(str(SOURCE / "envs.py"))
+    envs = runpy.run_path(str(lightop_dir / "envs.py"))
     assert envs["LMSLIM_GPU_NAME"] == f"gfx946_{cu}cu"
     assert envs["LMSLIM_USE_LIGHTOP"] == 0
     monkeypatch.setenv("LMSLIM_USE_LIGHTOP", "1")
-    assert runpy.run_path(str(SOURCE / "envs.py"))["LMSLIM_USE_LIGHTOP"] == 1
+    assert runpy.run_path(str(lightop_dir / "envs.py"))["LMSLIM_USE_LIGHTOP"] == 1
 
-    config = runpy.run_path(str(SOURCE / "config_smooth_gemm.py"))["gemm_w8a8_smooth_config"]
+    config = runpy.run_path(str(lightop_dir / "config_smooth_gemm.py"))["gemm_w8a8_smooth_config"]
     monkeypatch.setenv("LIGHTOP_GPU_CUS", str(cu))
     monkeypatch.setenv("LIGHTOP_GPU_TARGET", "gfx946")
     geometry = config.get_w8a8_smooth_quant_config_dict()

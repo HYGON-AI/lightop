@@ -3,6 +3,8 @@
 """Check the real setup helpers without invoking setuptools or hipifying sources."""
 import ast
 import os
+import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import List, Optional
@@ -11,10 +13,28 @@ import pytest
 from packaging import version
 
 
+def _setup_source(setup):
+    if setup.is_file():
+        return setup.read_text(encoding="utf-8")
+
+    # A sparse test/ checkout may still have the build script in its local Git objects.
+    # Never fetch code or substitute a different revision for the one under test.
+    root = setup.parent
+    if (root / ".git").exists() and shutil.which("git"):
+        result = subprocess.run(
+            ["git", "cat-file", "blob", "HEAD:setup.py"], cwd=root,
+            env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
+            capture_output=True, encoding="utf-8",
+        )
+        if result.returncode == 0:
+            return result.stdout
+    pytest.skip("HIPCC build tests require setup.py, which is not part of the installed wheel")
+
+
 @pytest.fixture(scope="module")
 def build():
     setup = Path(__file__).resolve().parents[2] / "setup.py"
-    tree = ast.parse(setup.read_text())
+    tree = ast.parse(_setup_source(setup), filename=str(setup))
     names = {"_offload_arch_flags", "_write_ninja_file", "_is_cuda_file",
              "_join_rocm_home", "_get_pytorch_version_int"}
     tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef)
