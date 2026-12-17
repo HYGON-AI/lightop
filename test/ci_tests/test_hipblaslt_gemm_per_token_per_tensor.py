@@ -3,7 +3,7 @@
 
 """FP8 GEMM: FP32 per-token/scalar scaling and optional bias before BF16 cast.
 
-Run with HIP_VISIBLE_DEVICES=<gfx938> pytest -q test/ci_tests/test_hipblaslt_gemm_per_token_per_tensor.py.
+Run with pytest -q test/ci_tests/test_hipblaslt_gemm_per_token_per_tensor.py.
 The oracle retains the FP32 intermediate used by the existing Linear fallback.
 """
 
@@ -19,13 +19,18 @@ def test_public_binding_uses_native_gemm_family():
     assert hipblaslt_gemm_per_token_per_tensor is native
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def hcu():
-    if not torch.cuda.is_available():
+    if not torch.version.hip or not torch.cuda.is_available():
         pytest.skip("requires an HCU device")
-    if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx938"):
-        pytest.skip("requires gfx938")
-    return torch.device("cuda")
+    device = torch.device("cuda", torch.cuda.current_device())
+    try:
+        hipblaslt_gemm_per_token_per_tensor(*_inputs(device, 128, 128, 128, bias=False))
+    except RuntimeError as exc:
+        if "No FP8 per-token/per-tensor BLASLt algorithm" not in str(exc):
+            raise
+        pytest.skip("requires per-token/per-tensor E4M3FN GEMM support")
+    return device
 
 
 def _inputs(device, m=17, n=64, k=128, bias=True, scalar=True):

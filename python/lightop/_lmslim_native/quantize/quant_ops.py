@@ -434,10 +434,11 @@ def hipblaslt_gemm_per_token_per_tensor(
     bias: Optional[torch.Tensor] = None,
     out_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
-    """gfx938 E4M3 GEMM with per-token A/scalar W scales and a fused BF16 epilogue.
+    """E4M3 GEMM with per-token A/scalar W scales and a fused BF16 epilogue.
 
     A is contiguous [M,K], W is column-major [K,N], scales are FP32 [M,1]
     and scalar/[1], and optional BF16 bias is [N]. K/N must be divisible by 16.
+    Requires a hipBLASLt solution for the device and input configuration.
     Warm up each shape and bias mode before graph capture. The backend caches
     at most 16 plans per host thread and permits up to 32 MiB workspace per call.
     """
