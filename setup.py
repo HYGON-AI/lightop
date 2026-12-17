@@ -761,6 +761,7 @@ setup(
     include_package_data=False,
     package_data={
         'lightop': [
+            "attention/glm_xt_csa_chain.hip",
             "licenses/*",
             "lib/*",
             "librarygemmbiasf/*",

@@ -4,6 +4,7 @@
 """Attention APIs."""
 
 from .glm_xt_csa import glm_xt_csa_compress, glm_xt_csa_prefix_cache_
+from .glm_xt_csa_chain import CsaChainIndex, CsaChainQueries, try_glm_xt_csa_chain_
 from .glm_xt_topk import glm_xt_top1024
 from .glm_xt_mqa import glm_xt_mqa_prefill_logits
 from .glm_xt_kda import glm_xt_kda
@@ -109,6 +110,9 @@ from .rope import (
 __all__ = [
     "glm_xt_csa_compress",
     "glm_xt_csa_prefix_cache_",
+    "CsaChainIndex",
+    "CsaChainQueries",
+    "try_glm_xt_csa_chain_",
     "glm_xt_top1024",
     "glm_xt_mqa_prefill_logits",
     "glm_xt_kda",
