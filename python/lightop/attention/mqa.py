@@ -248,13 +248,24 @@ def dsv41_candidate_block_table(logits, seq_lens, page_table, page_size,
     )
 
 
-def dsv41_select_candidate_blocks(logits, seq_lens, topk_blocks, block_size=8):
+def dsv41_select_candidate_blocks(logits, seq_lens, topk_blocks, block_size=8, *,
+                                 return_mask=True):
     """Select logical blocks and expand their mask in one HCU kernel.
 
     Returns bool [B,W] and ascending int32 [B,topk_blocks] with -1 padding.
     Selected blocks expand all eight positions, clipped at W, not seq_lens.
     Inputs have the same FP32 aligned-row and int32 length contract as the
     candidate block-table operator; no physical page table is needed.
+
+    With return_mask=False the [B,W] mask is neither allocated nor written and
+    only the block ids are returned, which keeps the mask's B*W bytes off the
+    device for callers that consume the ids alone. That needs a native build
+    exposing the output_mask argument; see supports_mask_free.
+
+    An installed extension may predate the output_mask argument while this
+    Python module is newer (mixed wheel install). The default path therefore
+    falls back to the five-argument call on such a build, so return_mask=True
+    keeps working; only return_mask=False requires the rebuilt native.
     """
     from .. import op
     if not hasattr(op, "dsv41_select_candidate_blocks"):
@@ -262,14 +273,38 @@ def dsv41_select_candidate_blocks(logits, seq_lens, topk_blocks, block_size=8):
             "dsv41_select_candidate_blocks unavailable: rebuild or upgrade "
             "the LightOp native extension"
         )
-    out_mask = torch.empty(logits.shape, dtype=torch.bool, device=logits.device)
+    if not return_mask:
+        if not dsv41_select_candidate_blocks.supports_mask_free:
+            raise RuntimeError(
+                "dsv41_select_candidate_blocks(return_mask=False) requires a "
+                "rebuilt LightOp native extension"
+            )
+        out_block_ids = torch.empty(
+            (logits.shape[0], topk_blocks), dtype=torch.int32, device=logits.device
+        )
+        op.dsv41_select_candidate_blocks(
+            logits, seq_lens, block_size, None, out_block_ids, False
+        )
+        return out_block_ids
     out_block_ids = torch.empty(
         (logits.shape[0], topk_blocks), dtype=torch.int32, device=logits.device
     )
-    op.dsv41_select_candidate_blocks(
-        logits, seq_lens, block_size, out_mask, out_block_ids
-    )
+    out_mask = torch.empty(logits.shape, dtype=torch.bool, device=logits.device)
+    if dsv41_select_candidate_blocks.supports_mask_free:
+        op.dsv41_select_candidate_blocks(
+            logits, seq_lens, block_size, out_mask, out_block_ids, True
+        )
+    else:
+        # The old binding takes five arguments and always writes the mask.
+        op.dsv41_select_candidate_blocks(
+            logits, seq_lens, block_size, out_mask, out_block_ids
+        )
     return out_mask, out_block_ids
+
+
+dsv41_select_candidate_blocks.supports_mask_free = getattr(
+    op, "_dsv41_select_candidate_blocks_supports_mask_free", False
+)
 
 
 def adaptive_top256_logical_ids(scores, lengths, *, sort_indices=False):

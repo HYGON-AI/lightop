@@ -1921,9 +1921,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("logits"), py::arg("seq_lens"), py::arg("page_table"), py::arg("page_size"),
         py::arg("block_size"), py::arg("out_phys_blocks"), py::arg("out_valid_lens"));
   m.def("dsv41_select_candidate_blocks", &lightop::deep_gemm::dsv41_select_candidate_blocks,
-        "DSV4.1 candidate block selection and dense mask expansion",
+        "DSV4.1 candidate block selection and optional dense mask expansion",
         py::arg("logits"), py::arg("seq_lens"), py::arg("block_size"),
-        py::arg("out_mask"), py::arg("out_block_ids"));
+        py::arg("out_mask") = std::nullopt, py::arg("out_block_ids"),
+        py::arg("output_mask") = true);
+  m.attr("_dsv41_select_candidate_blocks_supports_mask_free") = true;
   m.def("gather_and_update_paged_history", &lightop::gather_and_update_paged_history,
         "Gather adjacent rows and update request and page history",
         py::arg("projected"), py::arg("gates"), py::arg("positions"), py::arg("slots"),
