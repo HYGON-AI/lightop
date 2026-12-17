@@ -8,7 +8,7 @@ import statistics
 
 import torch
 
-from lightop.attention import CsaChainIndex, CsaChainQueries, try_glm_xt_csa_chain_
+from lightop.attention import CsaChainIndex, CsaChainQueries, glm_xt_csa_chain_
 
 
 def workload(batch):
@@ -57,8 +57,7 @@ def workload(batch):
         )
 
         def run():
-            if op(*args, **opts) is False:
-                raise RuntimeError(f"Unsupported inputs for {op.__name__}")
+            op(*args, **opts)
 
         return run, (
             opts["cache"],
@@ -116,7 +115,7 @@ def main():
         "--reference", help="Optional module:callable with the same input contract"
     )
     ref = parser.parse_args().reference
-    ops = [("hip", try_glm_xt_csa_chain_)]
+    ops = [("hip", glm_xt_csa_chain_)]
     if ref:
         module, name = ref.split(":")
         ops.append(("ref", getattr(importlib.import_module(module), name)))

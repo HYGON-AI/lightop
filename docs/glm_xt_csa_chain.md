@@ -1,25 +1,33 @@
 # GLM-XT CSA decode on gfx938
 
-`lightop.attention.try_glm_xt_csa_chain_` launches a ratio-2 overlap compressor on
+`lightop.attention.glm_xt_csa_chain_` launches a ratio-2 overlap compressor on
 the current stream. It combines main compression, index compression, two optional
 input stashes, paged FP8 index K publication and local Q quantization. It leaves
 the existing prefill API unchanged. No framework environment variable is required.
 
 ```python
-from lightop.attention import CsaChainIndex, CsaChainQueries, try_glm_xt_csa_chain_
+from lightop.attention import CsaChainIndex, CsaChainQueries, glm_xt_csa_chain_
 
 queries = CsaChainQueries(q, head_weights, score_scale, q_fp8, votes)
 index = CsaChainIndex(z, index_ring, index_ape, index_weight, index_eps,
                       pages, index_stash, queries)
-launched = try_glm_xt_csa_chain_(
+glm_xt_csa_chain_(
     x, ring, ape, weight, eps, slots, prefix, loc,
     chain_len=t, cache=cache, raw_out=raw, index=index, stash=stash,
     key_scale=1.0, round_cache_to_input=True,
 )
 ```
 
-A return value of `False` requests caller fallback before any writes, for example
-on an unsupported device, dtype or layout. Build and launch errors propagate.
+The in-place operation returns `None`. Unsupported devices, dtypes or layouts
+raise `lightop.attention.UnsupportedCsaChainError` before any writes. A caller
+with a fallback can catch this specific exception. Build and launch errors
+propagate and must not trigger a retry.
+
+For a standalone capability check, `lightop.attention.supports_glm_xt_csa_chain`
+accepts the same arguments and returns a boolean without compiling or launching.
+The operation checks support internally, so calling it directly avoids checking
+twice on the hot path.
+
 This inference-only API has no backward pass. Use a gfx938 DTK toolchain with
 hipcc, Ninja and HIP PyTorch. Warm up each specialization before graph capture.
 The packaged HIP source is compiled lazily by PyTorch and cached by source,

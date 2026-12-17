@@ -123,7 +123,11 @@ def _scalar(x):
     )
 
 
-def try_glm_xt_csa_chain_(
+class UnsupportedCsaChainError(ValueError):
+    """The CSA chain cannot run on these inputs. No kernel has been launched."""
+
+
+def supports_glm_xt_csa_chain(
     x,
     ring,
     ape,
@@ -144,19 +148,9 @@ def try_glm_xt_csa_chain_(
     key_scale=1.0,
     round_cache_to_input=False,
 ) -> bool:
-    """Write two CSA branches, stashes, paged index K and quantized Q in place.
+    """Check the inference layout without compiling, launching or writing.
 
-    Return False without writing for an unsupported layout or device. Compilation
-    and launch errors propagate. Warm up each specialization before graph capture.
-
-    x is BF16 [B*T, 4*D], ring is BF16 [S, 3, 4*D], ape is FP32 [4,D]
-    (A0,A1,B0,B1), weight is FP32 [D]. The index branch uses the same layout
-    with width I. slots and prefix are [B], loc is [B*T]. See the CSA chain
-    documentation for page layout and the device-side index contract.
-
-    Callers guarantee nonnegative prefix positions, in-bounds positive slots
-    and loc//2, disjoint writes and reserved compressed row zero. Device index
-    values are not read by the host. This is an inference-only operation.
+    Device-side index bounds and disjoint destinations remain caller obligations.
     """
     if not (
         torch.version.hip
@@ -184,7 +178,6 @@ def try_glm_xt_csa_chain_(
     ):
         return False
     chain, raw, track, mask = chain_len, raw_out, track_slots, track_mask
-    mult = 1.0 / key_scale
     q, weights, scale, out, votes = index.queries
     dim, index_dim = weight.numel(), index.weight.numel()
     count, rows = x.size(0), weights.numel()
@@ -224,7 +217,7 @@ def try_glm_xt_csa_chain_(
             and (dest is None or check(dest, src.shape, bf, pitched=True))
         )
 
-    if not (
+    return (
         branch(x, ring, ape, weight, eps, stash, dim)
         and branch(
             index.source,
@@ -259,8 +252,75 @@ def try_glm_xt_csa_chain_(
         and index.pages.data_ptr() % 4 == 0
         and 2 * count + rows + dim // 64 < 2**31
         and page * (index_dim + 4) < 2**31
+    )
+
+
+def glm_xt_csa_chain_(
+    x,
+    ring,
+    ape,
+    weight,
+    eps,
+    slots,
+    prefix,
+    loc,
+    *,
+    chain_len,
+    cache,
+    raw_out,
+    index: CsaChainIndex,
+    write_ring=False,
+    track_slots=None,
+    track_mask=None,
+    stash=None,
+    key_scale=1.0,
+    round_cache_to_input=False,
+) -> None:
+    """Write two CSA branches, stashes, paged index K and quantized Q in place.
+
+    Raise UnsupportedCsaChainError before any write on unsupported inputs.
+    On success return None. Build and launch errors propagate. Warm up each
+    specialization before graph capture.
+
+    x is BF16 [B*T, 4*D], ring is BF16 [S, 3, 4*D], ape is FP32 [4,D]
+    (A0,A1,B0,B1), weight is FP32 [D]. The index branch uses the same layout
+    with width I. slots and prefix are [B], loc is [B*T]. See the CSA chain
+    documentation for page layout and the device-side index contract.
+
+    Callers guarantee nonnegative prefix positions, in-bounds positive slots
+    and loc//2, disjoint writes and reserved compressed row zero. Device index
+    values are not read by the host. This is an inference-only operation.
+    """
+    if not supports_glm_xt_csa_chain(
+        x,
+        ring,
+        ape,
+        weight,
+        eps,
+        slots,
+        prefix,
+        loc,
+        chain_len=chain_len,
+        cache=cache,
+        raw_out=raw_out,
+        index=index,
+        write_ring=write_ring,
+        track_slots=track_slots,
+        track_mask=track_mask,
+        stash=stash,
+        key_scale=key_scale,
+        round_cache_to_input=round_cache_to_input,
     ):
-        return False
+        raise UnsupportedCsaChainError(
+            "Expected a supported gfx938 CSA chain device, dtype, shape and alignment"
+        )
+
+    chain, raw, track, mask = chain_len, raw_out, track_slots, track_mask
+    q, weights, scale, out, votes = index.queries
+    dim, index_dim = weight.numel(), index.weight.numel()
+    page = index.pages.size(1) // (index_dim + 4)
+    rows = weights.numel()
+    mult = 1.0 / key_scale
     # The raw window can be a scratch slice of cache. The caller owns the
     # separation between those rows and compressed device-side locations.
     meta = slots, prefix, loc, track
@@ -299,4 +359,3 @@ def try_glm_xt_csa_chain_(
         )
     if status:
         raise RuntimeError(f"CSA chain launch failed ({status})")
-    return True

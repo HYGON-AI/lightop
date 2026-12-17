@@ -2,6 +2,7 @@
 """Bitwise checks with analytic CSA inputs and an independent CPU FP8 oracle."""
 
 import math
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -99,7 +100,13 @@ def test_chain_outputs_and_sentinels(api, t):
     cache = opts["cache"].cpu()
     pages = index.pages.cpu()
     states = [ring.cpu(), index.ring.cpu()]
-    assert api.try_glm_xt_csa_chain_(*args, **opts)
+    assert api.supports_glm_xt_csa_chain(*args, **opts)
+    with patch(
+        "lightop.attention.glm_xt_csa_chain.supports_glm_xt_csa_chain",
+        wraps=api.supports_glm_xt_csa_chain,
+    ) as check:
+        assert api.glm_xt_csa_chain_(*args, **opts) is None
+        check.assert_called_once()
     bytes_equal(opts["stash"], x)
     bytes_equal(index.stash, index.source)
 
@@ -149,6 +156,17 @@ def test_reject_before_writes(api):
         dict(stash=None),
         dict(key_scale=0.0),
     ):
-        assert not api.try_glm_xt_csa_chain_(*args, **{**opts, **override})
+        invalid = {**opts, **override}
+        assert not api.supports_glm_xt_csa_chain(*args, **invalid)
+        with pytest.raises(api.UnsupportedCsaChainError):
+            api.glm_xt_csa_chain_(*args, **invalid)
     bytes_equal(index.pages, pages)
     bytes_equal(opts["cache"], cache)
+
+
+def test_supports_does_not_launch(api):
+    args, opts = make_case(api, 4)
+    with patch("lightop.attention.glm_xt_csa_chain._module") as load:
+        assert api.supports_glm_xt_csa_chain(*args, **opts)
+        assert not api.supports_glm_xt_csa_chain(*args, **{**opts, "chain_len": 0})
+        load.assert_not_called()
