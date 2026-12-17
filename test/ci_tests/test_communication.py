@@ -24,12 +24,16 @@ def test_communication_exports():
     assert {
         "IpcPeerBuffer",
         "MoeInt8Combine",
+        "MoeInt8Exchange",
         "MultinodeAllGather",
         "VocabEmbeddingExchange",
     } <= set(comm.__all__)
     assert all("prefill" not in name.lower() for name in comm.__all__)
     assert callable(comm.VocabEmbeddingExchange.embed)
     assert callable(comm.MoeInt8Combine.combine)
+    assert callable(comm.MoeInt8Exchange.dispatch)
+    assert callable(comm.MoeInt8Exchange.combine)
+    assert callable(comm.MoeInt8Exchange.close)
     assert comm.IpcPeerBuffer.gather is comm.IpcPeerBuffer.all_gather
     assert comm.MultinodeAllGather.gather is comm.MultinodeAllGather.all_gather
     assert comm.PrefillPeerBuffer is comm.IpcPeerBuffer

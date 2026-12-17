@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import csv
+import json
 import random
 
 import pytest
@@ -716,6 +717,107 @@ def test_flat_int8_full_visible_graph(bs, layout, monkeypatch):
             ids = op.adaptive_top256_logical_ids(expected, end, True)[0]
             filtered = torch.where((ids >= 0) & keep[ids.clamp_min(0)], ids, -1).sort().values
             assert torch.equal(chosen[row], filtered)
+
+
+@pytest.mark.parametrize(
+    "batch,width,layout,queries,threads",
+    [
+        (5, 4096, "packed", 2, 256),  # partial final pair
+        (10, 4099, "separate", 2, 256),
+        (20, 4099, "packed", 5, 64),
+        (40, 4096, "separate", 5, 64),
+        (60, 4099, "packed", 5, 64),
+        (80, 4099, "packed", 5, 64),
+        (20, 4099, "odd_stride", 5, 256),
+        (20, 4099, "offset_q", 5, 256),
+        (20, 4095, "packed", 1, 256),
+        (15, 4099, "packed", 1, 256),
+    ],
+)
+def test_request_paged_index_shared_k(batch, width, layout, queries, threads, tmp_path):
+    """Check the selected grid and bitwise parity on each query's visible prefix."""
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires ROCm")
+    if torch.cuda.get_device_properties(0).warp_size != 64:
+        pytest.skip("requires wave64")
+    from lightop import op
+    from lightop.attention import request_paged_mqa_logits_int8
+
+    gen = torch.Generator(device="cuda").manual_seed(903 + batch)
+    int8 = {"device": "cuda", "dtype": torch.int8, "generator": gen}
+    slots = 509
+    cache = torch.empty((slots, 132), device="cuda", dtype=torch.int8)
+    keys, scales = cache[:, :128], cache[:, 128:].view(torch.float32)[:, 0]
+    if layout == "odd_stride":
+        keys = torch.empty((slots, 129), device="cuda", dtype=torch.int8)[:, :128]
+    elif layout == "separate":
+        keys, scales = keys.contiguous(), scales.contiguous()
+    keys.random_(-127, 128, generator=gen)
+    scales.uniform_(0.001, 0.03, generator=gen)
+    offset = int(layout == "offset_q")
+    q = torch.randint(-127, 128, (batch * 4096 + offset,), **int8)[offset:].view(batch, 32, 128)
+    weights = torch.randn((batch, 32), device="cuda", generator=gen)
+    dtype = torch.int64 if layout == "packed" else torch.int32
+    table = torch.randint(slots * 4, (3, width * 4 + 7), dtype=dtype, device="cuda", generator=gen)
+    table[:, 3::256] = -1
+    table[:, 7::256] = slots * 4
+    requests = torch.arange(batch, dtype=dtype, device="cuda") // 5 % 3
+    positions = torch.full_like(requests, width * 4 - 1)
+    valid = torch.ones_like(requests, dtype=torch.bool)
+    # Reuse only within the first row's visible prefix. Each group also has
+    # an unrelated request, an invalid row and an independently visible tail.
+    positions[::5] = 259
+    requests[2::5] = (requests[2::5] + 1) % 3
+    valid[3::5] = False
+    args = (q, keys, scales, weights, positions, requests, valid, table, width)
+    # A single query cannot reuse another row's key. Compare each visible
+    # prefix with that path, keeping the same strided cache and request table.
+    rows = []
+    for i in range(batch):
+        row = slice(i, i + 1)
+        rows.append(
+            request_paged_mqa_logits_int8(
+                q[row],
+                keys,
+                scales,
+                weights[row],
+                positions[row],
+                requests[row],
+                valid[row],
+                table,
+                width,
+            )
+        )
+    expected = torch.cat([scores for scores, _ in rows])
+    expected_lengths = torch.cat([lengths for _, lengths in rows])
+    request_paged_mqa_logits_int8(*args)
+    torch.cuda.synchronize()
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
+    ) as prof:
+        actual, lengths = request_paged_mqa_logits_int8(*args)
+        torch.cuda.synchronize()
+    trace = tmp_path / "dispatch.json"
+    prof.export_chrome_trace(str(trace))
+    kernels = [
+        e
+        for e in json.loads(trace.read_text())["traceEvents"]
+        if e.get("cat") == "kernel" and "request_paged_mqa_logits_int8_kernel" in e["name"]
+    ]
+    assert len(kernels) == 1
+    assert kernels[0]["args"]["grid"] == [
+        ceil_div(width, threads // 4),
+        ceil_div(batch, queries),
+        1,
+    ]
+    assert kernels[0]["args"]["block"] == [threads, 1, 1]
+    assert torch.equal(lengths, expected_lengths)
+    visible = torch.arange(width, device="cuda")[None, :] < lengths[:, None]
+    assert torch.equal(actual[visible].view(torch.int32), expected[visible].view(torch.int32))
+    if batch == 20:
+        actual_ids = op.adaptive_top256_logical_ids(actual, lengths, True)
+        expected_ids = op.adaptive_top256_logical_ids(expected, expected_lengths, True)
+        assert torch.equal(actual_ids, expected_ids)
 
 
 def test_native_request_paged_index_scale_and_last_row():

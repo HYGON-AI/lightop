@@ -58,7 +58,7 @@ class IpcPeerBuffer:
         if peer_sync and native_sync:
             self.flag_storage, self.flags = self._allocate(128, fine_grained=True)
         self.completed = torch.cuda.Event()
-        self.completed.record()
+        self.completed.record(torch.cuda.current_stream(self.device))
 
     def _allocate(self, size, *, fine_grained=False):
         storage = ctypes.c_void_p()
@@ -95,13 +95,40 @@ class IpcPeerBuffer:
         if code:
             raise RuntimeError(f"HIP IPC operation failed with HIP status {code}")
 
+    def close(self) -> None:
+        """Collectively unmap peers before releasing either local allocation.
+
+        Call after the last graph replay, before destroying the control group.
+        Never run a collective from a finalizer or while unwinding a failed rank.
+        """
+        if self.storage is None:
+            return
+        with torch.cuda.device(self.device):
+            torch.cuda.synchronize()
+            dist.barrier(group=self.control_group)
+            for table in (self.peers, self.flags):
+                if table is not None:
+                    for rank, address in enumerate(table.tolist()):
+                        if rank != self.rank:
+                            self._check(self.hip.hipIpcCloseMemHandle(ctypes.c_void_p(address)))
+            dist.barrier(group=self.control_group)
+            if self.flags is not None:
+                self._check(self.hip.hipFree(self.flag_storage))
+                self.flags = self.flag_storage = None
+            self._check(self.hip.hipFree(self.storage))
+            self.storage = self.local = self.peers = None
+
     def start(self) -> None:
-        self.completed.wait()
+        if self.storage is None:
+            raise RuntimeError("HIP IPC buffer is closed")
+        self.completed.wait(torch.cuda.current_stream(self.device))
 
     def finish(self) -> None:
-        self.completed.record()
+        self.completed.record(torch.cuda.current_stream(self.device))
 
     def barrier(self) -> None:
+        if self.storage is None:
+            raise RuntimeError("HIP IPC buffer is closed")
         # Publish the copy before peer reads and prevent the next collective
         # from reusing the same staging bytes until all peer reads have finished.
         if self.flags is None:

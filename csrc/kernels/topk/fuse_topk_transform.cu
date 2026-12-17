@@ -1232,6 +1232,56 @@ __global__ __launch_bounds__(1024) void paged_wide_candidate_topk(
 
 #endif
 
+#ifdef USE_ROCM
+template <bool PhysicalPages>
+void launch_fast_topk512_impl(
+    const at::Tensor& score, const int32_t* lengths_ptr,
+    const int32_t* row_starts_ptr,
+    const int32_t* pages_ptr, int64_t page_stride, int page_width, uint32_t page_bits,
+    const int32_t* offsets_ptr,
+    int32_t* raw_ptr, int32_t* mapped_ptr, hipStream_t stream) {
+  const int64_t rows = score.size(0);
+  const int width = static_cast<int>(score.size(1));
+  if (rows == 0) return;
+  auto cand_keys = at::empty({rows, fast_topk512_detail::kFastCandCap}, score.options().dtype(at::kInt));
+  auto cand_ids = at::empty({rows, fast_topk512_detail::kFastCandCap}, score.options().dtype(at::kInt));
+  auto meta = at::empty({3, rows}, score.options().dtype(at::kInt));
+  auto* ck_ptr = reinterpret_cast<uint32_t*>(cand_keys.data_ptr<int32_t>());
+  auto* ci_ptr = cand_ids.data_ptr<int32_t>();
+  auto* pv_ptr = reinterpret_cast<uint32_t*>(meta.data_ptr<int32_t>());
+  auto* gt_ptr = meta.data_ptr<int32_t>() + rows;
+  auto* eq_ptr = meta.data_ptr<int32_t>() + 2 * rows;
+
+  const int cus = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+  const int target_ctas = std::max(cus * 4, 256);
+  const int max_splits = static_cast<int>(
+      std::max<int64_t>(1, std::min<int64_t>(32, (static_cast<int64_t>(width) + 4095) / 4096)));
+  const int num_splits = std::min(max_splits, std::max(2, static_cast<int>((target_ctas + rows - 1) / rows)));
+
+  fast_topk512_proposal_kernel<PhysicalPages>
+      <<<static_cast<uint32_t>(rows), fast_topk512_detail::kFastProposalThreads, 0, stream>>>(
+          score.data_ptr<float>(), score.stride(0), width,
+          lengths_ptr, row_starts_ptr, page_width, page_bits,
+          pv_ptr, gt_ptr, eq_ptr);
+  fast_topk512_compact_kernel<PhysicalPages>
+      <<<dim3(static_cast<uint32_t>(num_splits), static_cast<uint32_t>(rows)),
+         fast_topk512_detail::kFastCompactThreads, 0, stream>>>(
+          score.data_ptr<float>(), score.stride(0), width,
+          lengths_ptr, row_starts_ptr, page_width, page_bits,
+          pv_ptr, ck_ptr, ci_ptr, gt_ptr, eq_ptr);
+  fast_topk512_finalize_kernel<PhysicalPages>
+      <<<static_cast<uint32_t>(rows), fast_topk512_detail::kFastFinalizeThreads, 0, stream>>>(
+          score.data_ptr<float>(), score.stride(0), width,
+          lengths_ptr, row_starts_ptr,
+          pages_ptr, page_stride, page_width, page_bits,
+          offsets_ptr,
+          pv_ptr, ck_ptr, ci_ptr, gt_ptr, eq_ptr,
+          raw_ptr, mapped_ptr);
+  const auto err = cudaGetLastError();
+  TORCH_CHECK(err == cudaSuccess, "Fast TopK512 failed: ", ::cudaGetErrorString(err));
+}
+#endif
+
 template <int K, bool PhysicalPages = false>
 void launch_adaptive_topk(
     const at::Tensor& score, const at::Tensor& lengths, at::Tensor& output,
@@ -1301,6 +1351,25 @@ void launch_adaptive_topk(
           nullptr, nullptr, key_ptr, ids.data_ptr<int32_t>(), counts.data_ptr<int32_t>());
       const auto error = cudaGetLastError();
       TORCH_CHECK(error == cudaSuccess, "Compact TopK failed: ", ::cudaGetErrorString(error));
+      return;
+    }
+  }
+  if constexpr (K == 512) {
+    // Keep short rows on the single-kernel implementation. The compact
+    // stage uses grid.y for the row and needs one physical page table per row.
+    if (cu == nullptr && score.size(1) >= 32768 &&
+        score.size(0) <= at::cuda::getCurrentDeviceProperties()->maxGridSize[1] &&
+        (!PhysicalPages || (pages != nullptr && pages->size(0) == score.size(0)))) {
+      launch_fast_topk512_impl<PhysicalPages>(
+          score, lengths.data_ptr<int32_t>(),
+          starts ? starts->data_ptr<int32_t>() : nullptr,
+          pages ? pages->data_ptr<int32_t>() : nullptr,
+          pages ? pages->stride(0) : 0,
+          pages ? static_cast<int>(pages->size(1)) : 0,
+          page_bits,
+          offsets ? offsets->data_ptr<int32_t>() : nullptr,
+          raw ? raw->data_ptr<int32_t>() : nullptr,
+          output.data_ptr<int32_t>(), stream);
       return;
     }
   }
