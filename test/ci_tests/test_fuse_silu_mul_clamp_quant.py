@@ -158,6 +158,13 @@ def test_product_rounding_ep_matches_torch(hidden, expect_m, use_smooth):
         )
         for capacity in capacities for hint in range(1, 34)
     ] + [
+        (64, 1024, 2048, hint, True, torch.bfloat16, 4, None)
+        for hint in (*range(1, 9), 64)
+    ] + [
+        (64, 1024, 2048, 0, True, torch.bfloat16, 0, 1),
+        (64, 1024, 2048, 9, True, torch.bfloat16, 0, 9),
+        (64, 1024, 2048, 4, False, torch.bfloat16, 0, 4),
+        (64, 512, 2048, 8, True, torch.bfloat16, 0, 8),
         (48, 2048, 2304, 26, True, torch.bfloat16, 0, 26),
         (16, 2048, 2304, 34, True, torch.bfloat16, 0, 34),
         (48, 2048, 2304, 0, True, torch.bfloat16, 0, 16),
@@ -179,28 +186,36 @@ def test_product_rounding_ep_matches_torch(hidden, expect_m, use_smooth):
     ],
 )
 def test_gfx936_ep_compact_rows_match_fallback(
-    experts, capacity, hidden, expect_m, round_silu, dtype, compact_waves,
-    fallback_grid_y, tmp_path,
+    experts,
+    capacity,
+    hidden,
+    expect_m,
+    round_silu,
+    dtype,
+    compact_waves,
+    fallback_grid_y,
+    tmp_path,
 ):
     if not torch.version.hip or not torch.cuda.is_available():
         pytest.skip("requires a ROCm device")
-    if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx936"):
-        pytest.skip("requires gfx936")
+    props = torch.cuda.get_device_properties(0)
+    if props.warp_size != 64:
+        pytest.skip("compact row reduction requires wave64")
 
     torch.manual_seed(1124)
-    x = torch.empty(
-        (experts, capacity, 2 * hidden), device="cuda", dtype=dtype
-    )
+    x = torch.empty((experts, capacity, 2 * hidden), device="cuda", dtype=dtype)
     counts = [0] * experts
     # Include empty experts, uneven rows, and a hot expert at the C256 edge.
     counts[1], counts[experts // 2], counts[-1] = (
-        1, min(capacity, max(17, expect_m * experts)), 33
+        1,
+        min(capacity, max(17, expect_m * experts)),
+        33,
     )
     if compact_waves and expect_m == (25 if experts in (12, 24, 48) else 33):
         counts[experts // 2] = capacity
-    if compact_waves == 2 and expect_m == 1:
+    if compact_waves in (2, 4) and expect_m == 1:
         # An underestimated hint must still process multiple tasks per block.
-        # This exercises wave_max reuse across iterations of the 480-CTA grid.
+        # This exercises wave_max reuse across iterations of the grid-stride loop.
         counts[experts // 2] = capacity
         assert sum(counts) > 480
     for expert, count in enumerate(counts):
@@ -208,49 +223,53 @@ def test_gfx936_ep_compact_rows_match_fallback(
             x[expert, :count].normal_().mul_(4)
     mask = torch.tensor(counts, device=x.device, dtype=torch.int32)
 
-    expected_q = torch.full(
-        (experts, capacity, hidden), 99, device=x.device, dtype=torch.int8
-    )
-    expected_scales = torch.full(
-        (experts, capacity, 1), -1.0, device=x.device, dtype=torch.float32
-    )
+    expected_q = torch.full((experts, capacity, hidden), 99, device=x.device, dtype=torch.int8)
+    expected_scales = torch.full((experts, capacity, 1), -1.0, device=x.device, dtype=torch.float32)
     q, scales = expected_q.clone(), expected_scales.clone()
-    # expect_m=0 selects the existing per-expert kernel on the same input.
+    # A zero hint forces the per-expert reference without changing valid rows.
     fuse_silu_mul_clamp_quant_ep(
-        x, 10.0, mask, 0, expected_q, expected_scales, round_silu=round_silu
+        x,
+        10.0,
+        mask,
+        0,
+        expected_q,
+        expected_scales,
+        round_silu=round_silu,
     )
     # Warm up outside profiling so only the dispatched operator is inspected.
-    fuse_silu_mul_clamp_quant_ep(
-        x, 10.0, mask, expect_m, q, scales, round_silu=round_silu
-    )
+    fuse_silu_mul_clamp_quant_ep(x, 10.0, mask, expect_m, q, scales, round_silu=round_silu)
     torch.cuda.synchronize()
     with torch.profiler.profile(
-        activities=[torch.profiler.ProfilerActivity.CPU,
-                    torch.profiler.ProfilerActivity.CUDA]
+        activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
     ) as prof:
-        fuse_silu_mul_clamp_quant_ep(
-            x, 10.0, mask, expect_m, q, scales, round_silu=round_silu
-        )
+        fuse_silu_mul_clamp_quant_ep(x, 10.0, mask, expect_m, q, scales, round_silu=round_silu)
         torch.cuda.synchronize()
     trace = tmp_path / "dispatch.json"
     prof.export_chrome_trace(str(trace))
-    kernels = [e for e in json.loads(trace.read_text())["traceEvents"]
-               if e.get("cat") == "kernel"]
+    kernels = [e for e in json.loads(trace.read_text())["traceEvents"] if e.get("cat") == "kernel"]
     assert len(kernels) == 1
     kernel = kernels[0]
-    if compact_waves:
-        assert f"swiglu_compact_rows<{compact_waves}>" in kernel["name"]
-        assert kernel["args"]["grid"] == [480, 1, 1]
-        assert kernel["args"]["block"] == (
-            [128, 1, 1] if compact_waves == 2 else [256, 1, 1]
-        )
+    if hidden != 2048 and not props.gcnArchName.startswith("gfx936"):
+        # The existing H2304 optimization is device-specific. Other devices
+        # still check the outputs of the generic per-expert kernel below.
+        assert "swiglu_clamp_quant_kernel<" in kernel["name"]
+    elif compact_waves:
+        assert f"swiglu_compact_rows<{compact_waves}, {hidden}>" in kernel["name"]
+        assert kernel["args"]["grid"] == [320 if compact_waves == 4 else 480, 1, 1]
+        assert kernel["args"]["block"] == ([128, 1, 1] if compact_waves == 2 else [256, 1, 1])
     else:
         assert "swiglu_clamp_quant_kernel<" in kernel["name"]
         assert kernel["args"]["grid"] == [experts, fallback_grid_y, 1]
     assert torch.equal(q, expected_q)
     assert torch.equal(scales, expected_scales)
 
-    if compact_waves == 2 and expect_m == 1:
+    if compact_waves == 4:
+        valid = torch.arange(capacity, device=x.device)[None, :] < mask[:, None]
+        _assert_quantized_close((q[valid], scales[valid]), _reference(x[valid], 10.0))
+        assert torch.all(q[~valid] == 99)
+        assert torch.all(scales[~valid] == -1.0)
+
+    if compact_waves in (2, 4) and expect_m == 1:
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             fuse_silu_mul_clamp_quant_ep(

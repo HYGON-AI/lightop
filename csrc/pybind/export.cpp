@@ -209,6 +209,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #include "../mqa_logits/sparse/paged_sparse_mqa_logits.h"
 #include "../moe_gemm/w4a4/packed_gemm.h"
 #include "../kernels/index_k_int8_dequant/index_k_int8_dequant.h"
+#include "../kernels/kvcache/dequantize_paged_kv_dedup.h"
 #include "../lmslimquant_native/bindings.h"
 #include "../lmslimquant_native/hipblaslt/blaslt_w8a8_gemm.hpp"
 #include "../lmslimquant_native/hipblaslt/blaslt_w8a8_gemm_v2.hpp"
@@ -2339,6 +2340,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
  m.def("dsv4_pack_cp_kv_out", &at::native::dsv4_pack_cp_kv_out);
  m.def("dsv4_commit_cp_kv_out", &at::native::dsv4_commit_cp_kv_out);
  m.def("dsv4_scatter_cp_kv_out", &at::native::dsv4_scatter_cp_kv_out);
+ m.def("dequantize_paged_kv_dedup_out", &at::native::dequantize_paged_kv_dedup_out,
+       "Dequantize each selected physical KV slot once and remap masked indices",
+       py::arg("pages"), py::arg("indices"), py::arg("owners"),
+       py::arg("out"), py::arg("compact"));
  m.def("dequantize_selected_attention_rows", &at::native::dequantize_selected_attention_rows,
        py::arg("buffer"), py::arg("positions"), py::arg("requests"), py::arg("prefixes"),
        py::arg("valid"), py::arg("floors"), py::arg("selection"), py::arg("table"),
@@ -2562,6 +2567,19 @@ m.def("mimo_v2_split_rope_vscale_kv_store", &at::native::mimo_v2_split_rope_vsca
   m.def("vocab_embedding_scatter", &lightop::communication::vocab_embedding_scatter,
         py::arg("ids"), py::arg("weight"), py::arg("peers"), py::arg("vocab_start"),
         py::arg("vocab_end"), py::arg("vocab_size"), py::arg("rank"), py::arg("waves"));
+  m.def("moe_int8_dispatch_workspace_bytes",
+        &lightop::communication::moe_int8_dispatch_workspace_bytes);
+  m.def("moe_int8_dispatch", &lightop::communication::moe_int8_dispatch,
+        py::arg("peers"), py::arg("address"), py::arg("rank"), py::arg("x"), py::arg("ids"),
+        py::arg("y"), py::arg("scales"), py::arg("counts"), py::arg("src"), py::arg("ranges"),
+        py::arg("weights"), py::arg("meta"), py::arg("meta_bytes"),
+        py::arg("workspace_bytes"), py::arg("wave_prefix") = false);
+  m.def("moe_int8_combine_compact", &lightop::communication::moe_int8_combine_compact,
+        py::arg("peer_meta"), py::arg("peer_data"), py::arg("peer_epoch"), py::arg("meta"),
+        py::arg("data"), py::arg("epoch"), py::arg("down"), py::arg("src"), py::arg("ranges"),
+        py::arg("ids"), py::arg("weights"), py::arg("out"), py::arg("rank"), py::arg("capacity"),
+        py::arg("meta_bytes"), py::arg("data_bytes"), py::arg("epoch_bytes"),
+        py::arg("published") = false);
   m.def("moe_int8_combine_send", &lightop::communication::moe_int8_combine_send,
         py::arg("peers"), py::arg("inverse"), py::arg("weights"), py::arg("down"),
         py::arg("cap"), py::arg("hidden"), py::arg("rank"), py::arg("topk"),
