@@ -12,12 +12,28 @@
 namespace lightop::communication::moe_ipc {
 
 constexpr int kRanks = 8;
-constexpr int kExperts = 512;
-constexpr int kLocalExperts = kExperts / kRanks;
-constexpr int kHidden = 4096;
 constexpr int kTopK = 6;
-constexpr int kCapacity = 128;
+constexpr int kCapacity = 192;
 constexpr int kWave = 64;
+
+// Routing masks, row strides and the IPC allocation must agree on every rank.
+template <int Width, int LocalExperts>
+struct ExchangeShape {
+    static constexpr int hidden = Width;
+    static constexpr int local_experts = LocalExperts;
+    static constexpr int experts = kRanks * LocalExperts;
+    static_assert(Width % 1024 == 0);
+};
+
+using Exchange4096 = ExchangeShape<4096, 64>;
+using Exchange5120 = ExchangeShape<5120, 48>;
+
+template <typename Fn>
+inline decltype(auto) with_exchange_shape(int64_t hidden, Fn fn) {
+    if (hidden == Exchange4096::hidden) return fn(Exchange4096{});
+    TORCH_CHECK(hidden == Exchange5120::hidden, "Expected EP8 exchange width 4096 or 5120");
+    return fn(Exchange5120{});
+}
 
 // Physical expert and original FP32 weight in slot order. One trailing record
 // carries the source rank's row count, including when that rank has no tokens.

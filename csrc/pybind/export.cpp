@@ -2542,7 +2542,8 @@ m.def("mimo_v2_split_rope_vscale_kv_store", &at::native::mimo_v2_split_rope_vsca
         py::arg("ids"), py::arg("weight"), py::arg("peers"), py::arg("vocab_start"),
         py::arg("vocab_end"), py::arg("vocab_size"), py::arg("rank"), py::arg("waves"));
   m.def("moe_int8_dispatch_workspace_bytes",
-        &lightop::communication::moe_int8_dispatch_workspace_bytes);
+        &lightop::communication::moe_int8_dispatch_workspace_bytes,
+        py::arg("hidden_size") = 4096);
   m.def("moe_int8_dispatch", &lightop::communication::moe_int8_dispatch,
         py::arg("peers"), py::arg("address"), py::arg("rank"), py::arg("x"), py::arg("ids"),
         py::arg("y"), py::arg("scales"), py::arg("counts"), py::arg("src"), py::arg("ranges"),
