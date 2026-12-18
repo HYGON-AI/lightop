@@ -47,7 +47,8 @@ def prepare_fuse_mhc_weight(fn):
 def fuse_mhc(x, residual, pre, post, comb, fn, mix_scales, mix_bases, rmsnorm_weight,
              *, num_sinkhorn_iters=20, hc_norm_eps=1e-6,
              hc_pre_eps=1e-6, hc_post_scale=2.0, sinkhorn_eps=1e-6,
-             rmsnorm_eps=1e-6, rmsnorm_scale=1.0, combine_fma=False):
+             rmsnorm_eps=1e-6, rmsnorm_scale=1.0, combine_fma=False,
+             return_int8=False):
     """Four-route shifted mHC on wave64 devices, H=4096 or 5120.
 
     x[T,H], residual[T,4,H] and rmsnorm_weight[H] are BF16. pre/post
@@ -58,6 +59,8 @@ def fuse_mhc(x, residual, pre, post, comb, fn, mix_scales, mix_bases, rmsnorm_we
     The default uses DeepGEMM's separate multiply and add.
     mix_scales[3] and mix_bases[24] are FP32. Returns updated residual,
     normalized hidden, next pre, next post and next comb, in that order.
+    For H=5120, T<=128, return_int8=True appends the symmetric INT8
+    representation of the BF16 normalized hidden and FP32 scales [T,1].
     Use prepare_fuse_mhc_weight once for a fixed weight to enable coalesced
     MMAC loads. Inputs must be contiguous and vector-aligned.
     """
@@ -71,10 +74,13 @@ def fuse_mhc(x, residual, pre, post, comb, fn, mix_scales, mix_bases, rmsnorm_we
     lookup = getattr(tuning, "bf16_mhc_solution", None)
     if lookup is not None and x.ndim == 2:
         solution = lookup(x.size(0), 4 * x.size(1), x.device)
-    return tuple(native.fuse_mhc(x, residual, pre, post, comb, fn, mix_scales,
-                                 mix_bases, rmsnorm_weight,
-                                 num_sinkhorn_iters, hc_norm_eps, hc_pre_eps,
-                                 hc_post_scale, sinkhorn_eps, rmsnorm_eps, rmsnorm_scale, solution, combine_fma))
+    args = (x, residual, pre, post, comb, fn, mix_scales, mix_bases,
+            rmsnorm_weight, num_sinkhorn_iters, hc_norm_eps, hc_pre_eps,
+            hc_post_scale, sinkhorn_eps, rmsnorm_eps, rmsnorm_scale,
+            solution, combine_fma)
+    if return_int8:
+        return tuple(native.fuse_mhc(*args, return_int8=True))
+    return tuple(native.fuse_mhc(*args))
 
 
 __all__.extend(("fuse_mhc", "prepare_fuse_mhc_weight"))

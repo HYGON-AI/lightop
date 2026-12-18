@@ -2415,7 +2415,7 @@ m.def("main_kv_loc_to_compact", &at::native::main_kv_loc_to_compact, py::arg("lo
         py::arg("hc_norm_eps") = 1e-6, py::arg("hc_pre_eps") = 1e-6,
         py::arg("hc_post_scale") = 2.0, py::arg("sinkhorn_eps") = 1e-6,
         py::arg("rmsnorm_eps") = 1e-6, py::arg("rmsnorm_scale") = 1.0, py::arg("solution") = -1,
-        py::arg("combine_fma") = false);
+        py::arg("combine_fma") = false, py::arg("return_int8") = false);
  m.def("supports_mhc_repeat_cp_sglang", &at::native::supports_mhc_repeat_cp_sglang,
        "Metadata-only SGLang mHC repeat+CP preflight",
        py::arg("hidden_states"), py::arg("hc_mult"), py::arg("cp_size"), py::arg("cp_rank"));

@@ -264,3 +264,28 @@ def test_packed_projection_fallback(fuse, rows, hidden, iters, prepare):
     if prepare:
         args[5] = prepare_fuse_mhc_weight(args[5])
     assert_close_outputs(fuse(*args, num_sinkhorn_iters=iters), expected)
+
+
+@pytest.mark.parametrize("rows", sorted({6 * bs for bs in range(1, 17)} | {0, 1, 40, 41, 128}))
+@pytest.mark.parametrize("combine_fma", [False, True])
+def test_quantized_boundary(fuse, rows, combine_fma):
+    from lightop.attention import prepare_fuse_mhc_weight
+    from lightop.quant import per_token_quant_int8
+
+    args = list(inputs(rows, 5120))
+    args[5] = prepare_fuse_mhc_weight(args[5])
+    if rows:
+        args[0][0].zero_()
+        args[1][0].zero_()
+        # Make the tail beyond the first 4096 elements dominate the scale.
+        args[-1][-1] = 1024
+    before = fuse(*args, combine_fma=combine_fma)
+    after = fuse(*args, combine_fma=combine_fma, return_int8=True)
+    _assert_bitwise_same(after[:5], before)
+    q, scale = after[5:]
+    assert q.shape == (rows, 5120) and q.dtype == torch.int8
+    assert scale.shape == (rows, 1) and scale.dtype == torch.float32
+    if rows:
+        ref_q, ref_scale = per_token_quant_int8(before[1])
+        assert torch.equal(q, ref_q)
+        assert torch.equal(scale.view(torch.int32), ref_scale.view(torch.int32))
