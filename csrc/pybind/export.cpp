@@ -658,6 +658,8 @@ void fuse_silu_mul_clamp_quant_ep(torch::Tensor& input, torch::Tensor& output, t
 void fuse_silu_mul_quant_ep(torch::Tensor& input, torch::Tensor& output, torch::Tensor& scales, torch::optional<torch::Tensor> &tokens_per_expert, torch::optional<torch::Tensor> &num_local_tokens_tensor,int topK,int expert_m);
 void fuse_situ_mul_quant_contiguous(torch::Tensor& input, torch::Tensor& out, torch::Tensor& scales, double situ_beta, double situ_linear_beta);
 void fuse_situ_mul_quant_ep(torch::Tensor& input, torch::Tensor& out, torch::Tensor& scales, torch::Tensor& masked_m, double situ_beta, double situ_linear_beta, int64_t expect_m);
+void fuse_situ_mul_fp8_quant(torch::Tensor& input, torch::Tensor& output, torch::Tensor& scales, int64_t fp8type, double situ_beta, double situ_linear_beta, double limit);
+void fuse_situ_mul_fp8_quant_ep(torch::Tensor& input, torch::Tensor& output, torch::Tensor& scales, int64_t fp8type, torch::Tensor& masked_m, double situ_beta, double situ_linear_beta, double limit, int64_t expect_m);
 void fuse_silu_mul_fp8_quant(torch::Tensor& input, torch::Tensor& output, torch::Tensor& scales, const int fp8type, torch::optional<torch::Tensor> &num_local_tokens_tensor, int topK, int expert_m, torch::optional<torch::Tensor> &expert_ids, float limit = -1.0f, bool per_token_scale = false);
 void swiglu_oai_fp8_quant_masked(const torch::Tensor&, torch::Tensor&, torch::Tensor&, const torch::Tensor&, double, double, int64_t, int64_t);
 void swiglu_oai_fp8_quant_masked_flat(const torch::Tensor&, torch::Tensor&, torch::Tensor&, const torch::Tensor&, double, double, int64_t, int64_t);
@@ -1741,6 +1743,30 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("fuse_silu_mul_quant_ep",&at::native::fuse_silu_mul_quant_ep,"fuse_silu_mul_quant_ep");
   m.def("fuse_situ_mul_quant_contiguous",&at::native::fuse_situ_mul_quant_contiguous,"fuse_situ_mul_quant_contiguous (kimi k3 softcap-glu + per-token int8 quant, contiguous)");
   m.def("fuse_situ_mul_quant_ep",(void (*)(torch::Tensor&, torch::Tensor&, torch::Tensor&, torch::Tensor&, double, double, int64_t))&at::native::fuse_situ_mul_quant_ep,"fuse_situ_mul_quant_ep (kimi k3 softcap-glu + per-token int8 quant, ep-masked; expect_m grid clamp)",py::arg("input"), py::arg("output"), py::arg("scales"), py::arg("masked_m"),py::arg("situ_beta"), py::arg("situ_linear_beta"),py::arg("expect_m") = -1);
+  m.def(
+      "fuse_situ_mul_fp8_quant",
+      &at::native::fuse_situ_mul_fp8_quant,
+      "fuse_situ_mul_fp8_quant (kimi k3 softcap-glu + per-token fp8 quant, contiguous)",
+      py::arg("input"),
+      py::arg("output"),
+      py::arg("scales"),
+      py::arg("fp8type"),
+      py::arg("situ_beta"),
+      py::arg("situ_linear_beta"),
+      py::arg("limit") = -1.0);
+  m.def(
+      "fuse_situ_mul_fp8_quant_ep",
+      &at::native::fuse_situ_mul_fp8_quant_ep,
+      "fuse_situ_mul_fp8_quant_ep (kimi k3 softcap-glu + per-token fp8 quant, ep-masked; masked_m valid rows only)",
+      py::arg("input"),
+      py::arg("output"),
+      py::arg("scales"),
+      py::arg("fp8type"),
+      py::arg("masked_m"),
+      py::arg("situ_beta"),
+      py::arg("situ_linear_beta"),
+      py::arg("limit") = -1.0,
+      py::arg("expect_m") = -1);
   m.def(
       "fuse_silu_mul_fp8_quant",
       &at::native::fuse_silu_mul_fp8_quant,
