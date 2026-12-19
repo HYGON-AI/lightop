@@ -1697,6 +1697,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Strided BF16 KV RMSNorm and final 64-column complex rotary embedding",
         py::arg("kv"), py::arg("weight"), py::arg("freqs"), py::arg("positions"),
         py::arg("epsilon"));
+  // The gfx938 BF16 path matches separate RMSNorm before INT8 quantization.
+  m.attr("rms_quant_preserves_bf16_payload") = true;
   m.def(
       "rms_norm_dynamic_per_token_quant_sglang",
       &at::native::rms_norm_dynamic_per_token_quant_sglang,
