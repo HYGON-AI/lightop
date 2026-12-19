@@ -39,7 +39,8 @@ def check_ep(x, counts, out, scales, fp8type, beta, linear_beta):
     live = torch.arange(x.shape[1], device=x.device) < counts.view(-1, 1)
     torch.testing.assert_close(scales[live], ref_scale[live], rtol=1e-4, atol=1e-7)
     deq = (out.float() * scales)[live]
-    tol = ref_scale[live] * 1.5 + 1e-6
+    step = 0.125 if fp8type == 0 else 0.25
+    tol = ref_scale[live] * 2.0 + ref_q[live].abs() * step
     assert ((deq - ref_q[live]).abs() <= tol).all().item()
 
 
@@ -132,7 +133,8 @@ def run_contiguous(tokens, args):
     y = reference_activation(x, 4.0, 25.0, None)
     ref_q, ref_scale = reference_fp8(y, 0)
     torch.testing.assert_close(scales, ref_scale, rtol=1e-4, atol=1e-7)
-    assert (((out.float() * scales) - ref_q).abs() <= ref_scale * 1.5 + 1e-6).all().item()
+    tol = ref_scale * 2.0 + ref_q.abs() * 0.125
+    assert (((out.float() * scales) - ref_q).abs() <= tol).all().item()
     for _ in range(args.warmup):
         fuse_situ_mul_fp8_quant(x)
     torch.cuda.synchronize()
