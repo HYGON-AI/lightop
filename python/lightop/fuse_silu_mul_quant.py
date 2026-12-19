@@ -106,6 +106,8 @@ def fuse_silu_mul_clamp_quant(
     smooth_scale: Optional[torch.Tensor] = None,
     num_local_tokens_tensor: Optional[torch.Tensor] = None,
     round_silu: bool = True,
+    *,
+    prefill_fast: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused clamp + SiLU/GELU + mul + per-token INT8 quant.
 
@@ -116,10 +118,18 @@ def fuse_silu_mul_clamp_quant(
     dtype before dynamic quantization. With round_silu=False, keep SiLU in
     FP32 through multiplication and round the product once to the input dtype.
 
-    When ``mask_m`` is provided or ``expect_m != -1``, ``input`` uses the EP
-    layout ``[experts, tokens, 2 * hidden]`` and ``mask_m[e]`` gives the valid
-    token count for expert ``e``. ``expect_m`` controls the number of launched
-    blocks per expert.
+    For 2D input, ``num_local_tokens_tensor`` gives the valid row count on
+    device. With this count, a positive ``expect_m`` caps the grid size.
+    Set ``prefill_fast=True`` to opt into the gfx938 W4A8 prefill kernel for
+    aligned BF16 input of shape ``[tokens, 4608]``, a single device count,
+    limit 10, and default SiLU and grid options. This kernel treats NaN
+    products as zero before computing the row scale. Warm up before graph
+    capture to use the lookup table. Other inputs keep the regular dispatch.
+
+    With ``mask_m``, input uses the EP layout ``[experts, tokens, 2 * hidden]``.
+    ``mask_m[e]`` gives the valid token count for expert ``e`` and ``expect_m``
+    controls the number of blocks per expert. The 2D prefill flag does not
+    change EP dispatch.
     """
     if mask_m is not None or (expect_m != -1 and num_local_tokens_tensor is None):
         # EP path; num_local_tokens_tensor instead selects the 2D path,
@@ -162,6 +172,18 @@ def fuse_silu_mul_clamp_quant(
         scales = torch.empty(
             (*leading_shape, 1), dtype=torch.float32, device=input.device
         )
+    if (
+        prefill_fast
+        and num_local_tokens_tensor is not None
+        and expect_m == -1
+        and round_silu
+        and not use_gelu
+        and smooth_scale is None
+    ):
+        op._fuse_silu_mul_clamp_quant_prefill(
+            input, output, scales, float(limit), num_local_tokens_tensor
+        )
+        return output, scales
     _run_clamp_quant(
         op.fuse_silu_mul_clamp_quant,
         (

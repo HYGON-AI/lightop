@@ -383,26 +383,111 @@ __global__ void swiglu_clamp_quant_scalar_kernel(
 }
 
 #ifdef USE_ROCM
-// Each table is immutable after initialization. Clamp SiLU inputs at lookup
-// time so streams using different limits can share the same 128 KiB table.
+// Each table is immutable after initialization. The gfx938 prefill table
+// includes the gate clamp, so it must not alias the general SiLU table.
+enum class ActivationTable { Gelu, Silu, SiluClamp10 };
+constexpr float kPrefillSiluLimit = 10.0f;
 __device__ uint16_t gelu_bf16_table_bits[65536];
 __device__ uint16_t silu_bf16_table_bits[65536];
+__device__ uint16_t silu_clamp10_bf16_table_bits[65536];
 
-template <bool UseGelu>
+__device__ __forceinline__ c10::BFloat16 prefill_clamped_silu(c10::BFloat16 value) {
+  // An ordered comparison preserves NaN. fminf(NaN, limit) would replace it.
+  const float gate = static_cast<float>(value);
+  const float x = gate > kPrefillSiluLimit ? kPrefillSiluLimit : gate;
+  constexpr float kLog2E = 1.44269504088896340736f;
+  return static_cast<c10::BFloat16>(
+      x / (1.0f + __builtin_amdgcn_exp2f(-x * kLog2E)));
+}
+
+template <ActivationTable Table>
 __global__ void initialize_activation_bf16_table() {
   const uint32_t bits = blockIdx.x * blockDim.x + threadIdx.x;
   c10::BFloat16 value;
   value.x = bits;
-  if constexpr (UseGelu) {
+  if constexpr (Table == ActivationTable::Gelu) {
     const float x = static_cast<float>(value);
     constexpr float kAlpha = M_SQRT1_2;
     const c10::BFloat16 activated = static_cast<c10::BFloat16>(
         x * 0.5f * (1.0f + std::erf(x * kAlpha)));
     gelu_bf16_table_bits[bits] = activated.x;
+  } else if constexpr (Table == ActivationTable::SiluClamp10) {
+    silu_clamp10_bf16_table_bits[bits] = prefill_clamped_silu(value).x;
   } else {
     silu_bf16_table_bits[bits] =
         swiglu_clamp_value<c10::BFloat16, false, true>(
             value, c10::BFloat16(1.0f), INFINITY).x;
+  }
+}
+
+// One wave owns a 2304-element row. Keep the BF16 products local until
+// lane zero has computed the quantization multiplier for the entire row.
+template <bool UseTable>
+__global__ void swiglu_clamp_quant_gfx938_kernel(
+    const c10::BFloat16* __restrict__ input, int8_t* __restrict__ output,
+    float* __restrict__ scales, const int32_t* __restrict__ valid_rows,
+    int capacity) {
+  using BF16 = c10::BFloat16;
+  constexpr int kHidden = 2304;
+  constexpr int kWave = 64;
+  constexpr int kVec = 4;
+  constexpr int kStep = kWave * kVec;
+  constexpr int kTiles = kHidden / kStep;
+  using InputVec = at::native::memory::aligned_vector<BF16, kVec>;
+  using OutputVec = at::native::memory::aligned_vector<int8_t, kVec>;
+  const int lane = threadIdx.x % kWave;
+  const int waves = blockDim.x / kWave;
+  const int rows = ::min(*valid_rows, capacity);
+  if (rows <= 0) return;
+  for (unsigned row = blockIdx.x * waves + threadIdx.x / kWave;
+       row < static_cast<unsigned>(rows); row += gridDim.x * waves) {
+    const int64_t offset = static_cast<int64_t>(row) * kHidden;
+    BF16 values[kTiles][kVec];
+    float maximum = 0.0f;
+#pragma unroll
+    for (int t = 0; t < kTiles; ++t) {
+      const auto* ptr = input + 2 * offset + t * kStep + lane * kVec;
+      const auto gate = *reinterpret_cast<const InputVec*>(ptr);
+      const auto up = *reinterpret_cast<const InputVec*>(ptr + kHidden);
+#pragma unroll
+      for (int i = 0; i < kVec; ++i) {
+        BF16 act;
+        if constexpr (UseTable) {
+          act.x = silu_clamp10_bf16_table_bits[gate.val[i].x];
+        } else {
+          act = prefill_clamped_silu(gate.val[i]);
+        }
+        const float u = static_cast<float>(up.val[i]);
+        const float clamped = u < -kPrefillSiluLimit ? -kPrefillSiluLimit
+                              : u > kPrefillSiluLimit ? kPrefillSiluLimit : u;
+        const float product = static_cast<float>(act) * clamped;
+        // Ignore NaNs in the reduction and define their INT8 result as zero.
+        const BF16 v = static_cast<BF16>(product == product ? product : 0.0f);
+        values[t][i] = v;
+        maximum = fmaxf(maximum, fabsf(static_cast<float>(v)));
+      }
+    }
+#pragma unroll
+    for (int delta = kWave / 2; delta; delta /= 2) {
+      maximum = fmaxf(maximum, __shfl_xor(maximum, delta, kWave));
+    }
+    float inverse = 0.0f;
+    if (lane == 0) {
+      maximum = fmaxf(maximum, 1.0e-10f);
+      scales[row] = maximum / 127.0f;
+      inverse = 127.0f / maximum;
+    }
+    inverse = __shfl(inverse, 0, kWave);
+#pragma unroll
+    for (int t = 0; t < kTiles; ++t) {
+      OutputVec q;
+#pragma unroll
+      for (int i = 0; i < kVec; ++i) {
+        q.val[i] = swiglu_clamp_float_to_int8_rn(
+            static_cast<float>(values[t][i]) * inverse);
+      }
+      *reinterpret_cast<OutputVec*>(output + offset + t * kStep + lane * kVec) = q;
+    }
   }
 }
 
@@ -531,8 +616,8 @@ __global__ void gelu_clamp_quant_large_m_lut_kernel(
 }
 
 // Initialization stays asynchronous. The event orders first use on other streams;
-// a first call during capture falls back to the original kernel without allocating.
-template <bool UseGelu>
+// a first call during capture must not allocate or publish a table.
+template <ActivationTable Table>
 static bool prepare_activation_bf16_table(cudaStream_t stream) {
   static std::mutex mutex;
   static std::unordered_map<int, cudaEvent_t> ready_events;
@@ -546,7 +631,7 @@ static bool prepare_activation_bf16_table(cudaStream_t stream) {
     if (capture != cudaStreamCaptureStatusNone) {
       return false;
     }
-    initialize_activation_bf16_table<UseGelu><<<256, 256, 0, stream>>>();
+    initialize_activation_bf16_table<Table><<<256, 256, 0, stream>>>();
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     cudaEvent_t ready;
     C10_CUDA_CHECK(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
@@ -572,7 +657,8 @@ void launch_swiglu_clamp_quant(
     cudaStream_t stream) {
 #ifdef USE_ROCM
   if constexpr (std::is_same_v<scalar_t, c10::BFloat16> && ep && use_gelu) {
-    if (d == 1024 && tokens_per_expert >= 8192 && prepare_activation_bf16_table<true>(stream)) {
+    if (d == 1024 && tokens_per_expert >= 8192 &&
+        prepare_activation_bf16_table<ActivationTable::Gelu>(stream)) {
       constexpr int kWaves = 4;
       const int64_t rows = std::min<int64_t>(tokens_per_expert, 16384);
       const dim3 large_grid(grid.x, static_cast<uint32_t>((rows + kWaves - 1) / kWaves));
@@ -776,7 +862,7 @@ static void fuse_silu_mul_clamp_quant_impl(
                 "gfx936", 6) == 0) {
           const at::cuda::OptionalCUDAGuard guard(device_of(input));
           const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-          if (prepare_activation_bf16_table<false>(stream)) {
+          if (prepare_activation_bf16_table<ActivationTable::Silu>(stream)) {
             constexpr int kThreads = 256;
             constexpr int kRowsPerBlock = kThreads / 64;
             const int blocks = std::min<int64_t>(
@@ -887,6 +973,39 @@ static void fuse_silu_mul_clamp_quant_impl(
   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   const float limit_f = static_cast<float>(limit);
+
+#ifdef USE_ROCM
+  if constexpr (round_silu) {
+    if (prefill_fast && !use_ep && mask_m && mask_m->numel() == 1 &&
+        expect_m == -1 && d == 2304 && limit == kPrefillSiluLimit && !use_gelu &&
+        !smooth_scale_ptr &&
+        num_tokens <= std::numeric_limits<int32_t>::max() &&
+        input.scalar_type() == at::kBFloat16 &&
+        reinterpret_cast<uintptr_t>(input.data_ptr()) % 8 == 0 &&
+        reinterpret_cast<uintptr_t>(output.data_ptr()) % 4 == 0 &&
+        std::strncmp(at::cuda::getDeviceProperties(input.get_device())->gcnArchName,
+                     "gfx938", 6) == 0) {
+      constexpr int kThreads = 256;
+      constexpr int kRowsPerBlock = kThreads / 64;
+      const int blocks = std::min<int64_t>(
+          5120, (num_tokens + kRowsPerBlock - 1) / kRowsPerBlock);
+      const auto* in = input.data_ptr<c10::BFloat16>();
+      auto* out = output.data_ptr<int8_t>();
+      auto* scale = scales.data_ptr<float>();
+      const int capacity = static_cast<int>(num_tokens);
+      if (prepare_activation_bf16_table<ActivationTable::SiluClamp10>(stream)) {
+        swiglu_clamp_quant_gfx938_kernel<true><<<blocks, kThreads, 0, stream>>>(
+            in, out, scale, mask_ptr, capacity);
+      } else {
+        // A cold graph must preserve the same BF16 rounding and NaN semantics.
+        swiglu_clamp_quant_gfx938_kernel<false><<<blocks, kThreads, 0, stream>>>(
+            in, out, scale, mask_ptr, capacity);
+      }
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      return;
+    }
+  }
+#endif
 
   LIGHTOP_DISPATCH_FLOATING_TYPES(
       input.scalar_type(), "fuse_silu_mul_clamp_quant", [&] {
@@ -1009,6 +1128,15 @@ void fuse_silu_mul_clamp_quant(torch::Tensor& input,
     fuse_silu_mul_clamp_quant_impl<false>(
         input, output, scales, limit, mask, expect_m, false, use_gelu, smooth_scale);
   }
+}
+
+// Keep the existing 2D entry point and its ABI independent of the opt-in path.
+void fuse_silu_mul_clamp_quant_prefill(
+    torch::Tensor& input, torch::Tensor& output, torch::Tensor& scales,
+    double limit, const torch::Tensor& num_local_tokens_tensor) {
+  fuse_silu_mul_clamp_quant_impl<true>(
+      input, output, scales, limit, &num_local_tokens_tensor, -1,
+      /*use_ep=*/false, /*use_gelu=*/false, c10::nullopt, /*prefill_fast=*/true);
 }
 
 void fuse_silu_mul_clamp_quant_ep(torch::Tensor& input,
