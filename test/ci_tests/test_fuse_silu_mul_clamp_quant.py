@@ -346,14 +346,18 @@ def test_gfx936_ep_flat_silu_clamp_quant(
         assert (q[:, live:] == -123).all()
         assert (scales[:, live:] == -3.0).all()
 
+    name = _profile_clamp_quant_kernel(lambda: run(7.0), tmp_path / "flat_ep.json")
+    assert ("swiglu_clamp_quant_flat_lut_kernel" in name) == expect_lut
+
+
+def _profile_clamp_quant_kernel(run, trace):
     # A fallback can produce the same values. Verify the actual device path.
     torch.cuda.synchronize()
     with torch.profiler.profile(
         activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
     ) as prof:
-        run(7.0)
+        run()
         torch.cuda.synchronize()
-    trace = tmp_path / "flat_ep.json"
     prof.export_chrome_trace(str(trace))
     names = [
         event["name"]
@@ -361,7 +365,88 @@ def test_gfx936_ep_flat_silu_clamp_quant(
         if event.get("cat") == "kernel"
     ]
     assert len(names) == 1, names
-    assert ("swiglu_clamp_quant_flat_lut_kernel" in names[0]) == expect_lut
+    return names[0]
+
+
+def test_gfx938_2d_silu_clamp_quant_replay(tmp_path):
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires an HCU device")
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if not props.gcnArchName.startswith("gfx938"):
+        pytest.skip("requires gfx938")
+
+    torch.manual_seed(168)
+    # The final row needs a second iteration of the grid-stride loop.
+    capacity, hidden = 5120 * 4 + 1, 2304
+    x = torch.randn(capacity, 2 * hidden, dtype=torch.bfloat16, device="cuda") * 4
+    x[:2].zero_()
+    # Reference rows for all positive and negative BF16 NaN encodings.
+    nan_bits = torch.tensor(
+        [*range(0x7F81, 0x8000), *range(-127, 0)], dtype=torch.int16, device=x.device
+    )
+    gate_rows = slice(2, 2 + nan_bits.numel())
+    up_rows = slice(gate_rows.stop, gate_rows.stop + nan_bits.numel())
+    x[gate_rows, 0], x[gate_rows, hidden] = 0, 1
+    x[up_rows, 0], x[up_rows, hidden] = 1, 0
+    count = torch.tensor([capacity], dtype=torch.int32, device=x.device)
+    q = torch.empty((capacity, hidden), dtype=torch.int8, device=x.device)
+    scales = torch.empty((capacity, 1), dtype=torch.float32, device=x.device)
+
+    def run(limit=10.0, **kwargs):
+        fuse_silu_mul_clamp_quant(
+            x, limit, output=q, scales=scales, num_local_tokens_tensor=count, **kwargs
+        )
+
+    def prefill(**kwargs):
+        run(prefill_fast=True, **kwargs)
+
+    # Even with opt-in, nonstandard limits and grid hints keep the regular kernel.
+    name = _profile_clamp_quant_kernel(lambda: prefill(limit=7.0), tmp_path / "limit.json")
+    assert "swiglu_clamp_quant_kernel<" in name
+    _assert_quantized_close((q, scales), _reference(x, 7.0))
+    name = _profile_clamp_quant_kernel(lambda: prefill(expect_m=4096), tmp_path / "hint.json")
+    assert "swiglu_clamp_quant_kernel<" in name
+    # Identical layout and count must not opt in existing callers.
+    name = _profile_clamp_quant_kernel(run, tmp_path / "default.json")
+    assert "swiglu_clamp_quant_kernel<" in name
+    expected_q, expected_scales = q.clone(), scales.clone()
+    _assert_quantized_close((expected_q, expected_scales), _reference(x, 10.0))
+
+    # Capture before the first table initialization as well as after warmup.
+    cold = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(cold):
+        prefill()
+    prefill()
+    name = _profile_clamp_quant_kernel(prefill, tmp_path / "gfx938.json")
+    assert "swiglu_clamp_quant_gfx938_kernel<true>" in name
+    assert torch.equal(q, expected_q)
+    assert torch.equal(scales, expected_scales)
+    warm = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(warm):
+        prefill()
+    name = _profile_clamp_quant_kernel(run, tmp_path / "default_after_warmup.json")
+    assert "swiglu_clamp_quant_kernel<" in name
+
+    # NaNs leave both zero and mixed rows identical to their zero-product reference.
+    x[0, 0] = x[1, hidden] = float("nan")
+    x[0, hidden] = x[1, 0] = 1.0
+    x.view(torch.int16)[gate_rows, 0] = nan_bits
+    x.view(torch.int16)[up_rows, hidden] = nan_bits
+    for live in (capacity - 4, 0, 1, 64, capacity):
+        count.fill_(live)
+        for graph in (cold, warm):
+            q.fill_(-123)
+            scales.fill_(-3.0)
+            graph.replay()
+            assert torch.equal(q[:live], expected_q[:live])
+            assert torch.equal(scales[:live], expected_scales[:live])
+            assert (q[live:] == -123).all()
+            assert (scales[live:] == -3.0).all()
+    assert torch.count_nonzero(q[:2]) == 0
+    torch.testing.assert_close(
+        scales[:2], torch.full_like(scales[:2], 1.0e-10 / 127.0),
+        rtol=1.0e-6, atol=0,
+    )
 
 
 def test_product_rounding_graph_replay_matches_torch():
