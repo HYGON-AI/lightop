@@ -770,6 +770,9 @@ setup(
             "hsa/*/*",
             "hsa/*/*/*",
             "hsa/*/*/*/*",
+            "attention/kda_conv_fg.hip",
+            "verify/csrc/*.hip",
+            "verify/csrc/*.cuh",
             "configs/*"
         ]
     },
