@@ -1,0 +1,638 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Adapted gfx938 MLS, MMAC and DPP primitives from HYGON-AI/lightop
+// dd87c237c448, csrc/mqa_logits/paged/paged_mqa_logits_fp8_impl.hpp.
+// Grouped query tiles use a separate valid length for each query.
+#include "csa_pair_hist.cuh"
+#include <cstdint>
+#include <hip/hip_runtime.h>
+
+namespace {
+using I4 = int __attribute__((ext_vector_type(4)));
+using U4 = unsigned __attribute__((ext_vector_type(4)));
+using F4 = float __attribute__((ext_vector_type(4)));
+
+struct Args {
+  const uint8_t *q;
+  const uint8_t *cache;
+  const float *weights;
+  const int *lengths;
+  const int *table;
+  float *scores;
+  int64_t page_stride;
+  int64_t table_stride;
+  int columns;
+  int table_width;
+  int pages;
+  int rows;
+};
+
+#define WAIT(instr)                                                            \
+  do {                                                                         \
+    __builtin_amdgcn_sched_barrier(0);                                         \
+    asm volatile(instr::: "memory");                                           \
+    __builtin_amdgcn_sched_barrier(0);                                         \
+  } while (false)
+
+__device__ __forceinline__ int uniform(int x) {
+  return __builtin_amdgcn_readfirstlane(x);
+}
+
+__device__ __forceinline__ void matrix_copy(uint8_t *lds, const uint8_t *src) {
+#if defined(__gfx938__)
+  const uintptr_t p = reinterpret_cast<uintptr_t>(src);
+  U4 desc = {static_cast<unsigned>(uniform(p)),
+             static_cast<unsigned>(uniform((p >> 32) & 0xffff)), 128u, 0u};
+  int offset = uniform(reinterpret_cast<uintptr_t>(lds)) | 0x80000000u;
+  // Wait five cycles after the last VGPR-to-SGPR write to the descriptor.
+  asm volatile("s_nop 4\n\t"
+               "matrix_load_128x16_b8 %0, %1, moffset:0 t lds\n\t"
+               :
+               : "s"(desc), "s"(offset)
+               : "memory");
+#endif
+}
+
+__device__ __forceinline__ I4 transposed(uint8_t *lds) {
+  I4 value = {};
+#if defined(__gfx938__)
+  const int off = uniform(reinterpret_cast<uintptr_t>(lds));
+  asm volatile("s_add_u32 m0, %1, 0x80000000\n\t"
+               "s_nop 0\n\t"
+               "ds_read_matrix_trans_format %0, m0 offset:0 element:0x1 "
+               "row:0x3 col:0x1 alt:0x0\n\t"
+               : "=v"(value)
+               : "s"(off)
+               : "memory");
+#endif
+  return value;
+}
+
+struct Tile {
+  I4 x[2];
+};
+
+__device__ __forceinline__ F4 product(const Tile &q, const Tile &k) {
+  F4 acc = {};
+#if defined(__gfx938__)
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    acc = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(q.x[i].xy, k.x[i].xy,
+                                                          acc, true, false);
+    acc = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(q.x[i].zw, k.x[i].zw,
+                                                          acc, true, false);
+  }
+#endif
+  return acc;
+}
+
+// Verify: keep two queries in registers and stream four 64-key tiles per
+// wave. Each tile spans two independent physical 32-slot pages. Reversing
+// MMAC operands puts four heads (one key) in each lane's accumulator.
+__global__ __launch_bounds__(256) void csa_pair_scores(Args a, unsigned *hist) {
+  const int row = blockIdx.x * 2;
+  const int start = blockIdx.y * 1024;
+  const int upper = min(a.columns, max(a.lengths[row], a.lengths[row + 1]));
+  if (start >= upper)
+    return;
+  // The query barrier below also makes this initialization visible.
+  __shared__ unsigned bins[256];
+  bins[threadIdx.x] = 0;
+  const int wave = threadIdx.x / 64, lane = threadIdx.x % 64;
+  const int *table = a.table + (row / 6) * a.table_stride;
+  extern __shared__ __align__(1024) uint8_t scratch[];
+  Tile query[2][4];
+  F4 gate[2][4];
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    const int offset = r * 8192 + wave * 2048;
+    matrix_copy(scratch + offset, a.q + row * 8192 + offset);
+  }
+  WAIT("s_waitcnt vmcnt(0)");
+  __syncthreads();
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+      auto src = scratch + r * 8192 + h * 2048;
+      query[r][h].x[0] = transposed(src);
+      query[r][h].x[1] = transposed(src + 1024);
+      const int head = (row + r) * 64 + h * 16 + lane / 16 * 4;
+      gate[r][h] = *reinterpret_cast<const F4 *>(a.weights + head);
+    }
+  }
+  WAIT("s_waitcnt lgkmcnt(0)");
+  __syncthreads();
+  auto local = scratch + wave * 4096;
+#pragma unroll 1
+  for (int part = 0; part < 4; ++part) {
+    const int base = start + part * 256 + wave * 64;
+    if (base >= upper)
+      break;
+    float sums[2][4] = {};
+    float scale = 0.f;
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+      const int page = base / 32 + p;
+      const int id = (page < a.table_width && page * 32 < upper)
+                         ? uniform(table[page])
+                         : -1;
+      if (id < 0 || id >= a.pages)
+        continue;
+      auto kv = a.cache + id * a.page_stride;
+      matrix_copy(local, kv);
+      matrix_copy(local + 2048, kv + 2048);
+      const float s = reinterpret_cast<const float *>(kv + 4096)[lane % 32];
+      if (lane / 32 == p)
+        scale = s;
+      WAIT("s_waitcnt vmcnt(0)");
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        auto src = local + j * 2048;
+        Tile k = {{transposed(src), transposed(src + 1024)}};
+        WAIT("s_waitcnt lgkmcnt(0)");
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+          F4 acc = {};
+#pragma unroll
+          for (int h = 0; h < 4; ++h) {
+            F4 dot = product(k, query[r][h]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+              acc[i] =
+                  __builtin_fmaf(fmaxf(dot[i], 0.f), gate[r][h][i], acc[i]);
+          }
+          sums[r][p * 2 + j] = (acc[0] + acc[2]) + (acc[1] + acc[3]);
+        }
+      }
+    }
+    // Exchange partial sums across the four head groups. Each lane owns
+    // one output column, so no LDS reduction or atomic store is needed.
+    const int col = base + lane;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      float pair[2];
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const float x = sums[r][i * 2], y = sums[r][i * 2 + 1];
+        const float peer = __int_as_float(__builtin_amdgcn_ds_swizzle(
+            __float_as_int((lane & 16) ? x : y), 0x401f));
+        pair[i] = ((lane & 16) ? y : x) + peer;
+      }
+      const int hi = lane / 32;
+      const float other = __int_as_float(__builtin_amdgcn_ds_permute(
+          (lane ^ 32) * 4, __float_as_int(pair[1 - hi])));
+      if (col < a.columns) {
+        const bool valid = col < a.lengths[row + r];
+        const float score = valid ? (pair[hi] + other) * scale : -INFINITY;
+        a.scores[(row + r) * a.columns + col] = score;
+        if (valid)
+          atomicAdd(bins + (csa_pair::bucket(score) - 384), 1u << (16 * r));
+      }
+    }
+  }
+  __syncthreads();
+  hist[(blockIdx.x * gridDim.y + blockIdx.y) * 256 + threadIdx.x] =
+      bins[threadIdx.x];
+}
+#undef WAIT
+} // namespace
+
+namespace selector {
+constexpr unsigned kBins = 1024;
+constexpr unsigned kK = 1024;
+constexpr unsigned kCap = 3072;
+constexpr unsigned kWave = 64;
+__device__ __forceinline__ unsigned key(float score) {
+  unsigned u = __float_as_uint(score);
+  if ((u << 1) == 0)
+    u = 0;
+  return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
+// Coalesce equal contributions within the active lanes. The coarse
+// histogram is summed across replicas, so the leader may use its own copy.
+__device__ __forceinline__ void add_votes(unsigned *bins, unsigned bin,
+                                          unsigned count = 1) {
+  const unsigned long long active = __ballot(1);
+  const unsigned leader = __ffsll(active) - 1;
+  const unsigned first = __shfl(bin, leader, kWave);
+  const uint64_t match = __ballot(bin == first);
+  if ((threadIdx.x % kWave) == leader)
+    atomicAdd(bins + first, count * static_cast<unsigned>(__popcll(match)));
+  if (bin != first)
+    atomicAdd(bins + bin, count);
+}
+
+struct Args {
+  const float *scores;
+  const int32_t *counts;
+  int32_t *out;
+  unsigned *hist;
+  int64_t stride;
+  int columns;
+  unsigned groups;
+};
+
+struct Pair {
+  unsigned ordered;
+  unsigned index;
+};
+
+template <unsigned Words> struct Scratch {
+  static constexpr unsigned kWords = Words * kBins;
+  static __device__ __forceinline__ unsigned bin(float x) {
+    return csa_pair::bucket(x);
+  }
+  unsigned greater[kWords];
+  unsigned equal[kWords];
+  Pair candidates[kCap];
+  unsigned hist[kBins];
+  unsigned wave[kBins / kWave];
+  unsigned bucket;
+  unsigned population;
+  unsigned need;
+  unsigned size;
+};
+
+// Inclusive scan within 16 lanes, then broadcast row totals to rows 1/3
+// and the first half-wave total to rows 2/3.
+__device__ __forceinline__ unsigned scan_wave(unsigned x) {
+  x += __builtin_amdgcn_update_dpp(0, x, 0x111, 15, 15, true);
+  x += __builtin_amdgcn_update_dpp(0, x, 0x112, 15, 15, true);
+  x += __builtin_amdgcn_update_dpp(0, x, 0x114, 15, 15, true);
+  x += __builtin_amdgcn_update_dpp(0, x, 0x118, 15, 15, true);
+  x += __builtin_amdgcn_update_dpp(0, x, 0x142, 10, 15, true);
+  x += __builtin_amdgcn_update_dpp(0, x, 0x143, 12, 15, true);
+  return x;
+}
+
+// Exclusive prefix by lane, then by wave. Every call has a block barrier
+// after the caller has consumed its offsets and before wave[] is reused.
+template <typename Storage>
+__device__ __forceinline__ unsigned prefix(Storage &sm, unsigned v) {
+  const unsigned t = threadIdx.x;
+  const unsigned sum = scan_wave(v);
+  if (t % kWave == kWave - 1)
+    sm.wave[t / kWave] = sum;
+  __syncthreads();
+  if (t < kWave) {
+    const unsigned w = t < kBins / kWave ? sm.wave[t] : 0;
+    const unsigned s = scan_wave(w);
+    if (t < kBins / kWave)
+      sm.wave[t] = s - w;
+  }
+  __syncthreads();
+  return sm.wave[t / kWave] + sum - v;
+}
+
+template <typename Storage>
+__device__ __forceinline__ void find_cut(Storage &sm, unsigned count,
+                                         unsigned need) {
+  const unsigned before = prefix(sm, count);
+  if (before < need && need <= before + count) {
+    sm.bucket = kBins - 1 - threadIdx.x;
+    sm.need = need - before;
+    sm.population = count;
+  }
+  __syncthreads();
+}
+
+__device__ __forceinline__ void mark(unsigned *bits, unsigned col) {
+  atomicOr(bits + (col >> 5), 1u << (col & 31));
+}
+
+template <unsigned Words>
+__device__ __forceinline__ void collect(Scratch<Words> &sm, unsigned col,
+                                        float x, unsigned cut) {
+  const unsigned b = sm.bin(x);
+  if (b > cut)
+    mark(sm.greater, col);
+  else if (b == cut) {
+    const unsigned idx = atomicAdd(&sm.size, 1u);
+    if (idx < kCap)
+      sm.candidates[idx] = {key(x), col};
+  }
+}
+
+template <bool Wide, unsigned Words>
+__device__ __forceinline__ void refine(Scratch<Words> &sm, const float *row,
+                                       int n, unsigned cut,
+                                       unsigned population) {
+  const int t = threadIdx.x;
+  const int limit = Wide ? n : population;
+  const bool full = csa_pair::tail(cut);
+  unsigned threshold = 0;
+  unsigned mask = 0;
+  for (int shift = full ? 20 : 10; shift >= 0; shift -= 10) {
+    sm.hist[t] = 0;
+    __syncthreads();
+    for (int i = t; i < limit; i += kBins) {
+      if (Wide && sm.bin(row[i]) != cut)
+        continue;
+      const unsigned v = Wide ? key(row[i]) : sm.candidates[i].ordered;
+      if ((v & mask) == threshold)
+        add_votes(sm.hist, (v >> shift) & 1023u);
+    }
+    __syncthreads();
+    find_cut(sm, sm.hist[kBins - 1 - t], sm.need);
+    threshold |= sm.bucket << shift;
+    mask |= 1023u << shift;
+    __syncthreads();
+  }
+  for (int i = t; i < limit; i += kBins) {
+    if (Wide && sm.bin(row[i]) != cut) {
+      if (sm.bin(row[i]) > cut)
+        mark(sm.greater, i);
+      continue;
+    }
+    const unsigned v = Wide ? key(row[i]) : sm.candidates[i].ordered;
+    const unsigned col = Wide ? i : sm.candidates[i].index;
+    if ((v & mask) > threshold)
+      mark(sm.greater, col);
+    else if ((v & mask) == threshold)
+      mark(sm.equal, col);
+  }
+}
+
+template <unsigned Words>
+__device__ __forceinline__ void publish(Scratch<Words> &sm, int32_t *out) {
+  const unsigned t = threadIdx.x;
+  // Each lane owns Words consecutive 32-column bitmaps. Prefix sums on the
+  // threshold ties implement the lowest-index tie break before packing.
+  unsigned same[Words];
+  unsigned keep[Words];
+  unsigned votes = 0;
+#pragma unroll
+  for (int i = 0; i < Words; ++i) {
+    same[i] = sm.equal[Words * t + i];
+    votes += __popc(same[i]);
+    keep[i] = sm.greater[Words * t + i];
+  }
+  unsigned offset, dst;
+  {
+    // The packed rows have at most 51200 columns. Keep the counts for
+    // threshold ties and larger scores in separate halves of one scan.
+    unsigned higher = 0;
+#pragma unroll
+    for (int i = 0; i < Words; ++i)
+      higher += __popc(keep[i]);
+    const unsigned pair = prefix(sm, (higher << 16) | votes);
+    offset = pair & 65535u;
+    dst = (pair >> 16) + min(offset, sm.need);
+  }
+  int allow = static_cast<int>(sm.need) - static_cast<int>(offset);
+#pragma unroll
+  for (int i = 0; i < Words; ++i) {
+    const int w = __popc(same[i]);
+    if (allow >= w)
+      keep[i] |= same[i];
+    else if (allow > 0) {
+      unsigned x = same[i];
+      for (int j = 0; j < allow; ++j)
+        x &= x - 1;
+      keep[i] |= same[i] ^ x;
+    }
+    allow -= w;
+  }
+#pragma unroll
+  for (int i = 0; i < Words; ++i) {
+    unsigned mask = keep[i];
+    while (mask) {
+      out[dst++] = (Words * t + i) * 32 + __ffs(mask) - 1;
+      mask &= mask - 1;
+    }
+  }
+}
+
+template <unsigned Words>
+__device__ __forceinline__ void
+refine_candidates(Scratch<Words> &sm, const float *row, int n, unsigned cut,
+                  unsigned population) {
+  for (int j = threadIdx.x * 4; j < n; j += 4 * kBins) {
+    if (j + 4 <= n) {
+      const float4 s = *reinterpret_cast<const float4 *>(row + j);
+      collect(sm, j, s.x, cut);
+      collect(sm, j + 1, s.y, cut);
+      collect(sm, j + 2, s.z, cut);
+      collect(sm, j + 3, s.w, cut);
+    } else {
+      for (int k = j; k < n; k++)
+        collect(sm, k, row[k], cut);
+    }
+  }
+  __syncthreads();
+  refine<false>(sm, row, n, cut, population);
+}
+
+template <unsigned Words>
+__device__ __forceinline__ bool try_pivot(Scratch<Words> &sm, const float *row,
+                                          int n, unsigned cut) {
+  const unsigned t = threadIdx.x;
+  const unsigned lane = t % kWave;
+  // Take an actual member of the cutoff bin, even when it is a sparse
+  // plateau among signed zeros. A miss is safe and uses full refinement.
+  unsigned pivot = key(0.0f);
+  if (cut != 512 && sm.bin(row[n / 2]) == cut) {
+    pivot = key(row[n / 2]);
+  } else if (cut != 512) {
+    if (t == 0)
+      sm.bucket = kBins;
+    __syncthreads();
+    const float x = row[t];
+    const unsigned long long eligible = __ballot(sm.bin(x) == cut);
+    if (lane == 0 && eligible)
+      atomicMin(&sm.bucket, t + static_cast<unsigned>(__ffsll(eligible) - 1));
+    __syncthreads();
+    if (sm.bucket == kBins)
+      return false;
+    pivot = key(row[sm.bucket]);
+  }
+  unsigned larger = 0, tied = 0;
+  const unsigned end = (n + kWave - 1) & ~(kWave - 1);
+  if (cut == 512) {
+    // Both signed zeros own a dedicated bin. Its tie quota is already exact.
+#pragma unroll 4
+    for (unsigned i = t; i < end; i += kBins) {
+      const unsigned u = i < n ? __float_as_uint(row[i]) : 0x80000000u;
+      const auto eq = __ballot(i < n && (u << 1) == 0);
+      const auto hi = __ballot(int(u) > 0);
+      if (lane < 2) {
+        sm.greater[(i >> 6) * 2 + lane] = hi >> (lane * 32);
+        sm.equal[(i >> 6) * 2 + lane] = eq >> (lane * 32);
+      }
+    }
+    __syncthreads();
+    return true;
+  }
+  for (unsigned i = t; i < end; i += kBins) {
+    const bool valid = i < n;
+    const unsigned v = valid ? key(row[i]) : 0;
+    const uint64_t chosen = __ballot(valid && v == pivot);
+    const uint64_t higher = __ballot(valid && v > pivot);
+    if (lane < 2) {
+      sm.greater[(i >> 6) * 2 + lane] =
+          static_cast<unsigned>(higher >> (lane * 32));
+      sm.equal[(i >> 6) * 2 + lane] =
+          static_cast<unsigned>(chosen >> (lane * 32));
+    }
+    larger += __popcll(higher);
+    tied += __popcll(chosen);
+  }
+  if (lane == 0) {
+    sm.hist[t / kWave] = larger;
+    sm.hist[kBins / kWave + t / kWave] = tied;
+  }
+  __syncthreads();
+  if (t < kBins / kWave) {
+    unsigned hi = sm.hist[t];
+    unsigned eq = sm.hist[kBins / kWave + t];
+#pragma unroll
+    for (int delta = 8; delta; delta >>= 1) {
+      hi += __shfl_xor(hi, delta, kWave);
+      eq += __shfl_xor(eq, delta, kWave);
+    }
+    if (t == 0) {
+      sm.size = hi < kK && kK <= hi + eq;
+      if (sm.size)
+        sm.need = kK - hi;
+    }
+  }
+  __syncthreads();
+  return sm.size != 0;
+}
+
+template <unsigned Words>
+__global__ __launch_bounds__(kBins) void csa_pick_ascending(Args a) {
+  __shared__ Scratch<Words> sm;
+  const int t = threadIdx.x;
+  const int r = blockIdx.x;
+  int32_t *out = a.out + r * kK;
+  const int n = min(a.columns, max(0, a.counts[r]));
+  if (n <= kK) {
+    out[t] = t < n ? t : -1;
+    return;
+  }
+  const float *row = a.scores + r * a.stride;
+  unsigned total = 0;
+  if constexpr (Words == 1) {
+    const unsigned bin = kBins - 1 - t;
+    if (bin >= 384 && bin < 640) {
+      const unsigned *hist = a.hist + (r / 2) * a.groups * 256 + (bin - 384);
+      // Never read an unwritten group beyond the live prefix of this row.
+      const unsigned limit = (n + 1023) / 1024;
+      // Each half accumulates at most 50 groups of 1024 votes, so the
+      // low count cannot carry into the high count. Unpack only once.
+      unsigned g = 0;
+      for (; g + 8 <= limit; g += 8) {
+        unsigned v[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+          v[j] = hist[(g + j) * 256];
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+          total += v[j];
+      }
+      for (; g < limit; ++g)
+        total += hist[g * 256];
+      total = (total >> ((r % 2) * 16)) & 65535;
+    }
+  } else if constexpr (Words == 2) {
+    // With 33..50 groups, use all four 256-thread stripes for the loads.
+    // Each stripe handles a disjoint set of groups for the same bins.
+    const unsigned *hist = a.hist + (r / 2) * a.groups * 256 + 255 - (t % 256);
+    const unsigned limit = (n + 1023) / 1024;
+    unsigned g = t / 256;
+    for (; g + 12 < limit; g += 16) {
+      unsigned v[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        v[j] = hist[(g + 4 * j) * 256];
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        total += v[j];
+    }
+    for (; g < limit; g += 4)
+      total += hist[g * 256];
+    sm.hist[t] = total;
+    __syncthreads();
+    total = 0;
+    if (t >= 384 && t < 640) {
+      const int b = t - 384;
+      total =
+          sm.hist[b] + sm.hist[b + 256] + sm.hist[b + 512] + sm.hist[b + 768];
+      total = (total >> ((r % 2) * 16)) & 65535;
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < Words; j++) {
+    sm.greater[j * kBins + t] = 0;
+    sm.equal[j * kBins + t] = 0;
+  }
+  if (t == 0)
+    sm.size = 0;
+  {
+    // Bins [384, 640) occupy waves 6..9 in descending order. Their
+    // four totals suffice for the initial pivot; refinements use all bins.
+    const unsigned sum = scan_wave(total);
+    if (t >= 384 && t < 640 && t % kWave == kWave - 1)
+      sm.wave[t / kWave - 6] = sum;
+    __syncthreads();
+    if (t >= 384 && t < 640) {
+      unsigned before = sum - total;
+#pragma unroll
+      for (int i = 0; i < 3; ++i)
+        before += t >= 448 + 64 * i ? sm.wave[i] : 0;
+      if (before < kK && kK <= before + total) {
+        sm.bucket = kBins - 1 - t;
+        sm.need = kK - before;
+        sm.population = total;
+      }
+    }
+    __syncthreads();
+  }
+  const unsigned cut = sm.bucket;
+  const unsigned population = sm.population;
+  if (cut == 512 && population == n) {
+    out[t] = t;
+    return;
+  }
+  if (population > kCap) {
+    __syncthreads();
+    if (!try_pivot(sm, row, n, cut)) {
+      // Rebuild both masks if the provisional threshold missed.
+      for (int i = t; i < sm.kWords; i += kBins) {
+        sm.equal[i] = 0;
+        sm.greater[i] = 0;
+      }
+      __syncthreads();
+      refine<true>(sm, row, n, cut, population);
+      __syncthreads();
+    }
+    publish(sm, out);
+    return;
+  }
+  refine_candidates(sm, row, n, cut, population);
+  __syncthreads();
+  publish(sm, out);
+}
+
+} // namespace selector
+
+extern "C" int csa_top1024(const Args *a, unsigned *hist, int32_t *out,
+                           hipStream_t stream) {
+  const int n = a->columns;
+  if (a->rows <= 0 || a->rows % 6 || n < 12288 || n > 51200 || n % 4)
+    return hipErrorInvalidValue;
+  const unsigned groups = (n + 1023) / 1024;
+  csa_pair_scores<<<dim3(a->rows / 2, groups), 256, 16384, stream>>>(*a, hist);
+  const auto status = hipGetLastError();
+  if (status != hipSuccess)
+    return status;
+  selector::Args pick{a->scores, a->lengths, out, hist, n, n, groups};
+  if (n <= 32768)
+    selector::csa_pick_ascending<1><<<a->rows, 1024, 0, stream>>>(pick);
+  else
+    selector::csa_pick_ascending<2><<<a->rows, 1024, 0, stream>>>(pick);
+  return hipGetLastError();
+}
