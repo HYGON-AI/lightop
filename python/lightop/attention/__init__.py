@@ -72,6 +72,7 @@ from .mqa import (
     ordered_top256_logical_ids,
     dsv41_ragged_topk_postprocess,
 )
+from .kda_conv_fg import kda_conv_fg_, supports_kda_conv_fg
 from .qkv import (
     fuse_layernorm_rotary_embedding,
     fuse_rmsnorm_rope_quant_qkv,
@@ -151,6 +152,8 @@ __all__ = [
     "fast_topk_transform_sparse_mask_fused",
     "fast_topk_transform_ragged_fused",
     "fp8_fp4_mqa_logits",
+    "kda_conv_fg_",
+    "supports_kda_conv_fg",
     "fuse_layernorm_rotary_embedding",
     "fuse_rms_mrope_cuda",
     "fuse_rmsnorm_rope_quant_qkv",
