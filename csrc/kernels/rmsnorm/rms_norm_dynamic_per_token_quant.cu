@@ -856,6 +856,11 @@ void rms_norm_dynamic_per_token_quant_sglang_kernel(
 
   alignas(16) scalar_t input_vec[Vec];
   alignas(16) scalar_t residual_vec[Vec];
+#if defined(__gfx938__)
+  // The separate RMSNorm uses a Vec8 FMA chain and native BF16 rounding.
+  constexpr bool match_norm = std::is_same_v<scalar_t, c10::BFloat16> &&
+      !has_residual && !APPLY_CLAMP && !APPLY_SMOOTH && !update_input;
+#endif
   T_ACC norm_input[Vec];
   T_ACC square_sum = 0.0f;
   if (active) {
@@ -873,7 +878,12 @@ void rms_norm_dynamic_per_token_quant_sglang_kernel(
         residual_vec[i] = static_cast<scalar_t>(value);
       }
       norm_input[i] = value;
-      square_sum += value * value;
+#if defined(__gfx938__)
+      if constexpr (match_norm)
+        square_sum = __builtin_fmaf(value, value, square_sum);
+      else
+#endif
+        square_sum += value * value;
     }
   }
 
@@ -895,8 +905,18 @@ void rms_norm_dynamic_per_token_quant_sglang_kernel(
       // Match the existing path's FP32 RMSNorm math followed by its final
       // cast to the activation dtype.  Quantization observes that rounded
       // activation, not the unrounded FP32 product.
-      normalized[i] = static_cast<scalar_t>(
-          norm_input[i] * row_rstd * static_cast<T_ACC>(gamma[col]));
+#if defined(__gfx938__)
+      if constexpr (match_norm) {
+        const float x = norm_input[i];
+        const float y = __builtin_isnan(x) ? x * 1.0f : x * row_rstd * float(gamma[col]);
+        normalized[i] = c10::BFloat16(
+            __builtin_hcu_cvt_bf16_f32(y, false, false), c10::BFloat16::from_bits());
+      } else
+#endif
+      {
+        normalized[i] = static_cast<scalar_t>(
+            norm_input[i] * row_rstd * static_cast<T_ACC>(gamma[col]));
+      }
       clamped[i] = normalized[i];
       if constexpr (APPLY_CLAMP) {
         clamped[i] = static_cast<scalar_t>(clamp_rms_quant_value(
