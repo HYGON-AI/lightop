@@ -322,10 +322,28 @@ torch::Tensor mla_q_absorb_rope_concat(
     torch::Tensor positions, torch::Tensor cos_sin, bool is_neox
 );
 
+namespace hc_boundary_v3 {
+bool hc_boundary_partial_wave4_out(
+    const std::optional<Tensor>& x, const Tensor& res,
+    const std::optional<Tensor>& post, const std::optional<Tensor>& comb,
+    const std::optional<Tensor>& pre, const Tensor& w,
+    const std::optional<Tensor>& out, const std::optional<Tensor>& y,
+    const Tensor& mix, const Tensor& sq);
+}  // namespace hc_boundary_v3
+
 std::vector<Tensor> hc_cast_mean_square(const Tensor& x);
 std::optional<Tensor> hc_mix_stats(const Tensor& x, const Tensor& w, double eps);
 std::tuple<Tensor, Tensor, Tensor> hc_mix_stats_sinkhorn_bf16x3(const Tensor&, const std::vector<Tensor>&, const Tensor&, const Tensor&, int64_t, double, double, int64_t);
 std::tuple<Tensor, Tensor, Tensor> hc_mix_stats_sinkhorn_deepgemm(const Tensor&, const std::vector<Tensor>&, const Tensor&, const Tensor&, int64_t, double, double, int64_t);
+namespace rms_int8_sinkhorn {
+bool rmsnorm_int8_sinkhorn_out(
+    const Tensor& x, const Tensor& weight, const Tensor& part_mix,
+    const Tensor& part_sq, const Tensor& hc_scale, const Tensor& hc_base,
+    const Tensor& out_norm, const Tensor& out_q, const Tensor& out_scale,
+    const Tensor& pre, const Tensor& post, const Tensor& comb,
+    double eps, double rms_eps, double hc_eps);
+}  // namespace rms_int8_sinkhorn
+
 Tensor fused_clamp_smooth(const Tensor& hidden, const Tensor& smooth, double min_limit, double max_limit);
 std::tuple<Tensor, Tensor> fused_deepep_prepare(
     const Tensor& hidden,
@@ -2478,9 +2496,20 @@ m.def("main_kv_loc_to_compact", &at::native::main_kv_loc_to_compact, py::arg("lo
        py::arg("x_flat"), py::arg("weight_parts"), py::arg("hc_scale"), py::arg("hc_base"),
        py::arg("sinkhorn_iters"), py::arg("rms_eps"), py::arg("hc_eps"), py::arg("hc_mult")=4);
  m.def("hc_cast_mean_square", &at::native::hc_cast_mean_square);
+ m.def("hc_boundary_partial_wave4_out", &at::native::hc_boundary_v3::hc_boundary_partial_wave4_out,
+       "gfx938 mHC 4-wave first stage. False leaves all outputs untouched.",
+       py::arg("x"), py::arg("residual"), py::arg("post"), py::arg("comb"),
+       py::arg("pre"), py::arg("weight"), py::arg("residual_out"), py::arg("y"),
+       py::arg("part_mix"), py::arg("part_sq"));
  m.def("hc_mix_stats", &at::native::hc_mix_stats,
        "RMS-normalized projection, or None when unsupported", py::arg("x"),
        py::arg("weight"), py::arg("eps") = 1e-6);
+ m.def("rmsnorm_int8_sinkhorn_out", &at::native::rms_int8_sinkhorn::rmsnorm_int8_sinkhorn_out,
+       "gfx938 mHC RMSNorm, token INT8 and Sinkhorn. False means no launch.",
+       py::arg("x"), py::arg("weight"), py::arg("part_mix"), py::arg("part_sq"),
+       py::arg("hc_scale"), py::arg("hc_base"), py::arg("out_norm"), py::arg("out_q"),
+       py::arg("out_scale"), py::arg("pre"), py::arg("post"), py::arg("comb"),
+       py::arg("eps"), py::arg("rms_eps"), py::arg("hc_eps"));
  m.def("dpskv4_hc_head_fused", &at::native::dpskv4_hc_head_fused, "dpskv4_hc_head_fused");
   m.def("fused_dsa_cp_prefill_metadata", &at::native::fused_dsa_cp_prefill_metadata_launcher);
  m.def("fused_metadata_kernel_general", &at::native::fused_metadata_kernel_general_launcher,

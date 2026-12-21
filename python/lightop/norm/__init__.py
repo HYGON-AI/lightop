@@ -5,6 +5,7 @@
 
 from importlib import import_module
 
+from ..mhc_gfx938 import rmsnorm_int8_sinkhorn_out
 from .existing import (
     AddLn,
     add_rms_norm_dynamic_quant,
@@ -56,6 +57,7 @@ def __getattr__(name):
 
 
 __all__ = [
+    "rmsnorm_int8_sinkhorn_out",
     "add_rms_norm_dynamic_quant",
     "addrmsnormdynamicquant",
     "rms_norm_dynamic_per_token_quant_sglang",
