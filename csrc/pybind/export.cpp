@@ -2536,6 +2536,10 @@ m.def("mimo_v2_split_rope_vscale_kv_store", &at::native::mimo_v2_split_rope_vsca
   m.def("ipc_all_gather_pull", &lightop::communication::ipc_all_gather_pull,
         py::arg("peers"), py::arg("output"), py::arg("slot_words"), py::arg("words"),
         py::arg("block"), py::arg("local_rank"), py::arg("row_words"), py::arg("expand_bf16"));
+  m.def("ipc_pull_rank_major", &lightop::communication::ipc_pull_rank_major,
+        py::arg("output"), py::arg("input"), py::arg("local_slot_address"),
+        py::arg("peers"), py::arg("signal_address"), py::arg("rank"),
+        py::arg("slot_offset"), py::arg("blocks_per_peer") = 8);
   m.def("ipc_copy_local", &lightop::communication::ipc_copy_local,
         py::arg("local_address"), py::arg("output"));
   m.def("vocab_embedding_scatter", &lightop::communication::vocab_embedding_scatter,
