@@ -270,6 +270,46 @@ def test_multinode_all_gather_topology(counts, topology):
         _all_gather_topology(hosts)
 
 
+def test_ipc_peer_buffer_device_normalization_and_context(monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from lightop.communication import ipc_peer_buffer as mod
+
+    group = SimpleNamespace(size=lambda: 2, rank=lambda: 0)
+    with pytest.raises(ValueError, match="HCU device"):
+        mod.IpcPeerBuffer(group, 64, "cpu")
+
+    active, seen = [], []
+
+    @contextmanager
+    def fake_device(dev):
+        active.append(dev)
+        try:
+            yield
+        finally:
+            active.pop()
+
+    monkeypatch.setattr(mod.torch.cuda, "device", fake_device)
+    monkeypatch.setattr(mod.torch.cuda, "current_device", lambda: 2)
+    monkeypatch.setattr(mod.torch.cuda, "current_stream", lambda dev: dev)
+    monkeypatch.setattr(mod.torch.cuda, "Event", lambda: SimpleNamespace(record=lambda s: None))
+    monkeypatch.setattr(mod.ctypes, "CDLL", lambda name: SimpleNamespace())
+    monkeypatch.setattr(mod.torch, "zeros", lambda *a, device=None, **kw: device)
+    monkeypatch.setattr(
+        mod.dist, "all_gather_object", lambda out, obj, group=None: out.__setitem__(slice(None), [obj] * len(out))
+    )
+    monkeypatch.setattr(
+        mod.IpcPeerBuffer,
+        "_allocate",
+        lambda self, size, *, fine_grained=False: (seen.append(active[-1]), (SimpleNamespace(value=1), [1, 2]))[1],
+    )
+
+    assert mod.IpcPeerBuffer(group, 64, "cuda:3").device == torch.device("cuda", 3)
+    assert mod.IpcPeerBuffer(group, 64, torch.device("cuda")).device == torch.device("cuda", 2)
+    assert seen == [torch.device("cuda", 3), torch.device("cuda", 2)]
+
+
 def test_multinode_all_gather():
     world = int(os.environ.get("WORLD_SIZE", "1"))
     local_size = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
