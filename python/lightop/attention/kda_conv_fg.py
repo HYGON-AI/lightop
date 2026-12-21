@@ -22,8 +22,13 @@ class _Conv(ct.Structure):
 @functools.cache
 def _module():
     lib = library(Path(__file__).with_suffix(".hip"))
-    args = [ct.POINTER(_Conv), PTR, ct.POINTER(PTR * 4), INT, INT]
+    args = [ct.POINTER(_Conv), PTR, ct.POINTER(PTR * 4), INT, INT, INT]
     return bind(lib, "launch_kda_conv_fg", args)
+
+
+@functools.cache
+def _compute_units(device):
+    return torch.cuda.get_device_properties(device).multi_processor_count
 
 
 def _disjoint(inputs, outputs):
@@ -128,6 +133,7 @@ def kda_conv_fg_(
             ct.byref(gates),
             ids.numel(),
             scratch.size(1),
+            _compute_units(qkv.device),
             torch.cuda.current_stream().cuda_stream,
         )
     if status:

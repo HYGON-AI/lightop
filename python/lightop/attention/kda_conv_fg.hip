@@ -96,9 +96,18 @@ struct GateArgs {
 // TP4: 24 local heads. F and G have independent [3072,128] weights.
 // Each wave owns 16 columns and walks K in the same order as _kda_fg.
 using B4 = short __attribute__((ext_vector_type(4)));
+
+// Each wave handles 16 gate columns or 128 convolution channels.
+template <int Threads> constexpr int columns = Threads / 64 * 16;
+template <int Threads> constexpr int gate_tiles = 2 * (3072 / columns<Threads>);
+template <int Threads> constexpr int conv_tiles = 9216 / (Threads * 2);
+
+template <int Threads>
 __device__ __forceinline__ void fg_tile(GateArgs g, int block, int m) {
   const int t = threadIdx.x, lane = t % 16, group = (t / 16) % 4;
-  const int branch = block / 48, n = (block % 48) * 64 + (t / 64) * 16;
+  constexpr int tiles = gate_tiles<Threads> / 2;
+  const int branch = block / tiles;
+  const int n = (block % tiles) * columns<Threads> + (t / 64) * 16;
   if (block < m && t < 6)
     reinterpret_cast<H4 *>(g.beta + block * 24)[t] =
         reinterpret_cast<const H4 *>(g.bfg + block * 280)[t];
@@ -132,30 +141,54 @@ __device__ __forceinline__ void fg_tile(GateArgs g, int block, int m) {
   }
 }
 
-// Independent CTAs: no grid barrier or change to the pending SSM cursor.
-template <int steps>
-__global__ __launch_bounds__(256) void conv_kda_fg(Args a, H *out, GateArgs g,
-                                                   int rows) {
+template <int Steps, int Threads>
+__global__ __launch_bounds__(Threads) void conv_kda_fg(Args a, H *out, GateArgs g,
+                                                      int rows) {
+  static_assert(Threads % 64 == 0 && 9216 % (Threads * 2) == 0 &&
+                3072 % columns<Threads> == 0);
   const int id = blockIdx.x;
-  // Issue the 96 independent F/G tiles first to overlap their weight loads
-  // with the subsequent convolution tiles. Each tile has a unique output.
-  if (id < 96)
-    fg_tile(g, id, rows * steps);
+  if (id < gate_tiles<Threads>) {
+    fg_tile<Threads>(g, id, rows * Steps);
+  } else {
+    const int tile = id - gate_tiles<Threads>;
+    conv_tile<Steps>(a, out, tile / conv_tiles<Threads>,
+                     tile % conv_tiles<Threads>);
+  }
+}
+
+template <int Steps, int Threads>
+void launch(const Args *a, H *out, const GateArgs *g, int rows,
+            hipStream_t stream) {
+  const int blocks = gate_tiles<Threads> + rows * conv_tiles<Threads>;
+  conv_kda_fg<Steps, Threads><<<blocks, Threads, 0, stream>>>(*a, out, *g, rows);
+}
+
+template <int Steps>
+void dispatch(const Args *a, H *out, const GateArgs *g, int rows, int cus,
+              hipStream_t stream) {
+  // With four waves per block, a partial row beyond two CU rounds
+  // benefits from finer tiles. Short windows spanning two 16-row MMAC
+  // tiles have enough independent work for two waves per block.
+  const int tail = gate_tiles<256> + rows * conv_tiles<256> - 2 * cus;
+  if (tail > 0 && tail < conv_tiles<256>)
+    launch<Steps, 192>(a, out, g, rows, stream);
+  else if (Steps == 4 && rows * Steps > 16)
+    launch<Steps, 128>(a, out, g, rows, stream);
   else
-    conv_tile<steps>(a, out, (id - 96) / 18, (id - 96) % 18);
+    launch<Steps, 256>(a, out, g, rows, stream);
 }
 
 } // namespace
 
 extern "C" int launch_kda_conv_fg(const Args *a, H *out, const GateArgs *g,
-                                  int rows, int steps, hipStream_t stream) {
+                                  int rows, int steps, int cus,
+                                  hipStream_t stream) {
   if (a->strides[3] != 9216 || (steps != 4 && steps != 6) || rows < 1 ||
       rows * steps < 8 || rows * steps > 24)
     return hipErrorInvalidValue;
-  const int blocks = rows * 18 + 96;
   if (steps == 6)
-    conv_kda_fg<6><<<blocks, 256, 0, stream>>>(*a, out, *g, rows);
+    dispatch<6>(a, out, g, rows, cus, stream);
   else
-    conv_kda_fg<4><<<blocks, 256, 0, stream>>>(*a, out, *g, rows);
+    dispatch<4>(a, out, g, rows, cus, stream);
   return hipGetLastError();
 }
