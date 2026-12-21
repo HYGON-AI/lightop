@@ -10,6 +10,11 @@
 
 #include <limits>
 
+extern "C" int lightop_ipc_pull_rank_major(
+    void* output, const void* input, void* local_slot_buf, const uint64_t* peers,
+    int32_t* signal, int rank, int64_t slot_offset, int64_t bytes,
+    int blocks_per_peer, void* stream_ptr);
+
 namespace lightop::communication {
 namespace {
 
@@ -167,6 +172,45 @@ void ipc_copy_local(int64_t local_address, const at::Tensor& output) {
             <<<tiles, kThreads, 0, stream.stream()>>>(source, target, count, block);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void ipc_pull_rank_major(const at::Tensor& output, const at::Tensor& input,
+                         int64_t local_slot_address, const at::Tensor& peers,
+                         int64_t signal_address, int64_t rank, int64_t slot_offset,
+                         int64_t blocks_per_peer) {
+    TORCH_CHECK(output.is_cuda() && input.is_cuda() && output.device() == input.device() &&
+                    output.is_contiguous() && input.is_contiguous(),
+                "ipc_pull_rank_major requires contiguous device output and input tensors");
+    TORCH_CHECK(peers.device() == input.device() && peers.is_contiguous() && peers.dim() == 1 &&
+                    peers.numel() == 8 && peers.scalar_type() == at::kLong,
+                "ipc_pull_rank_major requires contiguous int64[8] peer addresses on input device");
+    const int64_t bytes = input.nbytes();
+    TORCH_CHECK(bytes > 0 && bytes <= (4LL << 20) && output.nbytes() == 8 * bytes,
+                "ipc_pull_rank_major requires 0 < input.nbytes() <= 4MiB and output.nbytes() == 8 * input.nbytes()");
+    TORCH_CHECK(local_slot_address > 0 && signal_address > 0 && (signal_address & 3) == 0 &&
+                    rank >= 0 && rank < 8 && slot_offset >= 0 && slot_offset <= (4LL << 20) &&
+                    blocks_per_peer >= 1 && blocks_per_peer <= 64,
+                "ipc_pull_rank_major invalid address, rank, slot_offset, or blocks_per_peer");
+    TORCH_CHECK(((reinterpret_cast<uintptr_t>(output.data_ptr()) |
+                  reinterpret_cast<uintptr_t>(input.data_ptr()) |
+                  static_cast<uintptr_t>(local_slot_address) |
+                  static_cast<uint64_t>(slot_offset) |
+                  static_cast<uint64_t>(bytes)) & 15) == 0,
+                "ipc_pull_rank_major requires 16-byte aligned pointers, slot_offset, and byte count");
+    const c10::cuda::CUDAGuard guard(input.device());
+    const auto stream = at::cuda::getCurrentCUDAStream(input.get_device());
+    const int rc = lightop_ipc_pull_rank_major(
+        output.data_ptr(),
+        input.data_ptr(),
+        reinterpret_cast<void*>(local_slot_address),
+        reinterpret_cast<const uint64_t*>(peers.data_ptr<int64_t>()),
+        reinterpret_cast<int32_t*>(signal_address),
+        static_cast<int>(rank),
+        slot_offset,
+        bytes,
+        static_cast<int>(blocks_per_peer),
+        stream.stream());
+    TORCH_CHECK(rc == 0, "ipc_pull_rank_major launch failed with HIP status ", rc);
 }
 
 }  // namespace lightop::communication
