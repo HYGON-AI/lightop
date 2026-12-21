@@ -146,8 +146,7 @@ __device__ __forceinline__ F2 exp_parts(float v) {
   constexpr float log2e = 0x1.715476p+0f;
   const bool tiny = v * log2e < -126.0f;
   float arg = __builtin_fmaf(v, log2e, tiny ? 64.0f : 0.0f);
-  float e;
-  asm("v_exp_f32 %0, %1" : "=v"(e) : "v"(arg));
+  float e = __builtin_amdgcn_exp2f(arg);
   return F2{e, tiny ? 0x1p-64f : 1.0f};
 }
 

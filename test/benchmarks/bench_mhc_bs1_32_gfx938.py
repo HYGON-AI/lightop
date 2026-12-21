@@ -1,6 +1,6 @@
 """gfx938 DSPARK VERIFY, 6 rows per local request. Run with an allocated card.
 
-HIP_VISIBLE_DEVICES=0 python3 bench_mhc_bs1_32_gfx938.py --run-hcu
+HIP_VISIBLE_DEVICES=0 python3 test/benchmarks/bench_mhc_bs1_32_gfx938.py --run-hcu
 The Triton reference follows the gfx938 fallback in /opt/sglang-das.
 The two direct LightOp calls must both return True.
 This measures isolated kernels, not service latency or model accuracy.
@@ -81,6 +81,8 @@ def sweep(args, report):
     from lightop import op
 
     from sglang.kernels.ops.layernorm import mhc_boundary_hip as hc
+    if not hasattr(hc, "_rmsnorm_per_token_quant_sinkhorn_kernel"):
+        from hcu_sglang.models.deepseek.current_v4.hcu_backend import mhc_boundary_hip as hc
     rms = hc
 
     if not torch.version.hip or torch.cuda.device_count() != 1:
@@ -154,7 +156,7 @@ def sweep(args, report):
             x, res, post, comb, pre, w, out, y, mix, sq = item
             p, c = x is not None, pre is not None
             a = x if p else res
-            # The container's gfx938 fallback keeps BLOCK_M=16 and two waves.
+            # Use the reference module's launch configuration.
             cfg = dict(BLOCK_M=hc._HC_BOUNDARY_BLOCK_M, num_warps=hc._HC_BOUNDARY_NUM_WARPS,
                        num_stages=hc._HC_BOUNDARY_NUM_STAGES)
             row["triton_hc"] = cfg
@@ -273,17 +275,17 @@ def sweep(args, report):
                 orders.append(rng.choice((TAGS, TAGS[::-1])))
             rng.shuffle(orders)
             start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
-            start.record(stream)
-            end.record(stream)
+            start.record()
+            end.record()
             end.synchronize()
             for order in orders:
                 for tag in order:
                     graph = graphs[tag]
                     graph.replay()
-                    start.record(stream)
+                    start.record()
                     for _ in range(args.replays):
                         graph.replay()
-                    end.record(stream)
+                    end.record()
                     end.synchronize()
                     samples[tag].append(start.elapsed_time(end) * 1000 / (len(items) * args.replays))
             result = timing(samples, orders)

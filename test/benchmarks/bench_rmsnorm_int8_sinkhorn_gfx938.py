@@ -1,7 +1,7 @@
 """Compare the BS16 gfx938 INT8+Sinkhorn kernel with SGLang's Triton kernel.
 
 Run only with an allocated card and both modules on the Python import path.
-    HIP_VISIBLE_DEVICES=0 python3 bench.py --run-hcu --output bench-result.json
+    HIP_VISIBLE_DEVICES=0 python3 test/benchmarks/bench_rmsnorm_int8_sinkhorn_gfx938.py --run-hcu --installed --output bench-result.json
 """
 
 import argparse
@@ -60,6 +60,8 @@ def run(args, report, save):
 
     import triton
     from sglang.kernels.ops.layernorm import mhc_boundary_hip as mhc
+    if not hasattr(mhc, "_rmsnorm_per_token_quant_sinkhorn_kernel"):
+        from hcu_sglang.models.deepseek.current_v4.hcu_backend import mhc_boundary_hip as mhc
     if args.installed:
         from lightop import op as native
     else:
@@ -183,8 +185,8 @@ def run(args, report, save):
             for graph in graphs.values():
                 graph.replay()
         start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
-        start.record(stream)
-        end.record(stream)
+        start.record()
+        end.record()
         end.synchronize()
         samples = {tag: [] for tag in VARIANTS}
         orders = [VARIANTS, VARIANTS[::-1]] * (args.rounds // 2)
@@ -195,10 +197,10 @@ def run(args, report, save):
             for tag in order:
                 graph = graphs[tag]
                 graph.replay()
-                start.record(stream)
+                start.record()
                 for _ in range(args.replays):
                     graph.replay()
-                end.record(stream)
+                end.record()
                 end.synchronize()
                 elapsed = start.elapsed_time(end) * 1000 / (CALLS * args.replays)
                 if not math.isfinite(elapsed) or elapsed <= 0:
