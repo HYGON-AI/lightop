@@ -6,6 +6,7 @@
 #include "paged_mqa_logits_impl.hpp"
 #include "paged_mqa_logits_fp8_impl.hpp"
 #include "paged_mqa_logits_int8_impl.hpp"
+#include "paged_mqa_logits_decode_int8.hpp"
 
 #include "hip/hip_runtime.h"
 #include "hip/hip_fp16.h"
@@ -131,6 +132,22 @@ torch::Tensor indexer_logits_paged_int8(
     const int64_t stride = (max_context_len + 3) / 4 * 4;
     auto output = torch::empty({rows, stride}, weights.options());
     if (!rows || !max_context_len) return output.slice(1, 0, max_context_len);
+
+    // Decode only consumes the valid prefix. Keep the general kernel for
+    // clean logits, indirect tables and logical Prefill candidates.
+    if (!separated_cache && cache_pages > 0 && block_table.size(1) > 0 &&
+        storage_page == 64 && heads == 32 &&
+        !candidate_blocks && !request_indices && !cand_lens && !clean_logits &&
+        decode_indexer::launch_if_supported(
+            q.data_ptr<int8_t>(), reinterpret_cast<const uint8_t*>(cache.data_ptr()),
+            weights.data_ptr<float>(), context_lens.data_ptr<int32_t>(),
+            block_table.data_ptr<int32_t>(), output.data_ptr<float>(), rows,
+            max_context_len, stride, block_table.size(1), block_table.stride(0),
+            cache_pages, table_block_size, device_properties.multiProcessorCount,
+            at::hip::getCurrentHIPStream().stream())) {
+        TORCH_CHECK(hipGetLastError() == hipSuccess, "Decode INT8 MQA launch failed");
+        return output.slice(1, 0, max_context_len);
+    }
 
     const float* scales_ptr = separated_cache ? cache_scales->data_ptr<float>() : nullptr;
     const int32_t* req_idx_ptr = request_indices ? request_indices->data_ptr<int32_t>() : nullptr;
