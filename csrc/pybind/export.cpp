@@ -1428,6 +1428,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &hipblaslt_gemm_v2::hipblaslt_gemm_per_token_per_tensor,
         py::arg("a"), py::arg("weight"), py::arg("activation_scale"),
         py::arg("weight_scale"), py::arg("bias") = py::none());
+  py::register_local_exception<hipblaslt_gemm::Unavailable>(
+      m, "HipBlasLtUnavailableError", PyExc_RuntimeError);
   m.def("_lmslimquant_hipblaslt_gemm_channelwise",
         &hipblaslt_gemm_v2::hipblaslt_gemm_channelwise);
   m.def("_lmslimquant_hipblaslt_gemm_channelwise_kme",
