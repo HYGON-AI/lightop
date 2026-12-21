@@ -38,9 +38,9 @@ __launch_bounds__(Threads) void masked_swiglu(const B8 *x, Q8 *q, float *scales,
 
 extern "C" int lightop_swiglu_masked(const B8 *x, Q8 *q, float *scales,
                                     const int *counts, int experts,
-                                    int capacity, int nan_column,
+                                    int capacity, int nan_column, int blocks,
                                     hipStream_t stream) {
-  masked_swiglu<<<64, Threads, 0, stream>>>(x, q, scales, counts, experts,
-                                            capacity, nan_column);
+  masked_swiglu<<<blocks, Threads, 0, stream>>>(
+      x, q, scales, counts, experts, capacity, nan_column);
   return hipGetLastError();
 }
