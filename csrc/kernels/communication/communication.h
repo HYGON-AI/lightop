@@ -18,7 +18,26 @@ void ipc_all_gather_stage(const at::Tensor& input, int64_t local_address, int64_
 void ipc_all_gather_pull(const at::Tensor& peers, const at::Tensor& output, int64_t slot_words,
                          int64_t words, int64_t block, int64_t local_rank, int64_t row_words,
                          bool expand_bf16);
+void ipc_pull_rank_major(const at::Tensor& output, const at::Tensor& input,
+                         int64_t local_slot_address, const at::Tensor& peers,
+                         int64_t signal_address, int64_t rank, int64_t slot_offset,
+                         int64_t blocks_per_peer = 8);
 void ipc_copy_local(int64_t local_address, const at::Tensor& output);
+
+int64_t moe_int8_dispatch_workspace_bytes();
+void moe_int8_dispatch(const at::Tensor& peers, int64_t address, int64_t rank,
+                       const at::Tensor& x, const at::Tensor& ids, const at::Tensor& y,
+                       const at::Tensor& scales, const at::Tensor& counts, const at::Tensor& src,
+                       const at::Tensor& ranges, const std::optional<at::Tensor>& weights,
+                       int64_t meta, int64_t meta_bytes, int64_t workspace_bytes,
+                       bool wave_prefix);
+void moe_int8_combine_compact(const at::Tensor& peer_meta, const at::Tensor& peer_data,
+                              const at::Tensor& peer_epoch, int64_t meta, int64_t data,
+                              int64_t epoch, const at::Tensor& down, const at::Tensor& src,
+                              const at::Tensor& ranges, const at::Tensor& ids,
+                              const at::Tensor& weights, const at::Tensor& out, int64_t rank,
+                              int64_t capacity, int64_t meta_bytes, int64_t data_bytes,
+                              int64_t epoch_bytes, bool published);
 
 void moe_int8_combine_send(const at::Tensor& peers, const at::Tensor& inverse,
                            const at::Tensor& weights, const at::Tensor& down, int64_t cap,

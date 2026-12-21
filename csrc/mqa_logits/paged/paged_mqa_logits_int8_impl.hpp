@@ -22,14 +22,32 @@ union i8x16_t {
 };
 
 inline __device__ __forceinline__ void builtin_i8_mmac(const int8x8_t& reg_a, const int8x8_t& reg_b, int32x4_t& reg_c) {
-#if defined(__gfx936__) || (defined(__gfx928__) || defined(__gfx92a__))
-    const auto* a = reinterpret_cast<const long*>(&reg_a);
-    const auto* b = reinterpret_cast<const long*>(&reg_b);
-    reg_c = HCU_MMAC_I32_I8(*a, *b, reg_c);
-#elif defined(__gfx938__)
-    const auto a = *reinterpret_cast<const intx2*>(&reg_a);
-    const auto b = *reinterpret_cast<const intx2*>(&reg_b);
+#if __has_builtin(__builtin_hcu_mmac_i32_16x16x32_i8_lit_clamp_lts)
+    const auto a = __builtin_bit_cast(intx2, reg_a);
+    const auto b = __builtin_bit_cast(intx2, reg_b);
     reg_c = __builtin_hcu_mmac_i32_16x16x32_i8_lit_clamp_lts(a, b, reg_c, false, false, false);
+#elif __has_builtin(__builtin_hcu_mmac_i32_16x16x32_i8_clamp)
+    reg_c = __builtin_hcu_mmac_i32_16x16x32_i8_clamp(
+        __builtin_bit_cast(intx2, reg_a), __builtin_bit_cast(intx2, reg_b), reg_c, 0);
+#elif __has_builtin(__builtin_amdgcn_mmac_i32_16x16x32i8)
+    reg_c = __builtin_amdgcn_mmac_i32_16x16x32i8(
+        __builtin_bit_cast(long, reg_a), __builtin_bit_cast(long, reg_b), reg_c);
+#else
+    // Wave64 fallback for the same 16x16x32 dot products. Each group of
+    // 16 lanes supplies eight consecutive K values per row and column.
+    const int lane = threadIdx.x % 64;
+#pragma unroll 1
+    for (int part = 0; part < 4; ++part) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int a = __shfl(int(reg_a[k]), 16 * part + lane % 16, 64);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int b = __shfl(int(reg_b[k]), 16 * part + 4 * j + lane / 16, 64);
+                reg_c[j] += a * b;
+            }
+        }
+    }
 #endif
 }
 

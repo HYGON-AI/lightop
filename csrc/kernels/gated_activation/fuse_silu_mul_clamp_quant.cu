@@ -105,13 +105,14 @@ __device__ __forceinline__ scalar_t swiglu_apply_smooth(
 }
 
 #ifdef USE_ROCM
-template <int kWavesPerRow>
+template <int kWavesPerRow, int kHidden = 2304>
 __global__ void swiglu_compact_rows(
     const c10::BFloat16* __restrict__ input, int8_t* __restrict__ output,
     float* __restrict__ scales, const int32_t* __restrict__ masked_m,
     int experts, int capacity, float limit) {
   using BF16 = c10::BFloat16;
-  constexpr int kHidden = 2304;
+  static_assert(kWavesPerRow == 1 || kWavesPerRow == 2 || kWavesPerRow == 4);
+  static_assert(kHidden % 4 == 0);
   constexpr int kVec = 4;
   constexpr int kWorkers = kWavesPerRow * 64;
   constexpr int kChunks = (kHidden + kWorkers * kVec - 1) / (kWorkers * kVec);
@@ -125,6 +126,7 @@ __global__ void swiglu_compact_rows(
   const int lane = threadIdx.x & 63;
   const int wave = threadIdx.x / 64;
   // Flatten the valid expert rows using one prefix sum per wave.
+  // With multiple waves per row the whole block must own one row.
   int prefix =
       lane < experts ? ::max(0, ::min(masked_m[lane], capacity)) : 0;
 #pragma unroll
@@ -136,7 +138,7 @@ __global__ void swiglu_compact_rows(
   const int total = __shfl(prefix, 63, 64);
   const int rows_per_block = blockDim.x / kWorkers;
   const int worker = threadIdx.x % kWorkers;
-  __shared__ float wave_max[2];
+  __shared__ float wave_max[kWavesPerRow];
   for (int task = blockIdx.x * rows_per_block + threadIdx.x / kWorkers;
        task < total; task += gridDim.x * rows_per_block) {
     const int expert = __popcll(__ballot(prefix <= task));
@@ -166,11 +168,13 @@ __global__ void swiglu_compact_rows(
 #pragma unroll
     for (int delta = 32; delta > 0; delta /= 2)
       row_max = fmaxf(row_max, __shfl_xor(row_max, delta, 64));
-    if constexpr (kWavesPerRow == 2) {
+    if constexpr (kWavesPerRow > 1) {
       if (lane == 0)
         wave_max[wave] = row_max;
       __syncthreads();
       row_max = fmaxf(wave_max[0], wave_max[1]);
+      if constexpr (kWavesPerRow == 4)
+        row_max = fmaxf(row_max, fmaxf(wave_max[2], wave_max[3]));
     }
     row_max = fmaxf(row_max, 1.0e-10f);
     if (worker == 0)
@@ -188,9 +192,9 @@ __global__ void swiglu_compact_rows(
         *reinterpret_cast<OutputVec*>(output + offset + col) = q;
       }
     }
-    // Both waves must finish reading wave_max before either wave reuses it
+    // All waves must finish reading wave_max before any wave reuses it
     // for the next grid-stride task. Keep this barrier inside the loop.
-    if constexpr (kWavesPerRow == 2)
+    if constexpr (kWavesPerRow > 1)
       __syncthreads();
   }
 }
@@ -940,6 +944,24 @@ static void fuse_silu_mul_clamp_quant_impl(
           expect_m >= 0 ? int64_t(expect_m) : tokens_per_expert;
 #ifdef USE_ROCM
       if constexpr (round_silu) {
+        // EP8 decode can promote the launch hint to 64. The device-side
+        // per-expert counts still determine all work, including hot experts.
+        if (num_experts == 64 && tokens_per_expert == 1024 && d == 2048 &&
+            ((expect_m >= 1 && expect_m <= 8) || expect_m == 64) &&
+            input.scalar_type() == at::kBFloat16 && !use_gelu &&
+            !smooth_scale_ptr && std::isfinite(limit) &&
+            reinterpret_cast<uintptr_t>(input.data_ptr()) % 8 == 0 &&
+            reinterpret_cast<uintptr_t>(output.data_ptr()) % 4 == 0 &&
+            at::cuda::getDeviceProperties(input.get_device())->warpSize == 64) {
+          const at::cuda::OptionalCUDAGuard guard(device_of(input));
+          const auto stream = at::cuda::getCurrentCUDAStream();
+          swiglu_compact_rows<4, 2048><<<320, 256, 0, stream>>>(
+              input.data_ptr<c10::BFloat16>(), output.data_ptr<int8_t>(),
+              scales.data_ptr<float>(), mask_ptr, num_experts,
+              tokens_per_expert, static_cast<float>(limit));
+          C10_CUDA_KERNEL_LAUNCH_CHECK();
+          return;
+        }
         if (prefill_fast && num_experts == 1 && d == 2304 && !use_gelu &&
             !smooth_scale_ptr && input.scalar_type() == at::kBFloat16 &&
             std::isfinite(limit) &&

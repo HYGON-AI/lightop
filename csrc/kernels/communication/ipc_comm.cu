@@ -243,6 +243,31 @@ __attribute__((visibility("default"))) int lightop_ipc_allgather(
     return static_cast<int>(hipGetLastError());
 }
 
+// Rank-major IPC all-gather pull with caller-selected blocks per peer.
+// Keep the same stage, generation barrier and rank-major vector layout as lightop_ipc_allgather.
+__attribute__((visibility("default"))) int lightop_ipc_pull_rank_major(
+    void* output, const void* input, void* local_slot_buf, const uint64_t* peers,
+    int32_t* signal, int rank, int64_t slot_offset, int64_t bytes,
+    int blocks_per_peer, void* stream_ptr) {
+    if (!output || !input || !local_slot_buf || !peers || !signal ||
+        rank < 0 || rank >= kNumRanks || bytes <= 0 || bytes > (4LL << 20) ||
+        slot_offset < 0 || slot_offset > (4LL << 20) ||
+        ((uintptr_t(output) | uintptr_t(input) | uintptr_t(local_slot_buf) |
+          uint64_t(slot_offset) | uint64_t(bytes)) & 15) ||
+        (uintptr_t(peers) & 7) || (uintptr_t(signal) & 3) ||
+        blocks_per_peer < 1 || blocks_per_peer > 64) return -1;
+    const auto stream = reinterpret_cast<hipStream_t>(stream_ptr);
+    const int64_t n = bytes / sizeof(uint4);
+    const int blocks = n > 65536 ? 256 : int((n + 255) / 256);
+    hipLaunchKernelGGL(stage_copy_kernel<uint4>, dim3(blocks), dim3(256), 0, stream,
+                       static_cast<uint4*>(local_slot_buf), static_cast<const uint4*>(input), n);
+    hipLaunchKernelGGL(ipc_barrier_kernel, dim3(1), dim3(64), 0, stream, signal);
+    hipLaunchKernelGGL(ipc_pull_rank_major_kernel<uint4>, dim3(blocks_per_peer, kNumRanks),
+                       dim3(256), 0, stream, static_cast<uint4*>(output),
+                       static_cast<const uint4*>(input), peers, rank, slot_offset, n);
+    return static_cast<int>(hipGetLastError());
+}
+
 }  // extern "C"
 
 namespace {

@@ -182,10 +182,14 @@ def paged_mqa_logits_fp4(q, q_sf, kv_cache, weights, context_lens, block_table,
     visible prefix. Each row only needs its visible table entries filled.
     With at least PAGED_MQA_LOGITS_FP4_PAIR_MIN_REQUESTS requests the
     schedule uses paired routes; fewer requests use individual row routes.
-    The long dense persistent path can reuse same-request rows with either
-    layout on gfx936 (80 CUs) and gfx938 (64 CUs). gfx936 uses BF16 MMAC and
-    uses 320 or 640 CTAs depending on batch and live split count. A legacy schedule must be planned on
-    paged_mqa_logits_route_lens(context_lens, n) instead of context_lens.
+    On gfx938, long dense H=32 inputs with six rows per request can reuse
+    a KV tile across all six rows. This path partitions the work on device
+    independently of schedule_meta and the physical CU count. Pass the
+    actual CU count when building metadata with get_paged_mqa_logits_fp4_metadata.
+    Other long dense inputs can use the existing row-reuse path on gfx936
+    (80 CUs) and gfx938 (64 CUs). gfx936 uses BF16 MMAC and 320 or 640 CTAs
+    depending on batch and live split count. A legacy schedule must be planned
+    on paged_mqa_logits_route_lens(context_lens, n) instead of context_lens.
     """
     from .. import op
     if not hasattr(op, "paged_mqa_logits_fp4"):
@@ -817,7 +821,7 @@ def mqa_logits_topk_sampled_int8(
     )
 
 
-__all__ = list(dict.fromkeys([*__all__, "mqa_logits_topk_sampled_int8"]))
+__all__ = list(dict.fromkeys([*__all__, "mqa_logits_topk_sampled_int8", "sampled_mqa_logits_top512_int8"]))
 
 
 def paged_mqa_topk_sampled_int8(q, kv, weights, lengths, block_table,
@@ -855,7 +859,30 @@ def paged_mqa_topk_sampled_int8(q, kv, weights, lengths, block_table,
     )
 
 
-def request_paged_mqa_logits_int8(query, keys, scales, weights, positions, requests, valid, table, width):
+def sampled_mqa_logits_top512_int8(q, k, weights, kv_scale, ends, target, capacity=0):
+    """Exact position-ordered causal Top-512 INT8 MQA selection with sampled gating.
+
+    Returns ``(indices, retry_rows, retry_count, candidate_counts)``:
+      - ``indices`` (``int32[M, 512]``): ascending Top-512 causal key indices for
+        succeeded rows (padded with ``-1`` when ``ends[r] < 512``); filled with
+        ``-1`` for rows recorded in ``retry_rows[:retry_count[0]]``.
+      - ``retry_rows`` (``int32[M]``): first ``retry_count[0]`` entries list row
+        indices whose candidate count was ``< 512`` or ``> capacity`` and require
+        dense fallback.
+      - ``retry_count`` (``int32[1]``): number of rows requiring fallback.
+      - ``candidate_counts`` (``int32[M]``): emitted candidate count per row.
+    """
+    from .. import op
+
+    return op.sampled_mqa_logits_top512_int8(
+        q, k, weights, kv_scale, ends, target, capacity,
+    )
+
+
+def request_paged_mqa_logits_int8(
+    query, keys, scales, weights, positions, requests, valid, table, width,
+    persistent_group_size=0, persistent_blocks=0,
+):
     """Score paged INT8 index keys and return FP32 logits and per-query lengths.
 
     Keys and scales may be views of packed storage with independent row strides.
@@ -865,6 +892,7 @@ def request_paged_mqa_logits_int8(query, keys, scales, weights, positions, reque
 
     return op.request_paged_mqa_logits_int8(
         query, keys, scales, weights, positions, requests, valid, table, width,
+        persistent_group_size, persistent_blocks,
     )
 
 

@@ -12,6 +12,7 @@
 #include "ATen/Dispatch.h"
 #include <ATen/hip/HIPContext.h>
 #include <algorithm>
+#include <type_traits>
 
 #include "device_runtime.h"
 #include "exception.h"
@@ -914,64 +915,111 @@ __device__ __forceinline__ int64_t load_index(const void* base, bool wide, int64
 }
 
 // LightOp's paged INT8 MMAC maps one wave to 16 physical keys and 16 heads.
-// H32 uses the same mapping twice for H32, gathering rows from its ratio-4 token
+// H32 uses the same mapping twice, gathering rows from its ratio-4 token
 // table and reading K and scale through separate (possibly interleaved) views.
-template<typename TableIndex>
+template<typename TableIndex, int QueriesPerWave, bool Aligned = false>
 __global__ void request_paged_mqa_logits_int8_kernel(
         const int8_t* __restrict__ q, const int8_t* __restrict__ keys, const float* __restrict__ scales,
         const float* __restrict__ weights, const void* positions, bool wide_pos, const void* requests,
         bool wide_req, const bool* __restrict__ valid, const TableIndex* __restrict__ table,
         int64_t num_requests, int64_t table_stride, int64_t slots, int64_t key_stride, int64_t scale_stride,
         int width, int batch, float* __restrict__ scores, int32_t* __restrict__ lengths) {
-    const int row = blockIdx.z * gridDim.y + blockIdx.y;
-    if (row >= batch) return;
+    const int first_row = (blockIdx.z * gridDim.y + blockIdx.y) * QueriesPerWave;
+    if (first_row >= batch) return;
     const int wave = threadIdx.x / 64, lane = threadIdx.x % 64;
     const int token = lane % 16, part = lane / 16;
-    const int first = blockIdx.x * 64 + wave * 16;
-    const int64_t req = load_index(requests, wide_req, row);
-    const int64_t pos = load_index(positions, wide_pos, row);
-    const int64_t last = int64_t(width) * 4 - 1;
-    const int length = valid[row] && req >= 0 && req < num_requests && pos >= 0
-        ? static_cast<int>(((pos < last ? pos : last) + 1) / 4) : 0;
-    if (blockIdx.x == 0 && threadIdx.x == 0) lengths[row] = length;
-    // The selector masks by length; the suffix in scores is unspecified.
-    if (first >= length) return;
+    constexpr int kKeysPerBlock = Aligned ? 16 : 64;
+    const int first = blockIdx.x * kKeysPerBlock + wave * 16;
     const int col = first + token;
-    const int64_t raw = col < length ? table[req * table_stride + int64_t(col) * 4 + 3] : -1;
-    const int64_t slot = raw >= 0 ? raw / 4 : -1;
-    const bool keep = slot >= 0 && slot < slots;
+    const int64_t last = int64_t(width) * 4 - 1;
+    int length[QueriesPerWave] = {};
+    int64_t request[QueriesPerWave];
+    int64_t slot[QueriesPerWave];
+    bool any_active = false;
+#pragma unroll
+    for (int query = 0; query < QueriesPerWave; ++query) {
+        const int row = first_row + query;
+        request[query] = -1;
+        slot[query] = -1;
+        if (row >= batch) continue;
+        const int64_t req = load_index(requests, wide_req, row);
+        const int64_t pos = load_index(positions, wide_pos, row);
+        request[query] = req;
+        length[query] = valid[row] && req >= 0 && req < num_requests && pos >= 0
+            ? static_cast<int>(((pos < last ? pos : last) + 1) / 4) : 0;
+        if (blockIdx.x == 0 && threadIdx.x == 0) lengths[row] = length[query];
+        any_active |= first < length[query];
+        if (col >= length[query]) continue;
+        // A shorter first row cannot supply a slot for later visible columns.
+        if (query > 0 && req == request[0] && col < length[0]) {
+            slot[query] = slot[0];
+        } else {
+            const int64_t raw = table[req * table_stride + int64_t(col) * 4 + 3];
+            const int64_t physical = raw >= 0 ? raw / 4 : -1;
+            slot[query] = physical >= 0 && physical < slots ? physical : -1;
+        }
+    }
+    // The selector masks by length, so there is no need to write the suffix.
+    if (!any_active) return;
 
-    int32x4_t dots[2] = {};
+    int32x4_t dots[QueriesPerWave][2] = {};
 #pragma unroll
     for (int stage = 0; stage < 2; ++stage) {
         const int segment = stage * 64 + part * 16;
-        i8x16_t key = {};
-        if (keep) __builtin_memcpy(&key, keys + slot * key_stride + segment, sizeof(key));
-#pragma unroll
-        for (int half = 0; half < 2; ++half) {
-            i8x16_t query;
-            __builtin_memcpy(&query, q + int64_t(row) * 4096 + (half * 16 + token) * 128 + segment, sizeof(query));
-            builtin_i8_mmac(key.front, query.front, dots[half]);
-            builtin_i8_mmac(key.rear, query.rear, dots[half]);
+        i8x16_t first_key = {};
+        if (slot[0] >= 0) {
+            const auto* row = keys + slot[0] * key_stride + segment;
+            if constexpr (Aligned)
+                __builtin_memcpy(&first_key, __builtin_assume_aligned(row, 4), sizeof(first_key));
+            else
+                __builtin_memcpy(&first_key, row, sizeof(first_key));
         }
-    }
-    // The ordinary paged epilogue reduces four partial sums. Ratio-4 paged index shares the
-    // head-by-head FP32 FMA order with prefill, including at Top256 ties.
-    float sum = 0.f;
 #pragma unroll
-    for (int half = 0; half < 2; ++half) {
+        for (int query = 0; query < QueriesPerWave; ++query) {
+            if (first >= length[query]) continue;
+            i8x16_t key = first_key;
+            if (query > 0 && slot[query] != slot[0]) {
+                key = {};
+                if (slot[query] >= 0)
+                    __builtin_memcpy(&key, keys + slot[query] * key_stride + segment, sizeof(key));
+            }
+            const int64_t row_offset = int64_t(first_row + query) * 4096;
 #pragma unroll
-        for (int item = 0; item < 4; ++item) {
-#pragma unroll
-            for (int group = 0; group < 4; ++group) {
-                int dot = __shfl(dots[half][item], group * 16 + token, 64);
-                float w = weights[row * 32 + half * 16 + item * 4 + group];
-                sum = fmaf(fmaxf(static_cast<float>(dot), 0.f), w, sum);
+            for (int half = 0; half < 2; ++half) {
+                i8x16_t operand;
+                const auto* qtile = q + row_offset + (half * 16 + token) * 128 + segment;
+                if constexpr (Aligned)
+                    __builtin_memcpy(&operand, __builtin_assume_aligned(qtile, 16), sizeof(operand));
+                else
+                    __builtin_memcpy(&operand, qtile, sizeof(operand));
+                builtin_i8_mmac(key.front, operand.front, dots[query][half]);
+                builtin_i8_mmac(key.rear, operand.rear, dots[query][half]);
             }
         }
     }
-    if (part == 0 && col < length) {
-        scores[int64_t(row) * width + col] = keep ? sum * scales[slot * scale_stride] : -INFINITY;
+    // The ordinary paged epilogue reduces four partial sums. The ratio-4 path shares the
+    // head-by-head FP32 FMA order with prefill, including at Top256 ties.
+#pragma unroll
+    for (int query = 0; query < QueriesPerWave; ++query) {
+        if (first >= length[query]) continue;
+        const int row = first_row + query;
+        float sum = 0.f;
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+#pragma unroll
+            for (int item = 0; item < 4; ++item) {
+#pragma unroll
+                for (int group = 0; group < 4; ++group) {
+                    int dot = __shfl(dots[query][half][item], group * 16 + token, 64);
+                    float w = weights[row * 32 + half * 16 + item * 4 + group];
+                    sum = fmaf(fmaxf(static_cast<float>(dot), 0.f), w, sum);
+                }
+            }
+        }
+        if (part == 0 && col < length[query]) {
+            scores[int64_t(row) * width + col] =
+                slot[query] >= 0 ? sum * scales[slot[query] * scale_stride] : -INFINITY;
+        }
     }
 }
 
@@ -1063,10 +1111,109 @@ torch::Tensor exact_rms_norm(const torch::Tensor& x, double eps) {
     return out;
 }
 
+namespace {
+__device__ __forceinline__ float paged_persistent_score(
+        const i8x16_t (&key)[2], const i8x16_t (&query)[2][2],
+        const float* weights, int token) {
+    int32x4_t dot[2] = {};
+#pragma unroll
+    for (int s = 0; s < 2; ++s) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            builtin_i8_mmac(key[s].front, query[s][h].front, dot[h]);
+            builtin_i8_mmac(key[s].rear, query[s][h].rear, dot[h]);
+        }
+    }
+    float sum = 0.f;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const int d = __shfl(dot[h][i], g * 16 + token, 64);
+                sum = fmaf(fmaxf(float(d), 0.f), weights[h * 16 + i * 4 + g], sum);
+            }
+        }
+    }
+    return sum;
+}
+
+template <int V, class Id>
+__global__ void request_paged_mqa_logits_int8_persistent_kernel(
+        const int8_t* __restrict__ q, const int8_t* __restrict__ keys,
+        const float* __restrict__ scales, const float* __restrict__ weights,
+        const void* pos, bool pos64, const void* req, bool req64, const bool* valid,
+        const Id* table, int64_t nreq, int64_t pitch, int64_t slots, int64_t ks, int64_t ss,
+        int width, float* scores, int* lengths) {
+    const int row = blockIdx.y * V;
+    const int lane = threadIdx.x & 63, token = lane & 15, part = lane >> 4;
+    const int begin = blockIdx.x * 64 + (threadIdx.x >> 6) * 16;
+    int length[V], limit = 0;
+    int64_t request[V], common = -1;
+    bool share = true;
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        const int64_t r = load_index(req, req64, row + i), p = load_index(pos, pos64, row + i);
+        const int64_t last = int64_t(width) * 4 - 1;
+        const int n = valid[row + i] && r >= 0 && r < nreq && p >= 0
+            ? int(((p < last ? p : last) + 1) / 4) : 0;
+        if (!blockIdx.x && !threadIdx.x) lengths[row + i] = n;
+        length[i] = n;
+        request[i] = r;
+        if (n) {
+            if (common < 0) common = r;
+            share &= (r == common);
+            limit = n > limit ? n : limit;
+        }
+    }
+    if (begin >= limit) return;
+    i8x16_t query[V][2][2];
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int off = (h * 16 + token) * 128 + s * 64 + part * 16;
+                __builtin_memcpy(&query[i][s][h], q + int64_t(row + i) * 4096 + off, 16);
+            }
+        }
+    }
+    // Nonlinear groups can appear in padded graphs. Keep all request decisions
+    // on device and handle such groups one row at a time, without aliasing K.
+    for (int pass = 0; pass < (share ? 1 : V); ++pass) {
+        const int end = share ? limit : length[pass];
+        const int64_t r = share ? common : request[pass];
+        for (int first = begin; first < end; first += gridDim.x * 64) {
+            const int col = first + token;
+            const int64_t raw = col < end ? table[r * pitch + int64_t(col) * 4 + 3] : -1;
+            const int64_t slot = raw >= 0 ? raw / 4 : -1;
+            const bool keep = slot >= 0 && slot < slots;
+            i8x16_t key[2] = {};
+            if (keep) {
+                const auto* k = keys + slot * ks + part * 16;
+                __builtin_memcpy(key, k, 16);
+                __builtin_memcpy(key + 1, k + 64, 16);
+            }
+            const float scale = keep ? scales[slot * ss] : 0.f;
+#pragma unroll
+            for (int i = 0; i < V; ++i) {
+                if (!share && i != pass) continue;
+                float sum = paged_persistent_score(key, query[i], weights + (row + i) * 32, token);
+                if (!part && col < length[i])
+                    scores[int64_t(row + i) * width + col] = keep ? sum * scale : -INFINITY;
+            }
+        }
+    }
+}
+}  // namespace
+
 std::vector<torch::Tensor> request_paged_mqa_logits_int8(
         const torch::Tensor& q, const torch::Tensor& keys, const torch::Tensor& scales,
         const torch::Tensor& weights, const torch::Tensor& positions, const torch::Tensor& requests,
-        const torch::Tensor& valid, const torch::Tensor& table, int64_t width) {
+        const torch::Tensor& valid, const torch::Tensor& table, int64_t width,
+        int64_t persistent_group_size, int64_t persistent_blocks) {
     TORCH_CHECK(q.is_cuda() && q.scalar_type()==at::kChar && q.dim()==3 && q.size(1)==32 &&
                 q.size(2)==128 && q.is_contiguous(), "expected contiguous INT8 queries [B,32,128]");
     const int64_t batch=q.size(0);
@@ -1087,22 +1234,81 @@ std::vector<torch::Tensor> request_paged_mqa_logits_int8(
     for (const auto* v : {&positions,&requests,&valid})
         TORCH_CHECK(v->dim()==1 && v->size(0)==batch && v->is_contiguous(),"invalid paged batch metadata");
     const c10::DeviceGuard guard(q.device());
-    require_paged_index_device(q.get_device());
+    TORCH_CHECK(at::cuda::getDeviceProperties(q.get_device())->warpSize == 64,
+                "paged INT8 index requires wave64 for dot-product reductions");
     auto scores=torch::empty({batch,width},q.options().dtype(at::kFloat));
     auto lengths=torch::empty({batch},q.options().dtype(at::kInt));
-    const int grid_rows=static_cast<int>(std::min<int64_t>(batch,65535));
-    const dim3 grid((width+63)/64,grid_rows,(batch+grid_rows-1)/grid_rows);
-    auto stream=at::cuda::getCurrentCUDAStream();
-    auto launch=[&](auto table_ptr) {
-        request_paged_mqa_logits_int8_kernel<<<grid,256,0,stream>>>(
-            q.data_ptr<int8_t>(), keys.data_ptr<int8_t>(), scales.data_ptr<float>(), weights.data_ptr<float>(),
-            positions.data_ptr(), positions.scalar_type()==at::kLong, requests.data_ptr(),
-            requests.scalar_type()==at::kLong, valid.data_ptr<bool>(), table_ptr,table.size(0),table.stride(0),
-            keys.size(0),keys.stride(0),scales.stride(0),width,batch,scores.data_ptr<float>(),lengths.data_ptr<int32_t>());
+    auto stream = at::cuda::getCurrentCUDAStream();
+    if (persistent_group_size != 0) {
+        require_paged_index_device(q.get_device());
+        TORCH_CHECK((persistent_group_size == 1 || persistent_group_size == 5) &&
+                    batch % persistent_group_size == 0 &&
+                    batch / persistent_group_size <= 65535,
+                    "persistent_group_size must be 1 or 5 and divide batch");
+        const int64_t blocks = persistent_blocks > 0
+            ? persistent_blocks : (persistent_group_size == 5 ? 80 : 160);
+        TORCH_CHECK(blocks > 0 && blocks <= 4096, "persistent_blocks must be in [1, 4096]");
+        const dim3 grid(std::min<int64_t>(blocks, (width + 63) / 64), batch / persistent_group_size);
+        auto launch_persistent = [&](auto table_ptr, auto group) {
+            request_paged_mqa_logits_int8_persistent_kernel<decltype(group)::value>
+                <<<grid, 256, 0, stream>>>(
+                    q.data_ptr<int8_t>(), keys.data_ptr<int8_t>(), scales.data_ptr<float>(),
+                    weights.data_ptr<float>(), positions.data_ptr(),
+                    positions.scalar_type() == at::kLong, requests.data_ptr(),
+                    requests.scalar_type() == at::kLong, valid.data_ptr<bool>(), table_ptr,
+                    table.size(0), table.stride(0), keys.size(0), keys.stride(0),
+                    scales.stride(0), width, scores.data_ptr<float>(), lengths.data_ptr<int32_t>());
+        };
+        auto dispatch_persistent = [&](auto table_ptr) {
+            if (persistent_group_size == 5)
+                launch_persistent(table_ptr, std::integral_constant<int, 5>{});
+            else
+                launch_persistent(table_ptr, std::integral_constant<int, 1>{});
+        };
+        if (table.scalar_type() == at::kInt)
+            dispatch_persistent(table.data_ptr<int32_t>());
+        else
+            dispatch_persistent(table.data_ptr<int64_t>());
+        TORCH_CHECK(hipGetLastError() == hipSuccess, "persistent request paged MQA launch failed");
+        return {scores, lengths};
+    }
+    auto launch = [&](auto table_ptr, auto queries_per_wave, auto aligned) {
+        constexpr int queries = decltype(queries_per_wave)::value;
+        constexpr int threads = decltype(aligned)::value ? 64 : 256;
+        constexpr int tile = threads / 4;
+        const int64_t groups = (batch + queries - 1) / queries;
+        const int grid_rows = static_cast<int>(std::min<int64_t>(groups, 65535));
+        const dim3 grid((width + tile - 1) / tile, grid_rows, (groups + grid_rows - 1) / grid_rows);
+        using Index = std::remove_cv_t<std::remove_pointer_t<decltype(table_ptr)>>;
+        request_paged_mqa_logits_int8_kernel<Index, queries, decltype(aligned)::value>
+            <<<grid, threads, 0, stream>>>(
+                q.data_ptr<int8_t>(), keys.data_ptr<int8_t>(), scales.data_ptr<float>(),
+                weights.data_ptr<float>(), positions.data_ptr(), positions.scalar_type() == at::kLong,
+                requests.data_ptr(), requests.scalar_type() == at::kLong, valid.data_ptr<bool>(),
+                table_ptr, table.size(0), table.stride(0), keys.size(0), keys.stride(0),
+                scales.stride(0), width, batch, scores.data_ptr<float>(), lengths.data_ptr<int32_t>());
     };
-    if(table.scalar_type()==at::kInt) launch(table.data_ptr<int32_t>()); else launch(table.data_ptr<int64_t>());
-    TORCH_CHECK(hipGetLastError()==hipSuccess, "request paged MQA launch failed");
-    return {scores,lengths};
+    // Within each group the kernel reuses keys only for matching visible slots.
+    const bool pair = width >= 4096 && (batch == 5 || batch == 10);
+    const bool five = width >= 4096 && (batch == 20 || batch == 40 || batch == 60 || batch == 80);
+    auto dispatch = [&](auto table_ptr) {
+        if (five && reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0 &&
+            reinterpret_cast<uintptr_t>(keys.data_ptr()) % 4 == 0 && keys.stride(0) % 4 == 0) {
+            launch(table_ptr, std::integral_constant<int, 5>{}, std::true_type{});
+        } else if (five) {
+            launch(table_ptr, std::integral_constant<int, 5>{}, std::false_type{});
+        } else if (pair) {
+            launch(table_ptr, std::integral_constant<int, 2>{}, std::false_type{});
+        } else {
+            launch(table_ptr, std::integral_constant<int, 1>{}, std::false_type{});
+        }
+    };
+    if (table.scalar_type() == at::kInt)
+        dispatch(table.data_ptr<int32_t>());
+    else
+        dispatch(table.data_ptr<int64_t>());
+    TORCH_CHECK(hipGetLastError() == hipSuccess, "request paged MQA launch failed");
+    return {scores, lengths};
 }
 
 namespace {

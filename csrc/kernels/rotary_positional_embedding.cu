@@ -2051,6 +2051,91 @@ __global__ void inverse_rope_tail_in_place_kernel(
       __bfloat16_as_ushort(__float2bfloat16(fmaf(x, phase.x, y * phase.y))),
       __bfloat16_as_ushort(__float2bfloat16(fmaf(y, phase.x, ns))));
 }
+// Visit the 64 rotary vectors in wave zero before the other loads.
+// Each 8-lane group accesses eight consecutive uint4 vectors in one head.
+__device__ __forceinline__ int inverse_rope_quant_vector_index(int thread, int chunk) {
+  const int t = (thread + chunk * 256 + 448) & 511;
+  return ((t & 56) << 3) + ((t >> 6) << 3) + (t & 7);
+}
+
+template <class Index>
+__global__ __launch_bounds__(256) void inverse_rope_tail_quant_int8_kernel(
+    const uint4* __restrict__ x,
+    const float2* __restrict__ freqs,
+    const Index* __restrict__ positions,
+    int2* __restrict__ q,
+    float* __restrict__ scales,
+    int64_t freqs_rows) {
+  constexpr int kThreads = 256;
+  constexpr int kCount = 512 / kThreads;
+  const int tid = threadIdx.x;
+  const int64_t row = blockIdx.x;
+  const int64_t base = row * 512;
+  float vals[kCount][8];
+  float maximum = 0.0f;
+#pragma unroll
+  for (int u = 0; u < kCount; ++u) {
+    const int vec = inverse_rope_quant_vector_index(tid, u);
+    const int head_vec = vec & 63;
+    using U4 = unsigned __attribute__((ext_vector_type(4)));
+    const U4 bits = *reinterpret_cast<const U4*>(x + base + vec);
+    const auto* b = reinterpret_cast<const unsigned*>(&bits);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      vals[u][j * 2] = __uint_as_float(b[j] << 16);
+      vals[u][j * 2 + 1] = __uint_as_float(b[j] & 0xffff0000U);
+    }
+    if (head_vec >= 56) {
+      const int64_t pos = static_cast<int64_t>(positions[row / 8]);
+      if (pos >= 0 && (freqs_rows < 0 || pos < freqs_rows)) {
+        const float2* f = freqs + pos * 32 + (head_vec - 56) * 4;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float2 phase = f[j];
+          const float a = vals[u][j * 2], bval = vals[u][j * 2 + 1];
+          const unsigned prod = __float_as_uint(a * phase.y);
+          const float ns = __uint_as_float((prod & 0x7fffffffU) == 0 ? 0U : (prod ^ 0x80000000U));
+          // Match inverse_rope_tail_in_place_kernel including signed zero and BF16 rounding.
+          const auto lo = __bfloat16_as_ushort(__float2bfloat16(fmaf(a, phase.x, bval * phase.y)));
+          const auto hi = __bfloat16_as_ushort(__float2bfloat16(fmaf(bval, phase.x, ns)));
+          vals[u][j * 2] = __uint_as_float(static_cast<unsigned>(lo) << 16);
+          vals[u][j * 2 + 1] = __uint_as_float(static_cast<unsigned>(hi) << 16);
+        }
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      maximum = fmaxf(maximum, fmaxf(fabsf(vals[u][j * 2]), fabsf(vals[u][j * 2 + 1])));
+    }
+  }
+#define LIGHTOP_INV_MAX(c, r)   maximum = fmaxf(maximum, __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(maximum), c, r, 0xf, 0)))
+  LIGHTOP_INV_MAX(0x118, 0xf); LIGHTOP_INV_MAX(0x114, 0xf);
+  LIGHTOP_INV_MAX(0x112, 0xf); LIGHTOP_INV_MAX(0x111, 0xf);
+  LIGHTOP_INV_MAX(0x142, 0xa); LIGHTOP_INV_MAX(0x143, 0xf);
+#undef LIGHTOP_INV_MAX
+  __shared__ float maxima[kThreads / 64];
+  if ((tid & 63) == 63) maxima[tid >> 6] = maximum;
+  __syncthreads();
+  maximum = 0.0f;
+#pragma unroll
+  for (int w = 0; w < kThreads / 64; ++w) maximum = fmaxf(maximum, maxima[w]);
+  maximum = fmaxf(maximum, 1.0e-10f);
+  const float inverse = 127.0f / maximum;
+  if (!tid) scales[row] = maximum / 127.0f;
+#pragma unroll
+  for (int u = 0; u < kCount; ++u) {
+    const int vec = inverse_rope_quant_vector_index(tid, u);
+    int2 packed;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      reinterpret_cast<int8_t*>(&packed)[j] = static_cast<int8_t>(nearbyintf(vals[u][j] * inverse));
+    }
+    int64_t word;
+    __builtin_memcpy(&word, &packed, sizeof(word));
+    __builtin_nontemporal_store(word, reinterpret_cast<int64_t*>(q + base + vec));
+  }
+}
+
 }  // namespace
 
 extern "C" __attribute__((visibility("default"))) int lightop_inverse_rope_tail(
@@ -2068,4 +2153,96 @@ extern "C" __attribute__((visibility("default"))) int lightop_inverse_rope_tail(
   }
   return static_cast<int>(hipGetLastError());
 }
+
+namespace {
+int launch_inverse_rope_tail_quant_int8(
+    const void* x, const float2* f, const void* p,
+    void* q, float* s, int rows, int wide, int64_t freqs_rows, void* stream_ptr) {
+  if (!x || !f || !p || !q || !s || rows <= 0 || rows > INT32_MAX / 8) return -1;
+  const uintptr_t p_mask = wide ? 7U : 3U;
+  if ((reinterpret_cast<uintptr_t>(x) & 15U) != 0 ||
+      (reinterpret_cast<uintptr_t>(f) & 7U) != 0 ||
+      (reinterpret_cast<uintptr_t>(q) & 7U) != 0 ||
+      (reinterpret_cast<uintptr_t>(s) & 3U) != 0 ||
+      (reinterpret_cast<uintptr_t>(p) & p_mask) != 0) {
+    return -1;
+  }
+  auto stream = reinterpret_cast<hipStream_t>(stream_ptr);
+  const dim3 grid(rows * 8);
+  if (wide) {
+    hipLaunchKernelGGL(
+        (inverse_rope_tail_quant_int8_kernel<int64_t>), grid, dim3(256), 0, stream,
+        reinterpret_cast<const uint4*>(x), f, reinterpret_cast<const int64_t*>(p),
+        reinterpret_cast<int2*>(q), s, freqs_rows);
+  } else {
+    hipLaunchKernelGGL(
+        (inverse_rope_tail_quant_int8_kernel<int32_t>), grid, dim3(256), 0, stream,
+        reinterpret_cast<const uint4*>(x), f, reinterpret_cast<const int32_t*>(p),
+        reinterpret_cast<int2*>(q), s, freqs_rows);
+  }
+  return static_cast<int>(hipGetLastError());
+}
+}  // namespace
+
+extern "C" __attribute__((visibility("default"))) int lightop_inverse_rope_tail_quant_int8_bounded(
+    const void* x, const float2* f, const void* p,
+    void* q, float* s, int rows, int wide, int64_t freqs_rows, void* stream_ptr) {
+  if (freqs_rows <= 0) return -1;
+  return launch_inverse_rope_tail_quant_int8(x, f, p, q, s, rows, wide, freqs_rows, stream_ptr);
+}
+
+extern "C" __attribute__((visibility("default"))) int lightop_inverse_rope_tail_quant_int8(
+    const void* x, const float2* f, const void* p,
+    void* q, float* s, int rows, int wide, void* stream_ptr) {
+  return launch_inverse_rope_tail_quant_int8(x, f, p, q, s, rows, wide, -1, stream_ptr);
+}
 #endif
+
+namespace at {
+namespace native {
+std::tuple<torch::Tensor, torch::Tensor> inverse_rope_tail_quant_int8(
+    const torch::Tensor& x, const torch::Tensor& freqs, const torch::Tensor& positions) {
+  TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.is_contiguous(),
+              "inverse_rope_tail_quant_int8 expects contiguous BF16 CUDA/HIP input");
+  TORCH_CHECK((x.dim() == 3 && x.size(1) == 64 && x.size(2) == 512) ||
+                  (x.dim() == 3 && x.size(1) == 8 && x.size(2) == 4096),
+              "inverse_rope_tail_quant_int8 expects [rows, 64, 512] or [rows, 8, 4096] input");
+  const int64_t rows = x.size(0);
+  TORCH_CHECK(rows >= 0 && rows <= INT32_MAX / 8, "rows out of supported range");
+  TORCH_CHECK(freqs.device() == x.device() && freqs.scalar_type() == at::kComplexFloat &&
+                  freqs.dim() == 2 && freqs.size(0) > 0 && freqs.size(1) == 32 &&
+                  freqs.is_contiguous(),
+              "freqs must be nonempty contiguous complex64 [positions, 32] on input device");
+  TORCH_CHECK(positions.device() == x.device() && positions.dim() == 1 &&
+                  positions.size(0) == rows && positions.is_contiguous() &&
+                  (positions.scalar_type() == at::kInt || positions.scalar_type() == at::kLong),
+              "positions must be contiguous int32/int64 [rows] on input device");
+  const c10::DeviceGuard guard(x.device());
+  auto q = at::empty({rows * 8, 4096}, x.options().dtype(at::kChar));
+  auto scales = at::empty({rows * 8, 1}, x.options().dtype(at::kFloat));
+  if (rows == 0) return {q, scales};
+#ifdef USE_ROCM
+  auto x_in = (reinterpret_cast<uintptr_t>(x.data_ptr()) & 15U) == 0 ? x : x.clone();
+  auto f_in = (reinterpret_cast<uintptr_t>(freqs.data_ptr()) & 7U) == 0 ? freqs : freqs.clone();
+  const bool wide = positions.scalar_type() == at::kLong;
+  const uintptr_t p_mask = wide ? 7U : 3U;
+  auto p_in = (reinterpret_cast<uintptr_t>(positions.data_ptr()) & p_mask) == 0 ? positions : positions.clone();
+  auto stream = at::cuda::getCurrentCUDAStream(x.get_device()).stream();
+  const int rc = launch_inverse_rope_tail_quant_int8(
+      x_in.data_ptr(),
+      reinterpret_cast<const float2*>(f_in.data_ptr<c10::complex<float>>()),
+      p_in.data_ptr(),
+      q.data_ptr(),
+      scales.data_ptr<float>(),
+      static_cast<int>(rows),
+      wide ? 1 : 0,
+      f_in.size(0),
+      stream);
+  TORCH_CHECK(rc == 0, "inverse_rope_tail_quant_int8 launch failed with HIP status ", rc);
+  return {q, scales};
+#else
+  TORCH_CHECK(false, "inverse_rope_tail_quant_int8 currently supports HCU/ROCm");
+#endif
+}
+}  // namespace native
+}  // namespace at

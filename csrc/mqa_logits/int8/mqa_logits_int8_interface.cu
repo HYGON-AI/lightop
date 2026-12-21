@@ -135,6 +135,7 @@ torch::Tensor mqa_logits_int8(const torch::Tensor &Q, const torch::Tensor &K,
 } // namespace lightop::mqa_int8
 
 #include "m64.hpp"
+#include "sample_gate.hpp"
 #include "../../kernels/topk/adaptive_topk.h"
 namespace lightop::mqa_int8 {
 template<int Mode,int Bits>
@@ -209,92 +210,6 @@ MqaTopKParams checked_params(const torch::Tensor& q,const torch::Tensor& k,
     return p;
 }
 
-__global__ __launch_bounds__(256) void gather_mqa_uniform_sample(
-    const uint4* keys, const float* scales, uint4* sampled_keys,
-    float* sampled_scales, int count, int stride, int center) {
-    const int i = blockIdx.x*blockDim.x+threadIdx.x;
-    if (i < count*8) { uint4 value;__builtin_memcpy(&value,keys+int64_t(center+(i/8)*stride)*8+i%8,sizeof(value));sampled_keys[i]=value; }
-    if (i < count) sampled_scales[i] = scales[center+i*stride];
-}
-__global__ void mqa_sample_bounds(const int* starts, const int* ends,
-    int* sample_starts, int* sample_ends, int rows, int count, int stride, int center) {
-    const int row = blockIdx.x*blockDim.x+threadIdx.x;
-    if (row < rows) {
-        const int begin = max(0,min(count,(starts[row]-center+stride-1)/stride));
-        const int end = max(begin,min(count,max(0,(ends[row]-center+stride-1)/stride)));
-        sample_starts[row] = begin;
-        sample_ends[row] = end;
-    }
-}
-template<bool Parallel>
-__global__ __launch_bounds__(256) void mqa_sample_histogram_gate(
-    const float* scores, const int* starts, const int* ends,
-    const int* sample_starts, const int* sample_ends, int samples, int target,
-    float* gates, int* counts) {
-    using FloatReduce = hipcub::BlockReduce<float,256>;
-    using IntReduce = hipcub::BlockReduce<int,256>;
-    using IntScan = hipcub::BlockScan<int,256>;
-    __shared__ union { FloatReduce::TempStorage f; IntReduce::TempStorage i; IntScan::TempStorage scan; } temporary;
-    __shared__ int selected_bin;
-    __shared__ int histogram[2048];
-    __shared__ float reference;
-    __shared__ int count;
-    const int tid=threadIdx.x, row=blockIdx.x;
-    const int begin=sample_starts[row],end=sample_ends[row];
-    const float* input=scores+int64_t(row)*samples;
-    for(int bin=tid;bin<2048;bin+=256) histogram[bin]=0;
-    const float first=tid<samples && tid>=begin && tid<end && isfinite(input[tid]) ? input[tid] : -__builtin_inff();
-    const float ref=FloatReduce(temporary.f).Reduce(first,hipcub::Max());
-    if(tid==0) reference=isfinite(ref)?ref:0.f;
-    __syncthreads();
-    int local=0;
-    for(int i=begin+tid;i<end;i+=256) {
-        const float value=input[i];
-        if(isfinite(value)) {
-            const uint32_t half=__half_as_ushort(__float2half_rd(value-reference));
-            const uint32_t ordered=half&0x8000u?(~half&65535u):(half^0x8000u);
-            atomicAdd(histogram+(ordered>>5),1);++local;
-        }
-    }
-    const int total=IntReduce(temporary.i).Sum(local);
-    if(tid==0) count=total;
-    __syncthreads();
-    const int visible=ends[row]-starts[row];
-    const bool eligible=visible>target && count>=16;
-    if constexpr (Parallel) {
-        if(eligible) {
-            const int rank=max(1,min(count,int((int64_t(count)*target*17/16+visible-1)/visible)));
-            int bins[8],local_sum=0;
-#pragma unroll
-            for(int j=0;j<8;++j){bins[j]=histogram[2047-tid*8-j];local_sum+=bins[j];}
-            int inclusive;
-            IntScan(temporary.scan).InclusiveSum(local_sum,inclusive);
-            __syncthreads();
-            int cumulative=inclusive-local_sum;
-            if(cumulative<rank && inclusive>=rank) {
-                for(int j=0;j<8;++j){cumulative+=bins[j];if(cumulative>=rank){selected_bin=2047-tid*8-j;break;}}
-            }
-            __syncthreads();
-        }
-    }
-    if(tid==0) {
-        float gate=__builtin_inff();
-        if(eligible) {
-            int chosen=0;
-            if constexpr (Parallel) chosen=selected_bin;
-            else {
-                const int rank=max(1,min(count,int((int64_t(count)*target*17/16+visible-1)/visible)));
-                int cumulative=0;
-                for(int bin=2047;bin>=0;--bin){cumulative+=histogram[bin];if(cumulative>=rank){chosen=bin;break;}}
-            }
-            const uint32_t ordered=uint32_t(chosen)<<5;
-            const uint16_t half=ordered&0x8000u?ordered^0x8000u:(~ordered&65535u);
-            gate=reference+__half2float(__ushort_as_half(half));
-        }
-        gates[row]=gate;
-        counts[row]=isfinite(gate)?0:(1<<28);
-    }
-}
 __device__ void repair_candidate_ties(const float* scores,const int* ids,int n,
     at::native::adaptive_topk_detail::Shared<2048>& s) {
     namespace topk=at::native::adaptive_topk_detail;
@@ -472,5 +387,151 @@ torch::Tensor mqa_logits_topk_sampled_int8(const torch::Tensor& q,const torch::T
         }
     }
     TORCH_CHECK(hipGetLastError()==hipSuccess,"sampled MQA TopK launch failed");return output;
+}
+
+namespace {
+constexpr int kSampledTop512K = 512;
+constexpr int kSampledTop512Threads = 256;
+constexpr unsigned kSampledTop512IdMask = (1u << 18) - 1;
+
+// The atomic reservation order in Mode 7 is arbitrary. Rank with the full
+// ordered FP32 key, then smaller original ID, and return sorted indices.
+template <int Cap>
+__global__ void finish_sampled_mqa_top512_kernel(
+    const float* scores, const int* ids, const int* counts,
+    const int* ends, int* output, int* retry, int* total) {
+    const int row = blockIdx.x, tid = threadIdx.x, hits = counts[row];
+    if (ends[row] <= kSampledTop512K) {
+        for (int j = tid; j < kSampledTop512K; j += kSampledTop512Threads)
+            output[row * kSampledTop512K + j] = j < ends[row] ? j : -1;
+        return;
+    }
+    if (hits < kSampledTop512K || hits > Cap) {
+        for (int j = tid; j < kSampledTop512K; j += kSampledTop512Threads)
+            output[row * kSampledTop512K + j] = -1;
+        if (!tid) retry[atomicAdd(total, 1)] = row;
+        return;
+    }
+    constexpr int Items = Cap / kSampledTop512Threads;
+    using Rank = hipcub::BlockRadixSort<uint64_t, kSampledTop512Threads, Items>;
+    using ById = hipcub::BlockRadixSort<unsigned, kSampledTop512Threads, kSampledTop512K / kSampledTop512Threads>;
+    __shared__ union {
+        typename Rank::TempStorage rank;
+        typename ById::TempStorage by_id;
+        unsigned selected[kSampledTop512K];
+    } scratch;
+    uint64_t keys[Items];
+#pragma unroll
+    for (int j = 0; j < Items; ++j) {
+        const int slot = tid + j * kSampledTop512Threads, at = row * Cap + slot;
+        keys[j] = 0;
+        if (slot < hits) {
+            const float v = scores[at];
+            const auto key = at::native::adaptive_topk_detail::key(v == 0.f ? 0.f : v);
+            keys[j] = (uint64_t(key) << 18) | (kSampledTop512IdMask - ids[at]);
+        }
+    }
+    Rank(scratch.rank).SortDescending(keys, 0, 50);
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < Items; ++j)
+        if (tid * Items + j < kSampledTop512K)
+            scratch.selected[tid * Items + j] = kSampledTop512IdMask - (keys[j] & kSampledTop512IdMask);
+    __syncthreads();
+    unsigned chosen[2] = {scratch.selected[tid], scratch.selected[tid + kSampledTop512Threads]};
+    __syncthreads();
+    ById(scratch.by_id).Sort(chosen, 0, 18);
+    output[row * kSampledTop512K + tid * 2] = chosen[0];
+    output[row * kSampledTop512K + tid * 2 + 1] = chosen[1];
+}
+
+template <int Cap>
+void emit_sampled_mqa_top512(MqaTopKParams p, hipStream_t stream) {
+#if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__) || defined(__gfx938__)
+    dim3 grid((p.n + 255) / 256, (p.m + 63) / 64);
+    if (p.m % 64 == 0 && p.n % 256 == 0)
+        m64<32, true, true, true, true, 7, 32, Cap><<<grid, 256, 0, stream>>>(p);
+    else
+        m64<32, false, false, true, true, 7, 32, Cap><<<grid, 256, 0, stream>>>(p);
+#endif
+}
+}  // namespace
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+sampled_mqa_logits_top512_int8(
+        const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& w,
+        const torch::Tensor& scale, const torch::Tensor& ends,
+        int64_t target, int64_t capacity) {
+    TORCH_CHECK(q.is_cuda() && q.dim() == 3 && q.size(1) == 32 && q.size(2) == 128 &&
+                k.dim() == 2 && k.size(1) == 128,
+                "sampled_mqa_logits_top512_int8 expects q [M,32,128] and k [N,128]");
+    c10::cuda::CUDAGuard guard(q.device());
+    hipDeviceProp_t prop{};
+    TORCH_CHECK(hipGetDeviceProperties(&prop, q.get_device()) == hipSuccess, "device properties");
+    const std::string arch = std::string(prop.gcnArchName).substr(0, std::string(prop.gcnArchName).find(':'));
+    TORCH_CHECK(arch == "gfx936" || arch == "gfx938",
+                "sampled_mqa_logits_top512_int8 requires gfx936 or gfx938");
+    auto stream = at::cuda::getCurrentCUDAStream(q.get_device()).stream();
+    const int64_t m = q.size(0), n = k.size(0);
+    TORCH_CHECK(capacity == 0 || capacity == 1024 || capacity == 1536 || capacity == 2048,
+                "capacity must be 0, 1024, 1536, or 2048");
+    const int cap = capacity ? int(capacity) : (n <= 131072 ? 1024 : 1536);
+    TORCH_CHECK(m > 0 && m <= 4096 && n >= 8192 && n <= 262144 &&
+                target > kSampledTop512K && target < cap,
+                "sampled_mqa_logits_top512_int8 dimensions or target out of range");
+    for (const auto* t : {&q, &k, &w, &scale, &ends})
+        TORCH_CHECK(t->device() == q.device() && t->is_contiguous() &&
+                    (uintptr_t(t->data_ptr()) & 3) == 0,
+                    "sampled_mqa_logits_top512_int8 requires contiguous 4B-aligned device tensors");
+    TORCH_CHECK(w.numel() == 32 * m && scale.numel() == n && ends.numel() == m &&
+                w.scalar_type() == at::kFloat && scale.scalar_type() == at::kFloat &&
+                ends.scalar_type() == at::kInt && q.scalar_type() == at::kChar &&
+                k.scalar_type() == at::kChar,
+                "sampled_mqa_logits_top512_int8 operand dtype or size mismatch");
+    const int step = (n + 4095) / 4096, mid = step / 2, samples = (n - mid + step - 1) / step;
+    const auto f = w.options(), i = ends.options();
+    auto sk = at::empty({samples, 128}, k.options()), ss = at::empty({samples}, f);
+    auto starts = at::zeros({m}, i), lo = at::empty({m}, i), hi = at::empty({m}, i);
+    auto sample = at::empty({m, samples}, f), gates = at::empty({m}, f);
+    auto counts = at::empty({m}, i), scores = at::empty({m, cap}, f), ids = at::empty({m, cap}, i);
+    auto output = at::empty({m, kSampledTop512K}, i), retry = at::empty({m}, i), total = at::zeros({1}, i);
+    gather_mqa_uniform_sample<<<(samples * 8 + 255) / 256, 256, 0, stream>>>(
+        reinterpret_cast<const uint4*>(k.data_ptr()), scale.data_ptr<float>(),
+        reinterpret_cast<uint4*>(sk.data_ptr()), ss.data_ptr<float>(), samples, step, mid);
+    mqa_sample_bounds<<<(m + 255) / 256, 256, 0, stream>>>(
+        starts.data_ptr<int>(), ends.data_ptr<int>(),
+        lo.data_ptr<int>(), hi.data_ptr<int>(), m, samples, step, mid);
+    MqaInt8Params s{};
+    s.m = m; s.n = samples; s.h = 32; s.d = 128; s.q_stride_m = 4096; s.q_stride_h = s.kv_stride_n = 128;
+    s.weights = w.data_ptr<float>(); s.weights_stride_m = 32;
+    s.q = static_cast<const uint8_t*>(q.data_ptr()); s.kv = static_cast<const uint8_t*>(sk.data_ptr());
+    s.kv_scale = ss.data_ptr<float>(); s.out = sample.data_ptr<float>(); s.out_stride_m = samples;
+    s.ks = lo.data_ptr<int>(); s.ke = hi.data_ptr<int>();
+#if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__) || defined(__gfx938__)
+    m64<32, false, false, true, false><<<dim3((samples + 255) / 256, (m + 63) / 64), 256, 0, stream>>>(s);
+#endif
+    mqa_sample_histogram_gate<true><<<m, 256, 0, stream>>>(
+        s.out, starts.data_ptr<int>(), ends.data_ptr<int>(),
+        s.ks, s.ke, samples, target, gates.data_ptr<float>(), counts.data_ptr<int>());
+    MqaTopKParams p{};
+    static_cast<MqaInt8Params&>(p) = s;
+    p.n = n; p.kv = static_cast<const uint8_t*>(k.data_ptr()); p.kv_scale = scale.data_ptr<float>();
+    p.ks = starts.data_ptr<int>(); p.ke = ends.data_ptr<int>(); p.clean_logits = 1;
+    p.thresholds = static_cast<const uint32_t*>(gates.data_ptr()); p.counts = counts.data_ptr<int>();
+    p.candidate_keys = scores.data_ptr(); p.candidate_ids = ids.data_ptr<int>();
+    if (cap == 1024) emit_sampled_mqa_top512<1024>(p, stream);
+    else if (cap == 1536) emit_sampled_mqa_top512<1536>(p, stream);
+    else emit_sampled_mqa_top512<2048>(p, stream);
+    auto select = [&](auto cap_tag) {
+        finish_sampled_mqa_top512_kernel<decltype(cap_tag)::value><<<m, kSampledTop512Threads, 0, stream>>>(
+            scores.data_ptr<float>(), p.candidate_ids, p.counts, p.ke,
+            output.data_ptr<int>(), retry.data_ptr<int>(), total.data_ptr<int>());
+    };
+    if (cap == 1024) select(std::integral_constant<int, 1024>{});
+    else if (cap == 1536) select(std::integral_constant<int, 1536>{});
+    else select(std::integral_constant<int, 2048>{});
+    auto status = hipGetLastError();
+    TORCH_CHECK(status == hipSuccess, "sampled_mqa_logits_top512_int8 launch failed: ", hipGetErrorString(status));
+    return {output, retry, total, counts};
 }
 }

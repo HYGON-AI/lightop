@@ -209,6 +209,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #include "../mqa_logits/sparse/paged_sparse_mqa_logits.h"
 #include "../moe_gemm/w4a4/packed_gemm.h"
 #include "../kernels/index_k_int8_dequant/index_k_int8_dequant.h"
+#include "../kernels/kvcache/dequantize_paged_kv_dedup.h"
 #include "../lmslimquant_native/bindings.h"
 #include "../lmslimquant_native/hipblaslt/blaslt_w8a8_gemm.hpp"
 #include "../lmslimquant_native/hipblaslt/blaslt_w8a8_gemm_v2.hpp"
@@ -258,7 +259,8 @@ namespace lightop::deep_gemm {
 std::vector<torch::Tensor> request_paged_mqa_logits_int8(
     const torch::Tensor& q, const torch::Tensor& keys, const torch::Tensor& scales,
     const torch::Tensor& weights, const torch::Tensor& positions, const torch::Tensor& requests,
-    const torch::Tensor& valid, const torch::Tensor& table, int64_t width);
+    const torch::Tensor& valid, const torch::Tensor& table, int64_t width,
+    int64_t persistent_group_size = 0, int64_t persistent_blocks = 0);
 at::Tensor gather_paged_index_rows(
     const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
     const at::Tensor&, int64_t, int64_t);
@@ -675,6 +677,8 @@ void fuse_silu_mul_clamp_quant_ep(torch::Tensor& input, torch::Tensor& output, t
 void fuse_silu_mul_quant_ep(torch::Tensor& input, torch::Tensor& output, torch::Tensor& scales, torch::optional<torch::Tensor> &tokens_per_expert, torch::optional<torch::Tensor> &num_local_tokens_tensor,int topK,int expert_m);
 void fuse_situ_mul_quant_contiguous(torch::Tensor& input, torch::Tensor& out, torch::Tensor& scales, double situ_beta, double situ_linear_beta);
 void fuse_situ_mul_quant_ep(torch::Tensor& input, torch::Tensor& out, torch::Tensor& scales, torch::Tensor& masked_m, double situ_beta, double situ_linear_beta, int64_t expect_m);
+void fuse_situ_mul_fp8_quant(torch::Tensor& input, torch::Tensor& output, torch::Tensor& scales, int64_t fp8type, double situ_beta, double situ_linear_beta, double limit);
+void fuse_situ_mul_fp8_quant_ep(torch::Tensor& input, torch::Tensor& output, torch::Tensor& scales, int64_t fp8type, torch::Tensor& masked_m, double situ_beta, double situ_linear_beta, double limit, int64_t expect_m);
 void fuse_silu_mul_fp8_quant(torch::Tensor& input, torch::Tensor& output, torch::Tensor& scales, const int fp8type, torch::optional<torch::Tensor> &num_local_tokens_tensor, int topK, int expert_m, torch::optional<torch::Tensor> &expert_ids, float limit = -1.0f, bool per_token_scale = false);
 void swiglu_oai_fp8_quant_masked(const torch::Tensor&, torch::Tensor&, torch::Tensor&, const torch::Tensor&, double, double, int64_t, int64_t);
 void swiglu_oai_fp8_quant_masked_flat(const torch::Tensor&, torch::Tensor&, torch::Tensor&, const torch::Tensor&, double, double, int64_t, int64_t);
@@ -977,7 +981,9 @@ Tensor engram_gated_residual(const Tensor&, const Tensor&, const Tensor&, const 
 Tensor engram_check_columns(const Tensor&, int64_t);
 Tensor engram_unpack_columns(const Tensor&, const Tensor&, int64_t);
 Tensor strided_kv_rmsnorm_rope(const Tensor& kv, const Tensor& weight, const Tensor& freqs,
-                       const Tensor& positions, double epsilon);
+                       const Tensor& positions, double epsilon, bool preserve_neg_zero = false);
+std::tuple<torch::Tensor, torch::Tensor> inverse_rope_tail_quant_int8(
+    const torch::Tensor& x, const torch::Tensor& freqs, const torch::Tensor& positions);
 Tensor inverse_rope_copy_bf16_64(const Tensor&, const Tensor&, const Tensor&);
 Tensor engram_gather_owned_fp8(const Tensor& ids, int64_t weight_address,
                                int64_t scale_address, int64_t row_lo, int64_t row_hi);
@@ -1662,7 +1668,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("strided_kv_rmsnorm_rope", &at::native::strided_kv_rmsnorm_rope,
         "Strided BF16 KV RMSNorm and final 64-column complex rotary embedding",
         py::arg("kv"), py::arg("weight"), py::arg("freqs"), py::arg("positions"),
-        py::arg("epsilon"));
+        py::arg("epsilon"), py::arg("preserve_neg_zero") = false);
+  m.def("inverse_rope_tail_quant_int8", &at::native::inverse_rope_tail_quant_int8,
+        "Fused inverse tail RoPE and per-head-group dynamic INT8 quantization",
+        py::arg("x"), py::arg("freqs"), py::arg("positions"));
   m.def(
       "rms_norm_dynamic_per_token_quant_sglang",
       &at::native::rms_norm_dynamic_per_token_quant_sglang,
@@ -1759,6 +1768,30 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("fuse_situ_mul_quant_contiguous",&at::native::fuse_situ_mul_quant_contiguous,"fuse_situ_mul_quant_contiguous (kimi k3 softcap-glu + per-token int8 quant, contiguous)");
   m.def("fuse_situ_mul_quant_ep",(void (*)(torch::Tensor&, torch::Tensor&, torch::Tensor&, torch::Tensor&, double, double, int64_t))&at::native::fuse_situ_mul_quant_ep,"fuse_situ_mul_quant_ep (kimi k3 softcap-glu + per-token int8 quant, ep-masked; expect_m grid clamp)",py::arg("input"), py::arg("output"), py::arg("scales"), py::arg("masked_m"),py::arg("situ_beta"), py::arg("situ_linear_beta"),py::arg("expect_m") = -1);
   m.def(
+      "fuse_situ_mul_fp8_quant",
+      &at::native::fuse_situ_mul_fp8_quant,
+      "fuse_situ_mul_fp8_quant (kimi k3 softcap-glu + per-token fp8 quant, contiguous)",
+      py::arg("input"),
+      py::arg("output"),
+      py::arg("scales"),
+      py::arg("fp8type"),
+      py::arg("situ_beta"),
+      py::arg("situ_linear_beta"),
+      py::arg("limit") = -1.0);
+  m.def(
+      "fuse_situ_mul_fp8_quant_ep",
+      &at::native::fuse_situ_mul_fp8_quant_ep,
+      "fuse_situ_mul_fp8_quant_ep (kimi k3 softcap-glu + per-token fp8 quant, ep-masked; masked_m valid rows only)",
+      py::arg("input"),
+      py::arg("output"),
+      py::arg("scales"),
+      py::arg("fp8type"),
+      py::arg("masked_m"),
+      py::arg("situ_beta"),
+      py::arg("situ_linear_beta"),
+      py::arg("limit") = -1.0,
+      py::arg("expect_m") = -1);
+  m.def(
       "fuse_silu_mul_fp8_quant",
       &at::native::fuse_silu_mul_fp8_quant,
       "fuse_silu_mul_fp8_quant",
@@ -1854,6 +1887,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("sort_topk") = true,
       py::arg("min_sample_k") = 131072,
       py::arg("direct_candidate_emit") = false);
+  m.def("sampled_mqa_logits_top512_int8", &lightop::mqa_int8::sampled_mqa_logits_top512_int8,
+      "Sampled causal Top-512 INT8 MQA logits selection with per-row retry reporting",
+      py::arg("q"),
+      py::arg("k"),
+      py::arg("weights"),
+      py::arg("kv_scale"),
+      py::arg("ends"),
+      py::arg("target"),
+      py::arg("capacity") = 0);
   m.def("get_paged_mqa_logits_metadata", &lightop::deep_gemm::get_paged_mqa_logits_metadata,"get_paged_mqa_logits_metadata");
   m.def("dsv41_mqa_query_lens", &lightop::fp4_mqa::dsv41_mqa_query_lens,
         py::arg("extend_start_loc"), py::arg("extend_seq_lens"),
@@ -1956,7 +1998,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("slots"), py::arg("requests"), py::arg("prefix"), py::arg("valid"),
         py::arg("last"), py::arg("writes"), py::arg("base"), py::arg("request_count"),
         py::arg("padding_request"), py::arg("page_size"));
-  m.def("request_paged_mqa_logits_int8", &lightop::deep_gemm::request_paged_mqa_logits_int8);
+  m.def("request_paged_mqa_logits_int8", &lightop::deep_gemm::request_paged_mqa_logits_int8,
+        py::arg("query"), py::arg("keys"), py::arg("scales"), py::arg("weights"),
+        py::arg("positions"), py::arg("requests"), py::arg("valid"), py::arg("table"),
+        py::arg("width"), py::arg("persistent_group_size") = 0, py::arg("persistent_blocks") = 0);
   m.def("gather_paged_index_rows", &lightop::deep_gemm::gather_paged_index_rows,
         py::arg("keys"), py::arg("scales"), py::arg("table"), py::arg("requests"),
         py::arg("lengths"), py::arg("first"), py::arg("count"));
@@ -2331,6 +2376,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
  m.def("dsv4_pack_cp_kv_out", &at::native::dsv4_pack_cp_kv_out);
  m.def("dsv4_commit_cp_kv_out", &at::native::dsv4_commit_cp_kv_out);
  m.def("dsv4_scatter_cp_kv_out", &at::native::dsv4_scatter_cp_kv_out);
+ m.def("dequantize_paged_kv_dedup_out", &at::native::dequantize_paged_kv_dedup_out,
+       "Dequantize each selected physical KV slot once and remap masked indices",
+       py::arg("pages"), py::arg("indices"), py::arg("owners"),
+       py::arg("out"), py::arg("compact"));
  m.def("dequantize_selected_attention_rows", &at::native::dequantize_selected_attention_rows,
        py::arg("buffer"), py::arg("positions"), py::arg("requests"), py::arg("prefixes"),
        py::arg("valid"), py::arg("floors"), py::arg("selection"), py::arg("table"),
@@ -2560,11 +2609,28 @@ m.def("mimo_v2_split_rope_vscale_kv_store", &at::native::mimo_v2_split_rope_vsca
   m.def("ipc_all_gather_pull", &lightop::communication::ipc_all_gather_pull,
         py::arg("peers"), py::arg("output"), py::arg("slot_words"), py::arg("words"),
         py::arg("block"), py::arg("local_rank"), py::arg("row_words"), py::arg("expand_bf16"));
+  m.def("ipc_pull_rank_major", &lightop::communication::ipc_pull_rank_major,
+        py::arg("output"), py::arg("input"), py::arg("local_slot_address"),
+        py::arg("peers"), py::arg("signal_address"), py::arg("rank"),
+        py::arg("slot_offset"), py::arg("blocks_per_peer") = 8);
   m.def("ipc_copy_local", &lightop::communication::ipc_copy_local,
         py::arg("local_address"), py::arg("output"));
   m.def("vocab_embedding_scatter", &lightop::communication::vocab_embedding_scatter,
         py::arg("ids"), py::arg("weight"), py::arg("peers"), py::arg("vocab_start"),
         py::arg("vocab_end"), py::arg("vocab_size"), py::arg("rank"), py::arg("waves"));
+  m.def("moe_int8_dispatch_workspace_bytes",
+        &lightop::communication::moe_int8_dispatch_workspace_bytes);
+  m.def("moe_int8_dispatch", &lightop::communication::moe_int8_dispatch,
+        py::arg("peers"), py::arg("address"), py::arg("rank"), py::arg("x"), py::arg("ids"),
+        py::arg("y"), py::arg("scales"), py::arg("counts"), py::arg("src"), py::arg("ranges"),
+        py::arg("weights"), py::arg("meta"), py::arg("meta_bytes"),
+        py::arg("workspace_bytes"), py::arg("wave_prefix") = false);
+  m.def("moe_int8_combine_compact", &lightop::communication::moe_int8_combine_compact,
+        py::arg("peer_meta"), py::arg("peer_data"), py::arg("peer_epoch"), py::arg("meta"),
+        py::arg("data"), py::arg("epoch"), py::arg("down"), py::arg("src"), py::arg("ranges"),
+        py::arg("ids"), py::arg("weights"), py::arg("out"), py::arg("rank"), py::arg("capacity"),
+        py::arg("meta_bytes"), py::arg("data_bytes"), py::arg("epoch_bytes"),
+        py::arg("published") = false);
   m.def("moe_int8_combine_send", &lightop::communication::moe_int8_combine_send,
         py::arg("peers"), py::arg("inverse"), py::arg("weights"), py::arg("down"),
         py::arg("cap"), py::arg("hidden"), py::arg("rank"), py::arg("topk"),
