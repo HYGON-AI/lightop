@@ -210,18 +210,14 @@ __device__ __forceinline__ unsigned key(float score) {
   return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
 }
 
-// Coalesce equal contributions within the active lanes. The coarse
-// histogram is summed across replicas, so the leader may use its own copy.
-__device__ __forceinline__ void add_votes(unsigned *bins, unsigned bin,
-                                          unsigned count = 1) {
-  const unsigned long long active = __ballot(1);
-  const unsigned leader = __ffsll(active) - 1;
-  const unsigned first = __shfl(bin, leader, kWave);
-  const uint64_t match = __ballot(bin == first);
-  if ((threadIdx.x % kWave) == leader)
-    atomicAdd(bins + first, count * static_cast<unsigned>(__popcll(match)));
+// One lane submits the votes for its bin. Other bins vote independently.
+__device__ __forceinline__ void add_votes(unsigned *bins, unsigned bin) {
+  const unsigned first = __builtin_amdgcn_readfirstlane(bin);
+  const unsigned long long match = __ballot(bin == first);
+  if (threadIdx.x % kWave == static_cast<unsigned>(__ffsll(match) - 1))
+    atomicAdd(bins + first, static_cast<unsigned>(__popcll(match)));
   if (bin != first)
-    atomicAdd(bins + bin, count);
+    atomicAdd(bins + bin, 1u);
 }
 
 struct Args {
@@ -303,15 +299,27 @@ __device__ __forceinline__ void mark(unsigned *bits, unsigned col) {
 }
 
 template <unsigned Words>
-__device__ __forceinline__ void collect(Scratch<Words> &sm, unsigned col,
+__device__ __forceinline__ bool collect(Scratch<Words> &sm, unsigned col,
                                         float x, unsigned cut) {
   const unsigned b = sm.bin(x);
-  if (b > cut)
-    mark(sm.greater, col);
-  else if (b == cut) {
+  if (b == cut) {
     const unsigned idx = atomicAdd(&sm.size, 1u);
     if (idx < kCap)
       sm.candidates[idx] = {key(x), col};
+  }
+  return b > cut;
+}
+
+// Each complete wave owns two consecutive words, including a zero-padded
+// final word. Overwrite both masks when a provisional pivot misses.
+template <unsigned Words>
+__device__ __forceinline__ void store_masks(Scratch<Words> &sm, unsigned i,
+                                            uint64_t higher, uint64_t tied) {
+  const unsigned lane = i % kWave;
+  if (lane < 2) {
+    const unsigned word = (i / kWave) * 2 + lane;
+    sm.greater[word] = higher >> (lane * 32);
+    sm.equal[word] = tied >> (lane * 32);
   }
 }
 
@@ -340,18 +348,25 @@ __device__ __forceinline__ void refine(Scratch<Words> &sm, const float *row,
     mask |= 1023u << shift;
     __syncthreads();
   }
-  for (int i = t; i < limit; i += kBins) {
-    if (Wide && sm.bin(row[i]) != cut) {
-      if (sm.bin(row[i]) > cut)
-        mark(sm.greater, i);
-      continue;
+  if constexpr (Wide) {
+    const unsigned end = (n + kWave - 1) & ~(kWave - 1);
+    for (unsigned i = t; i < end; i += kBins) {
+      const float x = i < n ? row[i] : 0.0f;
+      const unsigned b = sm.bin(x);
+      const unsigned low = key(x) & mask;
+      const bool high = b > cut || (b == cut && low > threshold);
+      store_masks(sm, i, __ballot(i < n && high),
+                  __ballot(i < n && b == cut && low == threshold));
     }
-    const unsigned v = Wide ? key(row[i]) : sm.candidates[i].ordered;
-    const unsigned col = Wide ? i : sm.candidates[i].index;
-    if ((v & mask) > threshold)
-      mark(sm.greater, col);
-    else if ((v & mask) == threshold)
-      mark(sm.equal, col);
+  } else {
+    for (int i = t; i < limit; i += kBins) {
+      const Pair p = sm.candidates[i];
+      const unsigned low = p.ordered & mask;
+      if (low > threshold)
+        mark(sm.greater, p.index);
+      else if (low == threshold)
+        mark(sm.equal, p.index);
+    }
   }
 }
 
@@ -412,13 +427,17 @@ refine_candidates(Scratch<Words> &sm, const float *row, int n, unsigned cut,
   for (int j = threadIdx.x * 4; j < n; j += 4 * kBins) {
     if (j + 4 <= n) {
       const float4 s = *reinterpret_cast<const float4 *>(row + j);
-      collect(sm, j, s.x, cut);
-      collect(sm, j + 1, s.y, cut);
-      collect(sm, j + 2, s.z, cut);
-      collect(sm, j + 3, s.w, cut);
+      // Four aligned columns always share a bitmap word.
+      unsigned bits = collect(sm, j, s.x, cut);
+      bits |= collect(sm, j + 1, s.y, cut) << 1;
+      bits |= collect(sm, j + 2, s.z, cut) << 2;
+      bits |= collect(sm, j + 3, s.w, cut) << 3;
+      if (bits)
+        atomicOr(sm.greater + (j >> 5), bits << (j & 31));
     } else {
       for (int k = j; k < n; k++)
-        collect(sm, k, row[k], cut);
+        if (collect(sm, k, row[k], cut))
+          mark(sm.greater, k);
     }
   }
   __syncthreads();
@@ -457,10 +476,7 @@ __device__ __forceinline__ bool try_pivot(Scratch<Words> &sm, const float *row,
       const unsigned u = i < n ? __float_as_uint(row[i]) : 0x80000000u;
       const auto eq = __ballot(i < n && (u << 1) == 0);
       const auto hi = __ballot(int(u) > 0);
-      if (lane < 2) {
-        sm.greater[(i >> 6) * 2 + lane] = hi >> (lane * 32);
-        sm.equal[(i >> 6) * 2 + lane] = eq >> (lane * 32);
-      }
+      store_masks(sm, i, hi, eq);
     }
     __syncthreads();
     return true;
@@ -470,12 +486,7 @@ __device__ __forceinline__ bool try_pivot(Scratch<Words> &sm, const float *row,
     const unsigned v = valid ? key(row[i]) : 0;
     const uint64_t chosen = __ballot(valid && v == pivot);
     const uint64_t higher = __ballot(valid && v > pivot);
-    if (lane < 2) {
-      sm.greater[(i >> 6) * 2 + lane] =
-          static_cast<unsigned>(higher >> (lane * 32));
-      sm.equal[(i >> 6) * 2 + lane] =
-          static_cast<unsigned>(chosen >> (lane * 32));
-    }
+    store_masks(sm, i, higher, chosen);
     larger += __popcll(higher);
     tied += __popcll(chosen);
   }
@@ -600,12 +611,6 @@ __global__ __launch_bounds__(kBins) void csa_pick_ascending(Args a) {
   if (population > kCap) {
     __syncthreads();
     if (!try_pivot(sm, row, n, cut)) {
-      // Rebuild both masks if the provisional threshold missed.
-      for (int i = t; i < sm.kWords; i += kBins) {
-        sm.equal[i] = 0;
-        sm.greater[i] = 0;
-      }
-      __syncthreads();
       refine<true>(sm, row, n, cut, population);
       __syncthreads();
     }
