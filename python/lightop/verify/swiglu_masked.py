@@ -11,7 +11,13 @@ from ._jit import INT, PTR, SRC, bind, gfx938, launch, library, tensor
 @cache
 def _module():
     lib = library(SRC / "swiglu_masked.hip", (SRC / "swiglu.cuh",))
-    return bind(lib, "lightop_swiglu_masked", [PTR] * 4 + [INT] * 3)
+    return bind(lib, "lightop_swiglu_masked", [PTR] * 4 + [INT] * 4)
+
+
+@cache
+def _grid_size(device):
+    # One block per expert for scale padding, two blocks per CU for live rows.
+    return max(64, 2 * torch.cuda.get_device_properties(device).multi_processor_count)
 
 
 def prepare():
@@ -49,5 +55,6 @@ def swiglu_quant_masked(x, counts, *, nan_column):
             e,
             capacity,
             nan_column,
+            _grid_size(x.device),
         )
     return q, scale

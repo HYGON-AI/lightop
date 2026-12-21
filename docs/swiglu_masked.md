@@ -13,4 +13,6 @@ if result is not None:
 
 Only rows below each expert count are valid in INT8 Q [E,C,3072]. FP32 scales [E,C,1] are additionally padded with ones through the next multiple of 16, capped at C. Never consume uninitialized padding outside these ranges.
 
+The launch uses two blocks per compute unit (128 on 64 CUs and 144 on 72 CUs), with a minimum of 64 blocks for scale padding. The CU count is cached per device. A grid-stride loop processes additional rows without reading live counts on the host. The 64-expert limit comes from the wave width, not the number of CUs.
+
 Unsupported tensor metadata returns `None` before launch. See [JIT setup](verify_jit.md).
