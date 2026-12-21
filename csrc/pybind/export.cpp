@@ -259,7 +259,8 @@ namespace lightop::deep_gemm {
 std::vector<torch::Tensor> request_paged_mqa_logits_int8(
     const torch::Tensor& q, const torch::Tensor& keys, const torch::Tensor& scales,
     const torch::Tensor& weights, const torch::Tensor& positions, const torch::Tensor& requests,
-    const torch::Tensor& valid, const torch::Tensor& table, int64_t width);
+    const torch::Tensor& valid, const torch::Tensor& table, int64_t width,
+    int64_t persistent_group_size = 0, int64_t persistent_blocks = 0);
 at::Tensor gather_paged_index_rows(
     const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
     const at::Tensor&, int64_t, int64_t);
@@ -1944,7 +1945,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("slots"), py::arg("requests"), py::arg("prefix"), py::arg("valid"),
         py::arg("last"), py::arg("writes"), py::arg("base"), py::arg("request_count"),
         py::arg("padding_request"), py::arg("page_size"));
-  m.def("request_paged_mqa_logits_int8", &lightop::deep_gemm::request_paged_mqa_logits_int8);
+  m.def("request_paged_mqa_logits_int8", &lightop::deep_gemm::request_paged_mqa_logits_int8,
+        py::arg("query"), py::arg("keys"), py::arg("scales"), py::arg("weights"),
+        py::arg("positions"), py::arg("requests"), py::arg("valid"), py::arg("table"),
+        py::arg("width"), py::arg("persistent_group_size") = 0, py::arg("persistent_blocks") = 0);
   m.def("gather_paged_index_rows", &lightop::deep_gemm::gather_paged_index_rows,
         py::arg("keys"), py::arg("scales"), py::arg("table"), py::arg("requests"),
         py::arg("lengths"), py::arg("first"), py::arg("count"));

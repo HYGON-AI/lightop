@@ -859,7 +859,10 @@ def paged_mqa_topk_sampled_int8(q, kv, weights, lengths, block_table,
     )
 
 
-def request_paged_mqa_logits_int8(query, keys, scales, weights, positions, requests, valid, table, width):
+def request_paged_mqa_logits_int8(
+    query, keys, scales, weights, positions, requests, valid, table, width,
+    persistent_group_size=0, persistent_blocks=0,
+):
     """Score paged INT8 index keys and return FP32 logits and per-query lengths.
 
     Keys and scales may be views of packed storage with independent row strides.
@@ -869,6 +872,7 @@ def request_paged_mqa_logits_int8(query, keys, scales, weights, positions, reque
 
     return op.request_paged_mqa_logits_int8(
         query, keys, scales, weights, positions, requests, valid, table, width,
+        persistent_group_size, persistent_blocks,
     )
 
 
