@@ -821,7 +821,7 @@ def mqa_logits_topk_sampled_int8(
     )
 
 
-__all__ = list(dict.fromkeys([*__all__, "mqa_logits_topk_sampled_int8"]))
+__all__ = list(dict.fromkeys([*__all__, "mqa_logits_topk_sampled_int8", "sampled_mqa_logits_top512_int8"]))
 
 
 def paged_mqa_topk_sampled_int8(q, kv, weights, lengths, block_table,
@@ -856,6 +856,26 @@ def paged_mqa_topk_sampled_int8(q, kv, weights, lengths, block_table,
     return op.paged_mqa_topk_sampled_int8(
         q, kv, weights, lengths, block_table, page_table_1,
         cu_seqlens_q, max_context_len,
+    )
+
+
+def sampled_mqa_logits_top512_int8(q, k, weights, kv_scale, ends, target, capacity=0):
+    """Exact position-ordered causal Top-512 INT8 MQA selection with sampled gating.
+
+    Returns ``(indices, retry_rows, retry_count, candidate_counts)``:
+      - ``indices`` (``int32[M, 512]``): ascending Top-512 causal key indices for
+        succeeded rows (padded with ``-1`` when ``ends[r] < 512``); filled with
+        ``-1`` for rows recorded in ``retry_rows[:retry_count[0]]``.
+      - ``retry_rows`` (``int32[M]``): first ``retry_count[0]`` entries list row
+        indices whose candidate count was ``< 512`` or ``> capacity`` and require
+        dense fallback.
+      - ``retry_count`` (``int32[1]``): number of rows requiring fallback.
+      - ``candidate_counts`` (``int32[M]``): emitted candidate count per row.
+    """
+    from .. import op
+
+    return op.sampled_mqa_logits_top512_int8(
+        q, k, weights, kv_scale, ends, target, capacity,
     )
 
 

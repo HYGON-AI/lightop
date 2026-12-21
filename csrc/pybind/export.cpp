@@ -1843,6 +1843,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("sort_topk") = true,
       py::arg("min_sample_k") = 131072,
       py::arg("direct_candidate_emit") = false);
+  m.def("sampled_mqa_logits_top512_int8", &lightop::mqa_int8::sampled_mqa_logits_top512_int8,
+      "Sampled causal Top-512 INT8 MQA logits selection with per-row retry reporting",
+      py::arg("q"),
+      py::arg("k"),
+      py::arg("weights"),
+      py::arg("kv_scale"),
+      py::arg("ends"),
+      py::arg("target"),
+      py::arg("capacity") = 0);
   m.def("get_paged_mqa_logits_metadata", &lightop::deep_gemm::get_paged_mqa_logits_metadata,"get_paged_mqa_logits_metadata");
   m.def("dsv41_mqa_query_lens", &lightop::fp4_mqa::dsv41_mqa_query_lens,
         py::arg("extend_start_loc"), py::arg("extend_seq_lens"),
