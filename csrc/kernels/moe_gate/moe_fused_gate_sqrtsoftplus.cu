@@ -99,7 +99,7 @@ __global__ void moe_fused_gate_sqrtsoftplus_kernel_group1(
 
   const int tidx = threadIdx.x;
   const int group_row = tidx / Params::THREADS_PER_ROW;
-  const int row = blockIdx.x * Params::ROWS_PER_CTA + group_row;
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * Params::ROWS_PER_CTA + group_row;
   if (row >= num_rows) return;
 
   const int lane = tidx % Params::THREADS_PER_ROW;
@@ -203,7 +203,7 @@ __global__ void moe_fused_gate_sqrtsoftplus_kernel_group1(
   }
 
   if (lane < TOPK) {
-    const int out_idx = row * TOPK + lane;
+    const int64_t out_idx = row * TOPK + lane;
     const float norm = (renormalize && routed_sum > 0.0f) ? routed_sum : 1.0f;
     const float scale =
         apply_routed_scaling_factor_on_output ? routed_scaling_factor : 1.0f;
