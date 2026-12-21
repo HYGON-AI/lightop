@@ -1111,10 +1111,109 @@ torch::Tensor exact_rms_norm(const torch::Tensor& x, double eps) {
     return out;
 }
 
+namespace {
+__device__ __forceinline__ float paged_persistent_score(
+        const i8x16_t (&key)[2], const i8x16_t (&query)[2][2],
+        const float* weights, int token) {
+    int32x4_t dot[2] = {};
+#pragma unroll
+    for (int s = 0; s < 2; ++s) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            builtin_i8_mmac(key[s].front, query[s][h].front, dot[h]);
+            builtin_i8_mmac(key[s].rear, query[s][h].rear, dot[h]);
+        }
+    }
+    float sum = 0.f;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const int d = __shfl(dot[h][i], g * 16 + token, 64);
+                sum = fmaf(fmaxf(float(d), 0.f), weights[h * 16 + i * 4 + g], sum);
+            }
+        }
+    }
+    return sum;
+}
+
+template <int V, class Id>
+__global__ void request_paged_mqa_logits_int8_persistent_kernel(
+        const int8_t* __restrict__ q, const int8_t* __restrict__ keys,
+        const float* __restrict__ scales, const float* __restrict__ weights,
+        const void* pos, bool pos64, const void* req, bool req64, const bool* valid,
+        const Id* table, int64_t nreq, int64_t pitch, int64_t slots, int64_t ks, int64_t ss,
+        int width, float* scores, int* lengths) {
+    const int row = blockIdx.y * V;
+    const int lane = threadIdx.x & 63, token = lane & 15, part = lane >> 4;
+    const int begin = blockIdx.x * 64 + (threadIdx.x >> 6) * 16;
+    int length[V], limit = 0;
+    int64_t request[V], common = -1;
+    bool share = true;
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        const int64_t r = load_index(req, req64, row + i), p = load_index(pos, pos64, row + i);
+        const int64_t last = int64_t(width) * 4 - 1;
+        const int n = valid[row + i] && r >= 0 && r < nreq && p >= 0
+            ? int(((p < last ? p : last) + 1) / 4) : 0;
+        if (!blockIdx.x && !threadIdx.x) lengths[row + i] = n;
+        length[i] = n;
+        request[i] = r;
+        if (n) {
+            if (common < 0) common = r;
+            share &= (r == common);
+            limit = n > limit ? n : limit;
+        }
+    }
+    if (begin >= limit) return;
+    i8x16_t query[V][2][2];
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int off = (h * 16 + token) * 128 + s * 64 + part * 16;
+                __builtin_memcpy(&query[i][s][h], q + int64_t(row + i) * 4096 + off, 16);
+            }
+        }
+    }
+    // Nonlinear groups can appear in padded graphs. Keep all request decisions
+    // on device and handle such groups one row at a time, without aliasing K.
+    for (int pass = 0; pass < (share ? 1 : V); ++pass) {
+        const int end = share ? limit : length[pass];
+        const int64_t r = share ? common : request[pass];
+        for (int first = begin; first < end; first += gridDim.x * 64) {
+            const int col = first + token;
+            const int64_t raw = col < end ? table[r * pitch + int64_t(col) * 4 + 3] : -1;
+            const int64_t slot = raw >= 0 ? raw / 4 : -1;
+            const bool keep = slot >= 0 && slot < slots;
+            i8x16_t key[2] = {};
+            if (keep) {
+                const auto* k = keys + slot * ks + part * 16;
+                __builtin_memcpy(key, k, 16);
+                __builtin_memcpy(key + 1, k + 64, 16);
+            }
+            const float scale = keep ? scales[slot * ss] : 0.f;
+#pragma unroll
+            for (int i = 0; i < V; ++i) {
+                if (!share && i != pass) continue;
+                float sum = paged_persistent_score(key, query[i], weights + (row + i) * 32, token);
+                if (!part && col < length[i])
+                    scores[int64_t(row + i) * width + col] = keep ? sum * scale : -INFINITY;
+            }
+        }
+    }
+}
+}  // namespace
+
 std::vector<torch::Tensor> request_paged_mqa_logits_int8(
         const torch::Tensor& q, const torch::Tensor& keys, const torch::Tensor& scales,
         const torch::Tensor& weights, const torch::Tensor& positions, const torch::Tensor& requests,
-        const torch::Tensor& valid, const torch::Tensor& table, int64_t width) {
+        const torch::Tensor& valid, const torch::Tensor& table, int64_t width,
+        int64_t persistent_group_size, int64_t persistent_blocks) {
     TORCH_CHECK(q.is_cuda() && q.scalar_type()==at::kChar && q.dim()==3 && q.size(1)==32 &&
                 q.size(2)==128 && q.is_contiguous(), "expected contiguous INT8 queries [B,32,128]");
     const int64_t batch=q.size(0);
@@ -1140,6 +1239,39 @@ std::vector<torch::Tensor> request_paged_mqa_logits_int8(
     auto scores=torch::empty({batch,width},q.options().dtype(at::kFloat));
     auto lengths=torch::empty({batch},q.options().dtype(at::kInt));
     auto stream = at::cuda::getCurrentCUDAStream();
+    if (persistent_group_size != 0) {
+        require_paged_index_device(q.get_device());
+        TORCH_CHECK((persistent_group_size == 1 || persistent_group_size == 5) &&
+                    batch % persistent_group_size == 0 &&
+                    batch / persistent_group_size <= 65535,
+                    "persistent_group_size must be 1 or 5 and divide batch");
+        const int64_t blocks = persistent_blocks > 0
+            ? persistent_blocks : (persistent_group_size == 5 ? 80 : 160);
+        TORCH_CHECK(blocks > 0 && blocks <= 4096, "persistent_blocks must be in [1, 4096]");
+        const dim3 grid(std::min<int64_t>(blocks, (width + 63) / 64), batch / persistent_group_size);
+        auto launch_persistent = [&](auto table_ptr, auto group) {
+            request_paged_mqa_logits_int8_persistent_kernel<decltype(group)::value>
+                <<<grid, 256, 0, stream>>>(
+                    q.data_ptr<int8_t>(), keys.data_ptr<int8_t>(), scales.data_ptr<float>(),
+                    weights.data_ptr<float>(), positions.data_ptr(),
+                    positions.scalar_type() == at::kLong, requests.data_ptr(),
+                    requests.scalar_type() == at::kLong, valid.data_ptr<bool>(), table_ptr,
+                    table.size(0), table.stride(0), keys.size(0), keys.stride(0),
+                    scales.stride(0), width, scores.data_ptr<float>(), lengths.data_ptr<int32_t>());
+        };
+        auto dispatch_persistent = [&](auto table_ptr) {
+            if (persistent_group_size == 5)
+                launch_persistent(table_ptr, std::integral_constant<int, 5>{});
+            else
+                launch_persistent(table_ptr, std::integral_constant<int, 1>{});
+        };
+        if (table.scalar_type() == at::kInt)
+            dispatch_persistent(table.data_ptr<int32_t>());
+        else
+            dispatch_persistent(table.data_ptr<int64_t>());
+        TORCH_CHECK(hipGetLastError() == hipSuccess, "persistent request paged MQA launch failed");
+        return {scores, lengths};
+    }
     auto launch = [&](auto table_ptr, auto queries_per_wave, auto aligned) {
         constexpr int queries = decltype(queries_per_wave)::value;
         constexpr int threads = decltype(aligned)::value ? 64 : 256;
