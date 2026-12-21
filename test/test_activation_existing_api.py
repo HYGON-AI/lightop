@@ -15,6 +15,8 @@ EXISTING_ACTIVATION_APIS = [
     "DropPath",
     "fuse_silu_and_mul",
     "fuse_silu_and_mul_ep",
+    "fuse_silu_mul_clamp_quant",
+    "fuse_silu_mul_clamp_quant_ep",
     "fuse_silu_mul_fp8_quant",
     "fuse_silu_mul_fp8_quant_ep",
     "fuse_silu_mul_per_token_quant",
@@ -30,6 +32,8 @@ EXISTING_ACTIVATION_APIS = [
     "LnDropPath",
     "relu2",
     "ReluDropout",
+    "fuse_situ_mul_fp8_quant",
+    "fuse_situ_mul_fp8_quant_ep",
     "fuse_situ_mul_quant_contiguous",
     "fuse_situ_mul_quant_ep",
     "swiglu_oai_fp8_quant_contiguous",
@@ -40,6 +44,14 @@ CATEGORY_ONLY_ACTIVATION_APIS = [
     "gelu_and_mul_opt",
     "gelu_tanh_and_mul_opt",
     "silu_and_mul_opt",
+]
+
+ACTIVATION_ONLY_WRAPPER_APIS = [
+    "swiglu_oai_fp8_quant_masked",
+    "swiglu_oai_int8_quant_contiguous",
+    "swiglu_oai_int8_quant_transposed",
+    "swiglu_oai_int8_quant_masked",
+    "swiglu_oai_int8_quant_masked_flat",
 ]
 
 ELEMENTWISE_ACTIVATION_APIS = [
@@ -61,11 +73,15 @@ def test_activation_public_api_inventory():
     assert set(lightop.activation.__all__) == set(
         EXISTING_ACTIVATION_APIS
         + CATEGORY_ONLY_ACTIVATION_APIS
+        + ACTIVATION_ONLY_WRAPPER_APIS
         + ELEMENTWISE_ACTIVATION_APIS
-    ) | {"lm_fuse_silu_mul_quant"}
+    ) | {"lm_fuse_silu_mul_quant", "fused_clamp_smooth"}
 
     for name in CATEGORY_ONLY_ACTIVATION_APIS:
         assert getattr(lightop.activation, name) is getattr(lightop_native, name)
+
+    for name in ACTIVATION_ONLY_WRAPPER_APIS:
+        assert callable(getattr(lightop.activation, name))
 
     for name in ELEMENTWISE_ACTIVATION_APIS:
         assert getattr(lightop.activation, name) is getattr(lightop, name)
