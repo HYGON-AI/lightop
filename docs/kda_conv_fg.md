@@ -5,6 +5,11 @@ updates the verification windows while computing beta and two independent
 128-to-3072 projections. The existing KDA recurrence is a separate
 operation. The caller owns state allocation, slot validity and acceptance.
 
+The launch uses the input device's cached CU count and the shape of the
+verification window. Each wave covers 16 projection columns or 128 convolution
+channels. Blocks use two, three or four waves; all layouts keep the same
+tap order, MMAC accumulation order and per-slot state writes.
+
 ```python
 from lightop.attention import kda_conv_fg_, supports_kda_conv_fg
 
