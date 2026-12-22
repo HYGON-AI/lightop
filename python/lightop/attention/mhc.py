@@ -83,4 +83,13 @@ def fuse_mhc(x, residual, pre, post, comb, fn, mix_scales, mix_bases, rmsnorm_we
     return tuple(native.fuse_mhc(*args))
 
 
-__all__.extend(("fuse_mhc", "prepare_fuse_mhc_weight"))
+def mhc_combine_rmsnorm(x_flat, pre, weight, rmsnorm_eps: float = 1e-6):
+    """Fused 4-stream BF16 mHC combine and RMSNorm(4096)."""
+    if hasattr(lightop_native, "mhc_combine_rmsnorm"):
+        native = lightop_native
+    else:
+        from .. import op as native
+    return native.mhc_combine_rmsnorm(x_flat, pre, weight, rmsnorm_eps)
+
+
+__all__.extend(("fuse_mhc", "prepare_fuse_mhc_weight", "mhc_combine_rmsnorm"))

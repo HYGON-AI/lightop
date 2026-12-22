@@ -222,14 +222,10 @@ def _case(exchange, device, rank, counts):
         _verify(case, captured, exchange)
 
 
-@pytest.mark.skipif(
-    not torch.version.hip or os.getenv("WORLD_SIZE") != "8" or os.getenv("LOCAL_WORLD_SIZE") != "8",
-    reason="requires an isolated torchrun group of eight peer-connected HCUs",
-)
-@pytest.mark.parametrize("hidden_size", [4096, 5120])
-def test_ipc_exchange(hidden_size):
-    from lightop.communication import MoeInt8Exchange
-
+@pytest.fixture(scope="module")
+def ipc_group():
+    # Reuse the torchrun rendezvous across widths. Reinitializing Gloo without
+    # an external synchronization can reconnect to peers from the previous test.
     rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
@@ -238,30 +234,42 @@ def test_ipc_exchange(hidden_size):
     torch.set_num_threads(1)
     dist.init_process_group("gloo")
     try:
-        with torch.cuda.stream(torch.cuda.Stream()):
-            with pytest.raises(ValueError, match="matching capacity"):
-                MoeInt8Exchange(dist.group.WORLD, 192, device, hidden_size=5120 if rank else 4096)
-            with pytest.raises(ValueError, match="matching capacity"):
-                MoeInt8Exchange(dist.group.WORLD, 193, device, hidden_size=hidden_size)
-            # Existing callers can still reserve the shorter expert stride.
-            exchange = MoeInt8Exchange(dist.group.WORLD, 128, device, hidden_size=hidden_size)
-            _case(exchange, device, rank, [128, 127, 96, 70, 60, 32, 2, 0])
-            exchange.close()
-            for early, prefix in [(False, False), (True, False), (True, True)]:
-                exchange = MoeInt8Exchange(
-                    dist.group.WORLD, 192, device, hidden_size=hidden_size,
-                    early_publish=early, wave_prefix=prefix
-                )
-                for counts in [
-                    [0] * 8,
-                    [0, 1, 12, 13, 16, 17, 40, 80],
-                    *([[6 * bs] * 8 for bs in range(1, 17)] if hidden_size == 5120 and early
-                      and not prefix else [[40] * 8, [80] * 8]),
-                    [128, 127, 96, 70, 60, 32, 2, 0],
-                    [192, 191, 161, 160, 129, 128, 1, 0],
-                    [192] * 8,
-                ]:
-                    _case(exchange, device, rank, counts)
-                exchange.close()
+        yield rank, device
     finally:
         dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    not torch.version.hip or os.getenv("WORLD_SIZE") != "8" or os.getenv("LOCAL_WORLD_SIZE") != "8",
+    reason="requires an isolated torchrun group of eight peer-connected HCUs",
+)
+@pytest.mark.parametrize("hidden_size", [4096, 5120])
+def test_ipc_exchange(hidden_size, ipc_group):
+    from lightop.communication import MoeInt8Exchange
+
+    rank, device = ipc_group
+    with torch.cuda.stream(torch.cuda.Stream()):
+        with pytest.raises(ValueError, match="matching capacity"):
+            MoeInt8Exchange(dist.group.WORLD, 192, device, hidden_size=5120 if rank else 4096)
+        with pytest.raises(ValueError, match="matching capacity"):
+            MoeInt8Exchange(dist.group.WORLD, 193, device, hidden_size=hidden_size)
+        # Existing callers can still reserve the shorter expert stride.
+        exchange = MoeInt8Exchange(dist.group.WORLD, 128, device, hidden_size=hidden_size)
+        _case(exchange, device, rank, [128, 127, 96, 70, 60, 32, 2, 0])
+        exchange.close()
+        for early, prefix in [(False, False), (True, False), (True, True)]:
+            exchange = MoeInt8Exchange(
+                dist.group.WORLD, 192, device, hidden_size=hidden_size,
+                early_publish=early, wave_prefix=prefix
+            )
+            for counts in [
+                [0] * 8,
+                [0, 1, 12, 13, 16, 17, 40, 80],
+                *([[6 * bs] * 8 for bs in range(1, 17)] if hidden_size == 5120 and early
+                  and not prefix else [[40] * 8, [80] * 8]),
+                [128, 127, 96, 70, 60, 32, 2, 0],
+                [192, 191, 161, 160, 129, 128, 1, 0],
+                [192] * 8,
+            ]:
+                _case(exchange, device, rank, counts)
+            exchange.close()

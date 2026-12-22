@@ -200,6 +200,7 @@ def test_gfx936_ep_compact_rows_match_fallback(
     compact_waves,
     fallback_grid_y,
     tmp_path,
+    monkeypatch,
 ):
     if not torch.version.hip or not torch.cuda.is_available():
         pytest.skip("requires a ROCm device")
@@ -235,16 +236,21 @@ def test_gfx936_ep_compact_rows_match_fallback(
     expected_q = torch.full((experts, capacity, hidden), 99, device=x.device, dtype=torch.int8)
     expected_scales = torch.full((experts, capacity, 1), -1.0, device=x.device, dtype=torch.float32)
     q, scales = expected_q.clone(), expected_scales.clone()
-    # A zero hint forces the per-expert reference without changing valid rows.
-    fuse_silu_mul_clamp_quant_ep(
-        x,
-        10.0,
-        mask,
-        0,
-        expected_q,
-        expected_scales,
-        round_silu=round_silu,
-    )
+    # A zero hint alone does not disable the gfx938 H2304 specialization.
+    gfx938_h2304 = hidden == 2304 and props.gcnArchName.startswith("gfx938")
+    legacy = "LIGHTOP_SWIGLU_CLAMP_QUANT_LEGACY"
+    if gfx938_h2304:
+        monkeypatch.delenv(legacy, raising=False)
+
+    def run_reference():
+        with monkeypatch.context() as patch:
+            if gfx938_h2304:
+                patch.setenv(legacy, "1")
+            fuse_silu_mul_clamp_quant_ep(
+                x, 10.0, mask, 0, expected_q, expected_scales, round_silu=round_silu
+            )
+
+    run_reference()
     # Warm up outside profiling so only the dispatched operator is inspected.
     fuse_silu_mul_clamp_quant_ep(x, 10.0, mask, expect_m, q, scales, round_silu=round_silu)
     torch.cuda.synchronize()
@@ -258,13 +264,15 @@ def test_gfx936_ep_compact_rows_match_fallback(
     kernels = [e for e in json.loads(trace.read_text())["traceEvents"] if e.get("cat") == "kernel"]
     assert len(kernels) == 1
     kernel = kernels[0]
+    # The compact LUT path runs before the gfx938 H2304 multiwave dispatch.
     if use_lut:
         assert "swiglu_compact_rows<1, 2304, true>" in kernel["name"]
         assert kernel["args"]["grid"] == [1920 if experts == 48 else 960, 1, 1]
         assert kernel["args"]["block"] == [64, 1, 1]
+    elif gfx938_h2304 and experts <= 64:
+        assert "swiglu_clamp_quant_multiwave_2304_kernel<" in kernel["name"]
+        assert kernel["args"]["block"] == [192, 1, 1]
     elif hidden != 2048 and not props.gcnArchName.startswith("gfx936"):
-        # The existing H2304 optimization is device-specific. Other devices
-        # still check the outputs of the generic per-expert kernel below.
         assert "swiglu_clamp_quant_kernel<" in kernel["name"]
     elif compact_waves:
         assert f"swiglu_compact_rows<{compact_waves}, {hidden}, false>" in kernel["name"]
@@ -286,7 +294,7 @@ def test_gfx936_ep_compact_rows_match_fallback(
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             fuse_silu_mul_clamp_quant_ep(
-                x, 10.0, mask, expect_m, q, scales, round_silu=True
+                x, 10.0, mask, expect_m, q, scales, round_silu=round_silu
             )
         # Replay with changed values and an empty intermediate workload.
         # The graph must reread masked_m, preserve inactive output, and remain
@@ -304,10 +312,7 @@ def test_gfx936_ep_compact_rows_match_fallback(
             expected_q.fill_(99)
             expected_scales.fill_(-1)
             graph.replay()
-            fuse_silu_mul_clamp_quant_ep(
-                x, 10.0, mask, 0, expected_q, expected_scales,
-                round_silu=True,
-            )
+            run_reference()
             assert torch.equal(q, expected_q)
             assert torch.equal(scales, expected_scales)
 

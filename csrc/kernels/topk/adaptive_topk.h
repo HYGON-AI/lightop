@@ -53,29 +53,34 @@ struct Shared {
   int count, equal, rank, active, route, emitted, eq_used;
 };
 
+// Pad the block sort, never the logical output (K may be below one CTA).
+template <int K> constexpr int Items = (K + Threads - 1) / Threads;
+
 template <int K, bool Sorted>
 union SelectionStorage { Shared<K> selection; };
 
 template <int K>
 union SelectionStorage<K, true> {
   Shared<K> selection;
-  typename hipcub::BlockRadixSort<uint32_t, Threads, K/Threads, int>::TempStorage sort;
+  typename hipcub::BlockRadixSort<uint32_t, Threads, Items<K>, int>::TempStorage sort;
 };
 
 template <int K>
-__device__ void sorted_topk_tail(uint32_t (&keys)[K/Threads], int (&ids)[K/Threads],
+__device__ void sorted_topk_tail(uint32_t (&keys)[Items<K>], int (&ids)[Items<K>],
     SelectionStorage<K, true>& storage, int row, int offset, int* raw, int* mapped,
     float* values, float* thresholds) {
-  using Sort = hipcub::BlockRadixSort<uint32_t, Threads, K/Threads, int>;
+  using Sort = hipcub::BlockRadixSort<uint32_t, Threads, Items<K>, int>;
   __syncthreads();
   Sort(storage.sort).SortDescending(keys, ids);
-  for (int j = 0; j < K/Threads; ++j) {
-    const int at = row*K + threadIdx.x*(K/Threads) + j;
+  for (int j = 0; j < Items<K>; ++j) {
+    const int slot = threadIdx.x*Items<K> + j;
+    if (slot >= K) continue;
+    const int at = row*K + slot;
     const float value = __uint_as_float(keys[j] & 0x80000000u ? keys[j] & 0x7fffffffu : ~keys[j]);
     if (raw) raw[at] = ids[j];
     mapped[at] = ids[j] < 0 ? -1 : ids[j]+offset;
     if (values) values[at] = value;
-    if (thresholds && threadIdx.x == Threads-1 && j == K/Threads-1) thresholds[row] = value;
+    if (thresholds && slot == K-1) thresholds[row] = value;
   }
 }
 
@@ -654,14 +659,15 @@ void adaptive_topk_kernel(const float* scores, int64_t score_stride, int width,
     return;
   }
   if constexpr (SortSelected) {
-    static_assert(!PhysicalPages && K == 2048);
-    uint32_t keys[K/Threads];
-    int ids[K/Threads];
-    for (int j = 0; j < K/Threads; ++j) {
-      const int id = s.selected[tid*(K/Threads)+j];
+    static_assert(!PhysicalPages);
+    uint32_t keys[Items<K>];
+    int ids[Items<K>];
+    for (int j = 0; j < Items<K>; ++j) {
+      const int slot = tid*Items<K> + j;
+      const int id = slot < K ? s.selected[slot] : -1;
       const bool valid = id >= 0 && id < n;
       ids[j] = valid ? id : -1;
-      keys[j] = key(valid ? input[id] : -__builtin_inff());
+      keys[j] = slot < K ? key(valid ? input[id] : -__builtin_inff()) : 0;
     }
     if (tid == 0 && stats) {
       stats[row*4] = s.route;

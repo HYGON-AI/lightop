@@ -64,10 +64,16 @@ def test_shifted_boundary(fuse, t, h):
     assert_close_outputs(actual, expected)
 
 
+def _fma_reference(acc, a, b):
+    # FP32 addcmul may round the product separately on some HIP builds.
+    # Match the kernel's fmaf by rounding to FP32 after each multiply-add.
+    return (acc.double() + a.double() * b.double()).float()
+
+
 def reference(x, r, pre, post, comb, fn, scales, bases, weight, *, iters):
-    z = torch.addcmul(comb[:, 0, :, None] * r[:, 0:1, :].float(), post, x[:, None, :].float())
+    z = _fma_reference(comb[:, 0, :, None] * r[:, 0:1, :].float(), post, x[:, None, :].float())
     for i in range(1, 4):
-        z = torch.addcmul(z, comb[:, i, :, None], r[:, i:i+1, :].float())
+        z = _fma_reference(z, comb[:, i, :, None], r[:, i:i+1, :].float())
     z = z.bfloat16()
     u = pre[:, 0:1] * z[:, 0].float()
     for j in range(1, 4):
@@ -150,7 +156,7 @@ def test_decode_combine_rounding_boundary(fuse):
         for route in range(4):
             coeff = pre[:, route:route + 1]
             stream = r[:, route].float()
-            u = torch.addcmul(u, coeff, stream) if contract else u + coeff * stream
+            u = _fma_reference(u, coeff, stream) if contract else u + coeff * stream
         u = u.bfloat16().float()
         assert u[0, 0].item() == (6.96875 if contract else 7.0)
         y = ((u * torch.rsqrt(u.square().mean(-1, keepdim=True) + 1e-6)) * weight).bfloat16()

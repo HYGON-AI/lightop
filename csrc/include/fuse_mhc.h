@@ -14,4 +14,8 @@ fuse_mhc(const at::Tensor &x, const at::Tensor &residual, const at::Tensor &pre,
          double pre_eps, double post_scale, double sink_eps, double norm_eps,
          double norm_scale, int64_t solution, bool combine_fma,
          bool return_int8 = false);
+
+at::Tensor mhc_combine_rmsnorm(const at::Tensor &x_flat, const at::Tensor &pre,
+                               const at::Tensor &weight,
+                               double rmsnorm_eps = 1e-6);
 }
