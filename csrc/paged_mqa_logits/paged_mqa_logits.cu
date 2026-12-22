@@ -306,15 +306,17 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
         auto output = torch::empty({batch_size * 6, max_context_len}, q.options().dtype(torch::kFloat));
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx938__) || defined(__gfx946__)
         const bool gfx946 = arch.rfind("gfx946", 0) == 0;
+        const bool drain_heads = gfx946 && (batch_size == 8 || batch_size == 16) &&
+                                 lightop::multidie::enabled_dies() == 2;
         auto launch = [&](auto groups, auto mix) {
             paged_mqa_launch_pair_pages<decltype(groups)::value, decltype(mix)::value>(
                 reinterpret_cast<const uint8_t*>(q.data_ptr()), fused_kv_cache.data_ptr<uint8_t>(),
                 weights.data_ptr<float>(), context_lens.data_ptr<int>(), block_table.data_ptr<int>(),
-                output.data_ptr<float>(), batch_size, at::cuda::getCurrentCUDAStream());
+                output.data_ptr<float>(), batch_size, at::cuda::getCurrentCUDAStream(), drain_heads);
         };
         // MixRequests uses a wave ballot over requests and is limited to 32.
-        // Only the gfx946 BS8 grid is eligible for DrainHeads.
-        if (batch_size == 8 && gfx946)
+        // Without dual-XCC launch support keep the original G8 at BS8 and G4 at BS16.
+        if (drain_heads || (gfx946 && batch_size == 8))
             launch(std::integral_constant<int, 8>{}, std::true_type{});
         else if (batch_size > 32)
             launch(std::integral_constant<int, 4>{}, std::false_type{});
