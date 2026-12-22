@@ -643,8 +643,10 @@ def get_extensions():
     include_dirs.append(os.path.abspath('./csrc/sampling/'))
     rocm_home=_find_rocm_home()
     if torch.version.hip:
-        multidie_source = ("multidie_launch_api.hip" if _has_multidie_block_launch(rocm_home)
-                           else "multidie_launch_compat.hip")
+        has_multidie = _has_multidie_block_launch(rocm_home)
+        multidie_source = "multidie_launch_api.hip" if has_multidie else "multidie_launch_compat.hip"
+        if has_multidie:
+            define_macros.append(("LIGHTOP_HAS_MULTIDIE_BLOCK_LAUNCH", "1"))
         op_files.append(os.path.join("csrc", multidie_source))
     include_dirs.append(rocm_home+'/hiprand/include')
     include_dirs.append(rocm_home+'/rocrand/include')

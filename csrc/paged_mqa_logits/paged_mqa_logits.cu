@@ -16,6 +16,7 @@
 #include "utils.h"
 
 #include <c10/core/DeviceGuard.h>
+#include <cstdlib>
 #include <mutex>
 #include <unordered_map>
 
@@ -304,15 +305,46 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
                     "FP8 verify requires gfx938 or gfx946");
         auto output = torch::empty({batch_size * 6, max_context_len}, q.options().dtype(torch::kFloat));
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx938__) || defined(__gfx946__)
+        const bool gfx946 = arch.rfind("gfx946", 0) == 0;
+        unsigned xccs = 0;
+#if defined(LIGHTOP_HAS_MULTIDIE_BLOCK_LAUNCH)
+        // Opt in before the first verify call. The original Block6 switch is an alias.
+        static const bool group_pairs = [] {
+            const char* value = std::getenv("LIGHTOP_MQA_MULTIDIE");
+            if (!value) value = std::getenv("LIGHTOP_MQA_BLOCK6");
+            return value && value[0] == '1' && value[1] == '\0';
+        }();
+        if (gfx946 && group_pairs) {
+            int count = 0;
+            const auto rc = hipDeviceGetAttribute(&count, hipDeviceAttributeNumberOfXccs, q.get_device());
+            TORCH_CHECK(rc == hipSuccess || rc == hipErrorInvalidValue || rc == hipErrorNotSupported,
+                        "cannot query verify XCC count: ", hipGetErrorString(rc));
+            if (rc == hipSuccess && count > 0) xccs = count;
+        }
+#endif
+        static const VerifyPlan trial = [] {
+            const char* env = std::getenv("LIGHTOP_MQA_VERIFY_PLAN");
+            const std::string name = env ? env : "";
+            if (name == "direct") return VerifyPlan::Direct;
+            if (name == "tail") return VerifyPlan::Tail;
+            if (name == "drain_heads") return VerifyPlan::DrainHeads;
+            if (name == "deferred") return VerifyPlan::Deferred;
+            if (name == "balanced") return VerifyPlan::Balanced;
+            if (name == "contiguous") return VerifyPlan::Contiguous;
+            if (name == "lane") return VerifyPlan::Lane;
+            if (name == "persistent") return VerifyPlan::Persistent;
+            return VerifyPlan::Default;
+        }();
         auto launch = [&](auto groups, auto mix) {
-            paged_mqa_launch_pair_pages<decltype(groups)::value, true, true, true, true,
-                                 decltype(mix)::value, true, true, true, 1025>(
+            paged_mqa_select_pair_plan<decltype(groups)::value, decltype(mix)::value>(
+                gfx946 ? trial : VerifyPlan::Default,
                 reinterpret_cast<const uint8_t*>(q.data_ptr()), fused_kv_cache.data_ptr<uint8_t>(),
                 weights.data_ptr<float>(), context_lens.data_ptr<int>(), block_table.data_ptr<int>(),
-                output.data_ptr<float>(), batch_size, 1025, at::cuda::getCurrentCUDAStream());
+                output.data_ptr<float>(), batch_size, at::cuda::getCurrentCUDAStream(), xccs, props.multiProcessorCount);
         };
         // MixRequests uses a wave ballot over requests and is limited to 32.
-        if (batch_size == 8 && arch.rfind("gfx946", 0) == 0)
+        // G8 is a BS8 compute tuning choice, independent of the die grouping.
+        if (batch_size == 8 && gfx946)
             launch(std::integral_constant<int, 8>{}, std::true_type{});
         else if (batch_size > 32)
             launch(std::integral_constant<int, 4>{}, std::false_type{});

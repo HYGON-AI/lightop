@@ -52,30 +52,60 @@ def test_verify_and_legacy(dtype, n):
             paged_mqa_logits(*args[:3], args[3][:b], args[4], None, width)
 
 
-def test_verify_fp8_eight_requests_page_order():
-    """Exercise the 8-page gather, a missing page, short rows and the 1025th page."""
+@pytest.mark.parametrize("batch", [1, 2, 4, 6, 8, 16, 17, 18, 20, 32, 33, 34])
+def test_verify_fp8_page_order(batch):
+    """Run each LIGHTOP_MQA_VERIFY_PLAN and LIGHTOP_MQA_MULTIDIE setting in a fresh process."""
     if not torch.cuda.is_available() or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] not in (
         "gfx938", "gfx946"
     ):
         pytest.skip("requires gfx938 or gfx946")
-    rows, pages = 48, 1025
+    rows, pages = batch * 6, 1025
     lengths = torch.tensor([
         0, 1, 63, 64, 65, 257,
         2047, 2048, 2049, 4095, 4096, 4097,
         65535, 65536, 65537, 65538, 65539, 65600,
         16384, 32768, 49152, 65536, 65599, 65600,
-    ] * 2, dtype=torch.int32)
-    table = ((torch.arange(8 * pages).reshape(8, pages) * 7) % 17).int()
-    table[2, 9] = -1
-    q = torch.ones(8, 6, 64, 128).to(torch.float8_e4m3fn)
+    ], dtype=torch.int32).repeat((batch + 3) // 4)[:rows]
+    table = ((torch.arange(batch * pages).reshape(batch, pages) * 7) % 17).int()
+    table[2::4, 9] = -1
+    q = torch.ones(batch, 6, 64, 128).to(torch.float8_e4m3fn)
     k = torch.ones(17, 64, 128).to(torch.float8_e4m3fn)
     scale = torch.arange(1, 17 * 64 + 1, dtype=torch.float32).view(17, 64)
     cache = torch.cat([k.view(torch.uint8).flatten(1), scale.view(torch.uint8)], 1).view(17, 64, 1, 132)
     weights = torch.zeros(rows, 64)
     weights[:, 0] = torch.arange(1, rows + 1)
-    expected = scale[table.clamp_min(0).long()].masked_fill(table[..., None] < 0, 0)
-    expected = expected.flatten(1).repeat_interleave(6, dim=0) * (128 * weights[:, :1])
-    expected.masked_fill_(torch.arange(pages * 64)[None, :] >= lengths[:, None], -torch.inf)
+
+    def reference():
+        expected = scale[table.clamp_min(0).long()].masked_fill(table[..., None] < 0, 0)
+        expected = expected.flatten(1).repeat_interleave(6, dim=0) * (128 * weights[:, :1])
+        return expected.masked_fill_(torch.arange(pages * 64)[None, :] >= lengths[:, None], -torch.inf)
+
     args = [x.cuda() for x in (q, cache, weights, lengths, table)]
-    actual = paged_mqa_logits(*args, None, pages * 64, clean_logits=True)
-    torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+
+    def launch():
+        return paged_mqa_logits(*args, None, pages * 64, clean_logits=True)
+
+    torch.testing.assert_close(launch().cpu(), reference(), atol=0, rtol=0)
+    if batch not in (2, 4, 8, 18, 20, 32):
+        return
+
+    # Reuse a captured grid with new page IDs and lengths. In particular, G4
+    # and G5 can change traversal order between replays without recapture.
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        launch()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        actual = launch()
+    # With one live row the final pair must still be found after a run
+    # of empty pairs, including owners above lane 31 for batch 32.
+    for end, last in ((65536, 65536), (0, 0), (0, 65539), (65001, 65001)):
+        lengths.fill_(end)
+        lengths[-1] = last
+        table.copy_(table.roll(1, dims=1))
+        args[3].copy_(lengths)
+        args[4].copy_(table)
+        graph.replay()
+        torch.testing.assert_close(actual.cpu(), reference(), atol=0, rtol=0)

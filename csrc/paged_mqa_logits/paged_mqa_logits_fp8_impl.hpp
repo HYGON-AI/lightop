@@ -4,6 +4,7 @@
 #pragma once
 
 #include "paged_mqa_logits_impl.hpp"
+#include "paged_mqa_pair_dispatch.h"
 
 namespace lightop {
 namespace deep_gemm {
