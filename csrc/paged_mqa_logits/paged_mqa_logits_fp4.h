@@ -47,6 +47,27 @@ torch::Tensor paged_mqa_logits_fp4(
     int64_t table_block_size = 64, std::optional<torch::Tensor> out = std::nullopt,
     int64_t rows_per_request = 1);
 
+// The scorer accepts this opaque plan only on the gfx946 six-row request path.
+// Its boundaries are expressed in units of split_tokens and clipped to cap.
+struct Fp4RequestPlan {
+    torch::Tensor boundaries;
+    int requests;
+    int cap;
+    int split_tokens;
+};
+
+Fp4RequestPlan get_paged_mqa_logits_fp4_request_metadata(
+    const torch::Tensor& context_lens, int64_t max_context_len, int64_t table_blocks,
+    int64_t split_tokens, bool weighted, int64_t ctas_per_cu);
+
+torch::Tensor paged_mqa_logits_fp4_with_request_plan(
+    const torch::Tensor& q, const torch::Tensor& q_sf, const torch::Tensor& kv_cache,
+    const torch::Tensor& weights, const torch::Tensor& context_lens, const torch::Tensor& block_table,
+    const Fp4RequestPlan& plan, int64_t max_context_len,
+    int64_t table_block_size = 64, std::optional<torch::Tensor> out = std::nullopt,
+    int64_t rows_per_request = 1);
+
+
 /// FP4 split-KV schedule planner.  It computes paired route lengths in the
 /// planner kernel when rows_per_request enables paired execution.
 torch::Tensor get_paged_mqa_logits_fp4_metadata(

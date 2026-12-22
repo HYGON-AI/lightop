@@ -17,6 +17,19 @@ from ..gemmopt import (
 )
 
 
+def get_paged_mqa_logits_fp4_request_metadata(context_lens, max_context_len, table_blocks,
+                                              split_tokens=256, weighted=False, ctas_per_cu=1):
+    """Plan dense gfx946 H32/TB64 decode with six rows per request.
+
+    Pass the result as schedule_meta to paged_mqa_logits_fp4. Rebuild when
+    lengths change. For replay with dynamic lengths capture both calls.
+    table_blocks is the block table's column count.
+    """
+    from .. import op
+    return op.get_paged_mqa_logits_fp4_request_metadata(
+        context_lens, max_context_len, table_blocks, split_tokens, weighted, ctas_per_cu)
+
+
 def get_paged_mqa_logits_fp4_metadata(
     context_lens, block_kv, num_sms, rows_per_request=1
 ):
@@ -167,6 +180,10 @@ def paged_mqa_logits_fp4(q, q_sf, kv_cache, weights, context_lens, block_table,
     [B,max_context_len] with a row stride rounded up to the split size, so
     callers must respect stride(0). schedule_meta comes from
     get_paged_mqa_logits_metadata(context_lens, 64, CUs) and may be None.
+    On gfx946, get_paged_mqa_logits_fp4_request_metadata supplies an explicit
+    request-major plan for H32 six-row scoring. Long requests reuse each KV
+    page across the six rows within one wave. For 32 six-row requests with
+    output width >= 65536, omitting metadata also enables request-major scoring.
 
     rows_per_request n > 1 (table_block_size 64, H <= 32 only) declares every
     n rows one request's draft tokens sharing physical pages over their common

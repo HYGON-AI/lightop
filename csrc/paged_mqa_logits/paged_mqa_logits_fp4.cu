@@ -62,6 +62,7 @@
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
 #include <hip/hip_runtime.h>
 #include <climits>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -89,21 +90,24 @@ __device__ __forceinline__ floatx4 stage_fp4_scales(
     unsigned* lds, unsigned scale_word, int wave, int lane, floatx4 acc) {
     const unsigned addr = static_cast<unsigned>(reinterpret_cast<uintptr_t>(lds + lane));
     const int scale_row = __builtin_amdgcn_readfirstlane(wave * kScaleRowsPerWave);
-    const int mmac_m0 = scale_row | (scale_row << 16);
+    int mmac_m0;
     __builtin_amdgcn_sched_barrier(0);
+    // Build the MMAC's M0 selector while the LDS write and DS2BUF are in
+    // flight. Preserve both completion waits and both M0 settling delays.
     asm volatile(
         "ds_write_b32 %[addr], %[scales]\n\t"
+        "s_lshl_b32 %[mmac_m0], %[row], 16\n\t"
         "s_waitcnt lgkmcnt(0)\n\t"
         "s_mov_b32 m0, 0\n\t"
         "s_nop 1\n\t"
         "ds_scale_copy_ds2buf %[addr], %[row] op_ctrl0:2\n\t"
+        "s_or_b32 %[mmac_m0], %[mmac_m0], %[row]\n\t"
         "s_waitcnt lgkmcnt(0)\n\t"
         "s_mov_b32 m0, %[mmac_m0]\n\t"
         "s_nop 1"
-        : "+v"(acc)
-        : [addr] "v"(addr), [scales] "v"(scale_word), [row] "s"(scale_row),
-          [mmac_m0] "s"(mmac_m0)
-        : "memory", "m0");
+        : "+v"(acc), [mmac_m0] "=&s"(mmac_m0)
+        : [addr] "v"(addr), [scales] "v"(scale_word), [row] "s"(scale_row)
+        : "memory", "m0", "scc");
     __builtin_amdgcn_sched_barrier(0);
     // Carry a compiler dependency on the scale upload through Src2. The asm
     // leaves its bits intact, and the builtin reads M0 and the hidden buffer.
@@ -127,6 +131,7 @@ struct Fp4DeviceInfo {
     int physical_cus;
     int logical_sms;
     bool reuse_dense_rows;
+    bool balance_paired_tiles;
 };
 
 Fp4DeviceInfo get_fp4_device_info() {
@@ -147,6 +152,7 @@ Fp4DeviceInfo get_fp4_device_info() {
         info.logical_sms = 144;
     } else if (arch.rfind("gfx946", 0) == 0 && cus > 0) {
         info.logical_sms = 2 * cus;
+        info.balance_paired_tiles = true;
     } else if ((arch.rfind("gfx928", 0) == 0 || arch.rfind("gfx92a", 0) == 0) && cus == 120) {
         info.logical_sms = 240;
     } else {
@@ -156,7 +162,24 @@ Fp4DeviceInfo get_fp4_device_info() {
     return info;
 }
 
-__device__ __forceinline__ int fp4_route_split_count(
+struct Fp4RouteLengths {
+    int longest;
+    int shortest;
+
+    __device__ int split_count() const {
+        return (static_cast<int64_t>(longest) + kSplitKV - 1) / kSplitKV;
+    }
+
+    __device__ uint64_t tile_work(int splits) const {
+        const int64_t cap = static_cast<int64_t>(splits) * (kSplitKV / kTile);
+        const int64_t long_tiles = (static_cast<int64_t>(longest) + kTile - 1) / kTile;
+        const int64_t short_tiles = (static_cast<int64_t>(shortest) + kTile - 1) / kTile;
+        // K is shared. Count one load per KV tile and one score per live row.
+        return 2 * min(cap, long_tiles) + min(cap, short_tiles);
+    }
+};
+
+__device__ __forceinline__ Fp4RouteLengths fp4_route_lengths(
     const int* context_lens, int route, int batch, int rows_per_request,
     bool pair) {
     int first = route;
@@ -167,10 +190,9 @@ __device__ __forceinline__ int fp4_route_split_count(
         first = (route / per_request) * rows_per_request + 2 * pair_idx;
         count = min(2, rows_per_request - 2 * pair_idx);
     }
-    int length = context_lens[first];
-    if (pair && count == 2 && first + 1 < batch)
-        length = max(length, context_lens[first + 1]);
-    return (length + kSplitKV - 1) / kSplitKV;
+    const int first_len = max(context_lens[first], 0);
+    const int second_len = count == 2 && first + 1 < batch ? max(context_lens[first + 1], 0) : 0;
+    return {max(first_len, second_len), min(first_len, second_len)};
 }
 
 __host__ __device__ constexpr bool balance_row_schedule(int ctas, bool pair, int rows, int routes) {
@@ -182,11 +204,20 @@ __host__ __device__ constexpr bool balance_row_schedule(int ctas, bool pair, int
 // LDS, performs a work-efficient scan, and binary-searches the scan for each
 // persistent CTA start.  The route-length calculation is fused here so paired
 // verification does not launch reshape/pad/amax helper kernels on the host.
+template<bool Weighted>
 __global__ void fp4_paged_logits_metadata(
     const int* context_lens, int batch, int routes, int rows_per_request,
     bool pair, int num_sms, int* schedule_metadata) {
-    extern __shared__ uint32_t prefix[];
-    const bool balance = balance_row_schedule(num_sms, pair, rows_per_request, routes);
+    using Cost = std::conditional_t<Weighted, uint64_t, uint32_t>;
+    extern __shared__ uint64_t prefix_storage[];
+    auto* prefix = reinterpret_cast<Cost*>(prefix_storage);
+    const bool balance = !Weighted && balance_row_schedule(num_sms, pair, rows_per_request, routes);
+    const auto route_work = [&](int route) -> Cost {
+        const auto lengths = fp4_route_lengths(context_lens, route, batch, rows_per_request, pair);
+        const int splits = lengths.split_count();
+        if constexpr (Weighted) return lengths.tile_work(splits);
+        return splits;
+    };
     const int tid = static_cast<int>(threadIdx.x);
     int scan_size = 1;
     while (scan_size < routes) scan_size <<= 1;
@@ -198,16 +229,14 @@ __global__ void fp4_paged_logits_metadata(
         __syncthreads();
     } else if (routes <= 64) {
         if (tid < 64) {
-            const uint32_t value = tid < routes
-                ? static_cast<uint32_t>(fp4_route_split_count(
-                      context_lens, tid, batch, rows_per_request, pair)) : 0;
-            uint32_t inclusive = value;
+            const Cost value = tid < routes ? route_work(tid) : 0;
+            Cost inclusive = value;
 #pragma unroll
             for (int offset = 1; offset < 64; offset <<= 1) {
-                const uint32_t previous = __shfl_up(inclusive, offset, 64);
+                const Cost previous = __shfl_up(inclusive, offset, 64);
                 if (tid >= offset) inclusive += previous;
             }
-            const uint32_t exclusive = inclusive - value;
+            const Cost exclusive = inclusive - value;
             if (balance) {
                 // A route with more than twice the average work can leave the
                 // 192-CTA row-reuse schedule imbalanced. Use the full grid then.
@@ -221,10 +250,7 @@ __global__ void fp4_paged_logits_metadata(
         __syncthreads();
     } else {
         for (int i = tid; i < scan_size; i += blockDim.x) {
-            prefix[i] = i < routes
-                ? static_cast<uint32_t>(fp4_route_split_count(
-                      context_lens, i, batch, rows_per_request, pair))
-                : 0;
+            prefix[i] = i < routes ? route_work(i) : 0;
         }
         __syncthreads();
 
@@ -242,7 +268,7 @@ __global__ void fp4_paged_logits_metadata(
         for (int offset = scan_size >> 1; offset > 0; offset >>= 1) {
             for (int i = (tid + 1) * (offset << 1) - 1;
                  i < scan_size; i += blockDim.x * (offset << 1)) {
-                const uint32_t left = prefix[i - offset];
+                const Cost left = prefix[i - offset];
                 prefix[i - offset] = prefix[i];
                 prefix[i] += left;
             }
@@ -253,26 +279,24 @@ __global__ void fp4_paged_logits_metadata(
 
     // Read the exclusive prefix at the last real route, then include that
     // route.  This works with or without zero padding to a power of two.
-    uint32_t total_splits = prefix[routes - 1] +
-        static_cast<uint32_t>(fp4_route_split_count(
-            context_lens, routes - 1, batch, rows_per_request, pair));
+    const Cost total_work = prefix[routes - 1] + route_work(routes - 1);
     // Four CTAs per CU help general long walks on the 64-CU gfx938.
     // Balanced row-reuse walks amortize query preparation over three CTAs per CU.
     // Keep two CTAs per CU for fewer than four splits per CTA, where extra Q loads
     // cost more than the additional parallelism. Unused CTAs get empty ranges.
-    const int active_sms = num_sms == 640 && total_splits < 8192 ? 320 :
-        num_sms == 256 && total_splits < 1024 ? 128 :
+    const int active_sms = Weighted ? num_sms :
+        num_sms == 640 && total_work < 8192 ? 320 :
+        num_sms == 256 && total_work < 1024 ? 128 :
         (balance && prefix[scan_size] == 0 ? 192 : num_sms);
-    const uint32_t q = total_splits / static_cast<uint32_t>(active_sms);
-    const uint32_t r = total_splits % static_cast<uint32_t>(active_sms);
+    const Cost q = total_work / active_sms;
+    const Cost r = total_work % active_sms;
     for (int sm_idx = tid; sm_idx <= num_sms; sm_idx += blockDim.x) {
-        const uint32_t active_idx = static_cast<uint32_t>(min(sm_idx, active_sms));
-        const uint32_t target = active_idx * q + min(active_idx, r);
+        const Cost active_idx = min(sm_idx, active_sms);
+        const Cost target = active_idx * q + min(active_idx, r);
         int lo = 0, hi = routes;
         while (lo < hi) {
             const int mid = (lo + hi) >> 1;
-            const uint32_t end = mid + 1 < routes
-                ? prefix[mid + 1] : total_splits;
+            const Cost end = mid + 1 < routes ? prefix[mid + 1] : total_work;
             if (end <= target)
                 lo = mid + 1;
             else
@@ -281,9 +305,35 @@ __global__ void fp4_paged_logits_metadata(
         // The final entry is the exclusive sentinel.  When target == total,
         // binary search returns lo == routes; its split offset must be zero,
         // rather than the size of the last route.
-        const uint32_t previous = lo == routes ? total_splits : prefix[lo];
+        const Cost previous = lo == routes ? total_work : prefix[lo];
+        int split = 0;
+        if constexpr (Weighted) {
+            if (lo < routes) {
+                const auto lengths = fp4_route_lengths(context_lens, lo, batch, rows_per_request, pair);
+                const int splits = lengths.split_count();
+                const Cost within_route = target - previous;
+                int lower = 0, upper = splits;
+                while (lower + 1 < upper) {
+                    const int mid = (lower + upper) >> 1;
+                    if (lengths.tile_work(mid) <= within_route)
+                        lower = mid;
+                    else
+                        upper = mid;
+                }
+                // Snap to the nearest split boundary. Every CTA still sees
+                // the same consecutive [route, split] metadata format.
+                split = within_route - lengths.tile_work(lower) <=
+                        lengths.tile_work(upper) - within_route ? lower : upper;
+                if (split == splits) {
+                    ++lo;
+                    split = 0;
+                }
+            }
+        } else {
+            split = static_cast<int>(target - previous);
+        }
         schedule_metadata[sm_idx * 2] = lo;
-        schedule_metadata[sm_idx * 2 + 1] = static_cast<int>(target - previous);
+        schedule_metadata[sm_idx * 2 + 1] = split;
     }
 }
 
@@ -582,9 +632,10 @@ struct Args {
 // Scores split `split` of the Rows consecutive rows from `first`, which share the
 // block-table row of `first`, for this wave's 64 positions. Each tile is loaded
 // and decoded once for all of them; row i stops writing at visible[i].
-template<int H, int TB, int Rows, bool SharedBf = false>
+template<int H, int TB, int Rows, bool SharedBf = false, bool Prefetch = false>
 __device__ __forceinline__ void score_split(const Args& a, const RowQ<H, SharedBf>* q, int first, int split,
-                                            const int* visible, int wave, int row, int group) {
+                                            const int* visible, int wave, int row, int group,
+                                            int* prefetched_page = nullptr, bool prefetch_next = false) {
     constexpr int HT = H / 16;
     const int base = split * kSplitKV + wave * (kTile * kTilesPerWave);
     int reach = visible[0];
@@ -596,7 +647,15 @@ __device__ __forceinline__ void score_split(const Args& a, const RowQ<H, SharedB
     const int* bt = a.block_table + table_row * a.bt_stride;
     int dense_page = 0;
     if constexpr (TB == 64) {
-        if (row == 0 && group == 0) dense_page = bt[base / 64];
+        if (row == 0 && group == 0) {
+            if constexpr (Prefetch) {
+                dense_page = *prefetched_page;
+                *prefetched_page = -1;
+                if (dense_page < 0) dense_page = bt[base / kPageSlots];
+            } else {
+                dense_page = bt[base / kPageSlots];
+            }
+        }
         dense_page = __shfl(dense_page, 0, 64);
     }
 
@@ -642,21 +701,19 @@ __device__ __forceinline__ void score_split(const Args& a, const RowQ<H, SharedB
                 // slot. Empty KV lanes still take part in every copy and MMAC.
                 __shared__ unsigned scale_lds[kWaves][kScaleColumns * 4];
                 const int lane = group * kScaleColumns + row;
-                // Issue the payload reads for every live tile before consuming the first pair.
-                intx2 first_half[kTilesPerWave]{}, second_half[kTilesPerWave]{};
-#pragma unroll
-                for (int tile = 0; tile < kTilesPerWave; ++tile) {
-                    if (payload[tile]) {
-                        const auto* src = reinterpret_cast<const intx2*>(payload[tile] + group * 8);
-                        first_half[tile] = src[0];
-                        second_half[tile] = src[4];
-                    }
-                }
-                __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
                 for (int tile = 0; tile < kTilesPerWave; tile += 2) {
                     const int start = base + tile * kTile;
                     if (start >= reach) break;
+                    intx2 k0[2]{}, k1[2]{};
+#pragma unroll
+                    for (int t = 0; t < 2; ++t) {
+                        if (payload[tile + t]) {
+                            const auto* src = reinterpret_cast<const intx2*>(payload[tile + t] + group * 8);
+                            k0[t] = src[0];
+                            k1[t] = src[4];
+                        }
+                    }
 #pragma unroll
                     for (int i = 0; i < Rows; ++i) {
                         if (start >= visible[i]) continue;
@@ -669,13 +726,13 @@ __device__ __forceinline__ void score_split(const Args& a, const RowQ<H, SharedB
                                                   group == 2 ? sw[tile + 1] :
                                                   HT > 1 ? q[i].fp4_scales[h + 1] : 0x7f7f7f7fu;
                             auto initial = stage_fp4_scales(scale_lds[wave], word, wave, lane, acc[0][h]);
-                            acc[0][h] = native_tile_dot<0, 4>(first_half[tile], second_half[tile], q[i].fp4[h], initial);
+                            acc[0][h] = native_tile_dot<0, 4>(k0[0], k1[0], q[i].fp4[h], initial);
                             if constexpr (HT > 1)
-                                acc[0][h + 1] = native_tile_dot<0, 12>(first_half[tile], second_half[tile], q[i].fp4[h + 1], {});
+                                acc[0][h + 1] = native_tile_dot<0, 12>(k0[0], k1[0], q[i].fp4[h + 1], {});
                             if (start + kTile < visible[i]) {
-                                acc[1][h] = native_tile_dot<8, 4>(first_half[tile + 1], second_half[tile + 1], q[i].fp4[h], {});
+                                acc[1][h] = native_tile_dot<8, 4>(k0[1], k1[1], q[i].fp4[h], {});
                                 if constexpr (HT > 1)
-                                    acc[1][h + 1] = native_tile_dot<8, 12>(first_half[tile + 1], second_half[tile + 1], q[i].fp4[h + 1], {});
+                                    acc[1][h + 1] = native_tile_dot<8, 12>(k0[1], k1[1], q[i].fp4[h + 1], {});
                             }
                         }
 #pragma unroll
@@ -686,6 +743,11 @@ __device__ __forceinline__ void score_split(const Args& a, const RowQ<H, SharedB
                             if (group == 0 && token < visible[i])
                                 a.out[(first + i) * a.out_stride + token] = logit;
                         }
+                    }
+                    if constexpr (Prefetch) {
+                        if (tile + 2 == kTilesPerWave && prefetch_next && kSplitKV < reach - base &&
+                            row == 0 && group == 0)
+                            *prefetched_page = bt[(base + kSplitKV) / kPageSlots];
                     }
                 }
                 return;
@@ -951,6 +1013,8 @@ __device__ __forceinline__ void score_split(const Args& a, const RowQ<H, SharedB
     }
 }
 
+#include "request_pipeline.h"
+
 // First row of route `r`, and its row count: one row per route unpaired, else
 // up to two rows of one request, ceil(n / 2) routes per request of n rows.
 template<bool Pair>
@@ -976,7 +1040,7 @@ constexpr int kQRows = Pair ? 2 : 1;
 
 // Scores splits [begin, stop) of route (first, count). `loaded` is the first row
 // held in q, so Q is reloaded only when the route changes.
-template<int H, int TB, bool Pair, bool SharedBf = false>
+template<int H, int TB, bool Pair, bool SharedBf = false, bool Prefetch = false>
 __device__ __forceinline__ void score_route(const Args& a, RowQ<H, SharedBf> (&q)[kQRows<H, Pair>], int& loaded,
                                             int first, int count, int begin, int stop,
                                             const int (&visible)[2], int wave, int row, int group) {
@@ -988,10 +1052,12 @@ __device__ __forceinline__ void score_route(const Args& a, RowQ<H, SharedBf> (&q
         }
         loaded = first;
     }
+    int prefetched_page = -1;
     for (int split = begin; split < stop; ++split) {
         if constexpr (Pair) {
             if (count == 2) {
-                score_split<H, TB, 2>(a, q, first, split, visible, wave, row, group);
+                score_split<H, TB, 2, false, Prefetch>(
+                    a, q, first, split, visible, wave, row, group, &prefetched_page, split + 1 < stop);
                 continue;
             }
         }
@@ -1018,7 +1084,14 @@ __global__ void fp4_paged_logits_persistent(const Args a) {
         // This CTA owns splits [split, stop) of the route.
         const int splits = (max(visible[0], visible[1]) + kSplitKV - 1) / kSplitKV;
         const int stop = r == end_r ? min(end_split, splits) : splits;
-        if (split < stop) score_route<H, TB, Pair>(a, q, loaded, first, count, split, stop, visible, wave, row, group);
+        if (split < stop) {
+#if defined(__gfx946__)
+            constexpr bool prefetch = Pair && TB == kPageSlots;
+#else
+            constexpr bool prefetch = false;
+#endif
+            score_route<H, TB, Pair, false, prefetch>(a, q, loaded, first, count, split, stop, visible, wave, row, group);
+        }
     }
 }
 
@@ -1092,11 +1165,40 @@ __global__ void fp4_paged_logits_row_reuse(const Args a) {
 
 }  // namespace
 
-torch::Tensor paged_mqa_logits_fp4(
+Fp4RequestPlan get_paged_mqa_logits_fp4_request_metadata(
+    const torch::Tensor& context_lens, int64_t max_context_len, int64_t table_blocks,
+    int64_t split_tokens, bool weighted, int64_t ctas_per_cu) {
+    TORCH_CHECK(context_lens.is_cuda() && context_lens.dim() == 1 &&
+                context_lens.is_contiguous() && context_lens.scalar_type() == at::kInt,
+                "FP4 request planner requires contiguous int32 context_lens[B] on GPU");
+    const int64_t batch = context_lens.numel();
+    TORCH_CHECK(batch >= 8 * request_pipeline::Rows && batch <= request_pipeline::MaxRequests * request_pipeline::Rows &&
+                batch % request_pipeline::Rows == 0, "FP4 request planner requires 8 to 32 six-row requests");
+    TORCH_CHECK(max_context_len >= 0 && max_context_len <= INT_MAX - kSplitKV &&
+                table_blocks >= 0 && table_blocks <= INT_MAX / 64, "invalid FP4 request planner extent");
+    TORCH_CHECK(split_tokens == 256 || split_tokens == 512, "FP4 request split must be 256 or 512");
+    TORCH_CHECK(ctas_per_cu == 1 || ctas_per_cu == 2, "FP4 request planner supports 1 or 2 CTAs per CU");
+    const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(context_lens.device());
+    const auto* prop = at::cuda::getCurrentDeviceProperties();
+    TORCH_CHECK(std::string(prop->gcnArchName).rfind("gfx946", 0) == 0, "FP4 request planner requires gfx946");
+    const int ctas = ctas_per_cu * prop->multiProcessorCount;
+    TORCH_CHECK(ctas > 0 && ctas < 256, "unsupported request-major CTA count");
+    const int requests = batch / request_pipeline::Rows;
+    const int cap = std::min(max_context_len, table_blocks * 64);
+    auto boundaries = torch::empty({ctas + 1, 2}, context_lens.options());
+    request_pipeline::make_plan<<<1, 256, 0, at::hip::getCurrentHIPStream()>>>(
+        context_lens.data_ptr<int>(), requests, cap, split_tokens, ctas, weighted,
+        reinterpret_cast<int2*>(boundaries.data_ptr<int>()));
+    TORCH_CHECK(hipGetLastError() == hipSuccess, "FP4 request-major planner launch failed");
+    return {boundaries, requests, cap, static_cast<int>(split_tokens)};
+}
+
+static torch::Tensor paged_mqa_logits_fp4_impl(
     const torch::Tensor& q, const torch::Tensor& q_sf, const torch::Tensor& kv_cache,
     const torch::Tensor& weights, const torch::Tensor& context_lens, const torch::Tensor& block_table,
     const std::optional<torch::Tensor>& schedule_meta, int64_t max_context_len,
-    int64_t table_block_size, std::optional<torch::Tensor> output, int64_t rows_per_request) {
+    int64_t table_block_size, std::optional<torch::Tensor> output, int64_t rows_per_request,
+    const Fp4RequestPlan* request_plan) {
     TORCH_CHECK(q.is_cuda(), "paged_mqa_logits_fp4: q must be a CUDA/HIP tensor");
     TORCH_CHECK((q.dim() == 4 && q.size(1) == 1) || q.dim() == 3,
                 "paged_mqa_logits_fp4: q must be [B,1,H,64] or [B,H,64] packed E2M1");
@@ -1176,6 +1278,54 @@ torch::Tensor paged_mqa_logits_fp4(
     a.max_context_len = static_cast<int>(max_context_len);
 
     auto stream = at::hip::getCurrentHIPStream();
+    // Tensor metadata uses paired routes. Only an explicit request plan or
+    // the opt-in planner below provides request/split boundaries.
+    const char* mode = std::getenv("LIGHTOP_GFX946_FP4_PIPELINE");
+    const bool wave_geometry = !schedule_meta.has_value() && rows_per_request == 6 &&
+        heads == 32 && table_block_size == 64 && batch / 6 >= 8 && batch / 6 <= 32;
+    const bool auto_wave = wave_geometry && batch == 192 && max_context_len >= 65536;
+    if (request_plan || (wave_geometry && ((mode && *mode) || auto_wave) &&
+        std::string(at::cuda::getCurrentDeviceProperties()->gcnArchName).rfind("gfx946", 0) == 0)) {
+        const int cap = static_cast<int>(std::min<int64_t>(max_context_len, block_table.size(1) * 64));
+        const int requests = static_cast<int>(batch / 6);
+        std::optional<Fp4RequestPlan> generated;
+        if (request_plan) {
+            TORCH_CHECK(rows_per_request == 6 && heads == 32 && table_block_size == 64 &&
+                        request_plan->requests == requests && request_plan->cap == cap &&
+                        request_plan->boundaries.device() == q.device(),
+                        "FP4 request plan does not match device, batch, H32/TB64 geometry or clipped width");
+        } else {
+            const std::string name(mode && *mode ? mode : "256");
+            TORCH_CHECK(name == "256" || name == "512" || name == "weighted256" || name == "weighted512",
+                        "invalid LIGHTOP_GFX946_FP4_PIPELINE mode");
+            const int split = (name == "512" || name == "weighted512") ? 512 : 256;
+            generated = get_paged_mqa_logits_fp4_request_metadata(
+                context_lens.view({batch}), max_context_len, block_table.size(1), split,
+                name.rfind("weighted", 0) == 0, 1);
+            request_plan = &*generated;
+        }
+        if (!cap) return out;
+        const int ctas = request_plan->boundaries.size(0) - 1;
+        const int tokens = request_plan->split_tokens;
+        const auto* boundaries = reinterpret_cast<const int2*>(request_plan->boundaries.data_ptr<int>());
+        const int pages = static_cast<int>((static_cast<int64_t>(cap) + 63) / 64);
+        auto flags = torch::empty({requests, pages}, kv_cache.options());
+        if (cap >= 4096) {
+            constexpr int parts = 8;
+            request_pipeline::wave_pages<<<ctas * parts, 256, 0, stream>>>(
+                a, boundaries, tokens, cap, flags.data_ptr<uint8_t>(), pages, parts);
+            TORCH_CHECK(hipGetLastError() == hipSuccess, "FP4 wave-local scorer launch failed");
+            request_pipeline::exceptional_groups<<<dim3((pages + 63) / 64, requests), 256, 0, stream>>>(
+                a, flags.data_ptr<uint8_t>(), pages, cap);
+        } else {
+            request_pipeline::score_pages<<<ctas, 768, 0, stream>>>(a, boundaries, tokens, cap, flags.data_ptr<uint8_t>(), pages);
+            TORCH_CHECK(hipGetLastError() == hipSuccess, "FP4 double-buffer kernel launch failed");
+            request_pipeline::exceptional_pages<<<dim3((pages + 3) / 4, batch), 256, 0, stream>>>(
+                a, flags.data_ptr<uint8_t>(), pages, cap);
+        }
+        TORCH_CHECK(hipGetLastError() == hipSuccess, "FP4 exceptional-page kernel launch failed");
+        return out;
+    }
     dim3 grid;
     bool persistent = false;
     if (schedule_meta.has_value()) {
@@ -1230,6 +1380,24 @@ torch::Tensor paged_mqa_logits_fp4(
     return out;
 }
 
+torch::Tensor paged_mqa_logits_fp4(
+    const torch::Tensor& q, const torch::Tensor& q_sf, const torch::Tensor& kv_cache,
+    const torch::Tensor& weights, const torch::Tensor& context_lens, const torch::Tensor& block_table,
+    const std::optional<torch::Tensor>& schedule_meta, int64_t max_context_len,
+    int64_t table_block_size, std::optional<torch::Tensor> output, int64_t rows_per_request) {
+    return paged_mqa_logits_fp4_impl(q, q_sf, kv_cache, weights, context_lens, block_table, schedule_meta,
+                                     max_context_len, table_block_size, output, rows_per_request, nullptr);
+}
+
+torch::Tensor paged_mqa_logits_fp4_with_request_plan(
+    const torch::Tensor& q, const torch::Tensor& q_sf, const torch::Tensor& kv_cache,
+    const torch::Tensor& weights, const torch::Tensor& context_lens, const torch::Tensor& block_table,
+    const Fp4RequestPlan& plan, int64_t max_context_len,
+    int64_t table_block_size, std::optional<torch::Tensor> output, int64_t rows_per_request) {
+    return paged_mqa_logits_fp4_impl(q, q_sf, kv_cache, weights, context_lens, block_table, std::nullopt,
+                                     max_context_len, table_block_size, output, rows_per_request, &plan);
+}
+
 torch::Tensor get_paged_mqa_logits_fp4_metadata(
     const torch::Tensor& context_lens, int64_t block_kv, int64_t num_sms,
     int64_t rows_per_request) {
@@ -1278,14 +1446,19 @@ torch::Tensor get_paged_mqa_logits_fp4_metadata(
         ? 128 : device_info.logical_sms;
     auto schedule = torch::empty({max_ctas + 1, 2}, context_lens.options());
     auto stream = at::hip::getCurrentHIPStream();
-    // One extra word only for small balanced plans, including exact powers of two.
-    const int words = scan_size + balance_row_schedule(max_ctas, pair, rows_per_request, routes);
-    fp4_paged_logits_metadata<<<1, kFp4PlannerThreads,
-                                static_cast<size_t>(words) * sizeof(uint32_t),
-                                stream>>>(
-        context_lens.data_ptr<int>(), batch, routes,
-        static_cast<int>(rows_per_request), pair, max_ctas,
-        schedule.data_ptr<int>());
+    if (device_info.balance_paired_tiles && pair && routes <= 64) {
+        // The one-wave planner can use a 64-bit cost without increasing the
+        // LDS limit for larger batches.
+        fp4_paged_logits_metadata<true><<<1, kFp4PlannerThreads, scan_size * sizeof(uint64_t), stream>>>(
+            context_lens.data_ptr<int>(), batch, routes, static_cast<int>(rows_per_request),
+            pair, max_ctas, schedule.data_ptr<int>());
+    } else {
+        // One extra word for the small gfx938 row-reuse planner.
+        const int words = scan_size + balance_row_schedule(max_ctas, pair, rows_per_request, routes);
+        fp4_paged_logits_metadata<false><<<1, kFp4PlannerThreads, words * sizeof(uint32_t), stream>>>(
+            context_lens.data_ptr<int>(), batch, routes, static_cast<int>(rows_per_request),
+            pair, max_ctas, schedule.data_ptr<int>());
+    }
     TORCH_CHECK(hipGetLastError() == hipSuccess,
                 "get_paged_mqa_logits_fp4_metadata: launch failed");
     return schedule;
