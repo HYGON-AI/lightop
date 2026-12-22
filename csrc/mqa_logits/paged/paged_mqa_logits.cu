@@ -272,13 +272,18 @@ static bool launch_if_supported(const int8_t *q, const uint8_t *cache, const flo
     // Specialize only the measured layouts. Width is the allocated logits
     // width, not the live context length of each request.
     constexpr int kVerifyRows = 6;
-    constexpr int kFullPages = 1056;
+    constexpr int kBaseIndexPages = 1056;
     constexpr int kCandidateBlocks = 2048;
     if (rows <= 0 || rows % kVerifyRows || rows > 32 * kVerifyRows ||
         table_stride < table_columns || num_cus <= 0)
         return false;
 
-    if (table_block == 64 && table_columns == kFullPages && width == kFullPages * 64) {
+    // Decode can reserve one or two extra 256-token KV pages for verification.
+    // With 2x compression each adds two 64-entry index pages to the captured table.
+    const bool full_layout = table_columns == kBaseIndexPages ||
+                             table_columns == kBaseIndexPages + 2 ||
+                             table_columns == kBaseIndexPages + 4;
+    if (table_block == 64 && full_layout && width == table_columns * 64) {
         // Target 32 waves per CU. Partition physical K pages across waves
         // and stride on device over the rest of a captured maximum width.
         auto launch = [&](auto row_tag, auto wave_tag, auto coalesce) {
