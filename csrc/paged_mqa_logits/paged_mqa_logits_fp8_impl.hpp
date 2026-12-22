@@ -133,7 +133,19 @@ inline __device__ __forceinline__ float fp32_mov_dpp(const float value) {
     return data.fp32;
 }
 
-// gfx938 FP8 regular-page kernel. MLS and ds_read_matrix_trans load the Q/KV operands, while DPP moves handle three
+// gfx946 has 64 LDS banks. A transposed 128x16 B8 load deposits its
+// two 1 KiB fragments 4096 bytes apart. Pack the four waves side by
+// side within each half of the 8 KiB arena. Global tiles are still 2 KiB.
+#if defined(__gfx946__)
+constexpr int kMlsWaveStride = 1024;
+constexpr int kMlsSecondFragment = 4096;
+#else
+constexpr int kMlsWaveStride = 2048;
+constexpr int kMlsSecondFragment = 1024;
+#endif
+static_assert(3 * kMlsWaveStride + kMlsSecondFragment + 1024 == 8192);
+
+// FP8 regular-page kernel. MLS and ds_read_matrix_trans load the Q/KV operands, while DPP moves handle three
 // of the four 16-lane reduction stages. Only xor-4 remains on the LDS/DS-permute pipe.
 template <typename Element, int kNextN = 1, int kNumHeads = 64, int kHeadDim = 128, int BLOCK_KV = 64, int kBatchSplit,
           int kNumWarps = 4, int kTokensPerWarp = BLOCK_KV>
@@ -218,7 +230,7 @@ __global__ void paged_mqa_logits_fp8(const Element* q, const Element* kv_block, 
     if (warp_idx < Q_ITER) {
         const auto q_srsrc =
             make_mls_128x16_b8_srsrc(gQ + warp_idx * kMlsTileBytes, kHeadDim, kNumHeads == 8 ? 8u : 0u);
-        matrix_load_128x16_b8_t(smem_buffer + warp_idx * kMlsTileBytes, q_srsrc);
+        matrix_load_128x16_b8_t(smem_buffer + warp_idx * kMlsWaveStride, q_srsrc);
     }
     if (warp_idx == 0 && lane_idx < kPaddedHeads) {
         smem_weights[lane_idx] = lane_idx < kNumHeads ? gW[lane_idx] : 0.0f;
@@ -232,9 +244,9 @@ __global__ void paged_mqa_logits_fp8(const Element* q, const Element* kv_block, 
 
     #pragma unroll
     for (int q_iter = 0; q_iter < Q_ITER; ++q_iter) {
-        auto* q_tile = smem_buffer + q_iter * kMlsTileBytes;
+        auto* q_tile = smem_buffer + q_iter * kMlsWaveStride;
         *reinterpret_cast<v4i*>(&reg_q_operand[q_iter][0]) = ds_read_matrix_trans_b8(q_tile);
-        *reinterpret_cast<v4i*>(&reg_q_operand[q_iter][1]) = ds_read_matrix_trans_b8(q_tile + 1024);
+        *reinterpret_cast<v4i*>(&reg_q_operand[q_iter][1]) = ds_read_matrix_trans_b8(q_tile + kMlsSecondFragment);
         reg_weights[q_iter] = smem_weights[q_iter * Q_TILE + lane_idx % Q_TILE];
     }
     PAGED_MQA_FP8_WAIT_LGKMCNT_0();
@@ -301,7 +313,7 @@ __global__ void paged_mqa_logits_fp8(const Element* q, const Element* kv_block, 
         const auto* first_page =
             reinterpret_cast<const uint8_t*>(kv_block) + static_cast<int64_t>(first_block_idx) * kv_cache_stride_bytes;
         const auto first_kv_srsrc = make_mls_128x16_b8_srsrc(first_page, kHeadDim, 0);
-        matrix_load_128x16_b8_t(smem_buffer + warp_idx * kMlsTileBytes, first_kv_srsrc);
+        matrix_load_128x16_b8_t(smem_buffer + warp_idx * kMlsWaveStride, first_kv_srsrc);
     }
     PAGED_MQA_FP8_WAIT_VMCNT_0();
 
@@ -312,9 +324,9 @@ __global__ void paged_mqa_logits_fp8(const Element* q, const Element* kv_block, 
         const bool valid = current_block_idx != -1;
         f8x16_t reg_kv_operand[2] = {};
         if (valid) {
-            auto* kv_tile = smem_buffer + warp_idx * kMlsTileBytes;
+            auto* kv_tile = smem_buffer + warp_idx * kMlsWaveStride;
             *reinterpret_cast<v4i*>(&reg_kv_operand[0]) = ds_read_matrix_trans_b8(kv_tile);
-            *reinterpret_cast<v4i*>(&reg_kv_operand[1]) = ds_read_matrix_trans_b8(kv_tile + 1024);
+            *reinterpret_cast<v4i*>(&reg_kv_operand[1]) = ds_read_matrix_trans_b8(kv_tile + kMlsSecondFragment);
         }
         PAGED_MQA_FP8_WAIT_LGKMCNT_0();
 
@@ -331,7 +343,7 @@ __global__ void paged_mqa_logits_fp8(const Element* q, const Element* kv_block, 
                                         static_cast<int64_t>(next_block_idx) * kv_cache_stride_bytes;
                 const auto next_kv_srsrc =
                     make_mls_128x16_b8_srsrc(next_page + next_row_in_page * kHeadDim, kHeadDim, 0);
-                matrix_load_128x16_b8_t(smem_buffer + warp_idx * kMlsTileBytes, next_kv_srsrc);
+                matrix_load_128x16_b8_t(smem_buffer + warp_idx * kMlsWaveStride, next_kv_srsrc);
             }
         }
 
@@ -388,6 +400,8 @@ __global__ void paged_mqa_logits_fp8(const Element* q, const Element* kv_block, 
         logits[base_logits_offset + seq_kv_offset] = -INFINITY;
     }
 }
+
+#include "paged_mqa_verify_fp8.hpp"
 
 #undef PAGED_MQA_FP8_CTA_BARRIER
 #undef PAGED_MQA_FP8_WAIT_LGKMCNT_0

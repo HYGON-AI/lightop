@@ -133,6 +133,13 @@ def paged_mqa_logits(
 ):
     """Select paged-MQA backend in LightOp, without changing SGLang.
 
+    FP8 verify (gfx938/gfx946): contiguous E4M3FN Q [B,6,64,128],
+    uint8 cache [P,64,1,132] (8192 key bytes then 64 float scales per page),
+    FP32 weights [6B,64], int32 visible lengths [6B] in [0,65600],
+    int32 table [B,1025] with valid physical IDs for visible pages.
+    Requires schedule_meta=None and max_context_len=65600. Each row has
+    its own length. Returns FP32 [6B,65600] with -inf outside the prefix.
+
     LIGHTOP_PAGED_MQA_LOGITS_BACKEND=0 selects the original kernel (default);
     1 selects the persistent kernel for supported inputs. Set
     LIGHTOP_PAGED_MQA_LOGITS_GROUP_SIZE to 1..5 (default 1). Unsupported

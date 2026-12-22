@@ -15,6 +15,7 @@
 #include "exception.h"
 #include "utils.h"
 
+#include <c10/core/DeviceGuard.h>
 #include <mutex>
 #include <unordered_map>
 
@@ -275,6 +276,55 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
     const auto& num_sms = device_runtime->get_num_sms();
     const auto& kv_cache_stride_bytes = fused_kv_cache.stride(0);
     const auto& block_table_stride = block_table.stride(0);
+
+    // decode uses six independent compressed lengths per request.
+    // The existing kernels derive causal offsets from one length per request.
+    if (next_n == 6) {
+        TORCH_CHECK(q.is_cuda() && batch_size > 0 && num_heads == 64 && head_dim == 128 &&
+                    q.scalar_type() == torch::kFloat8_e4m3fn && q.is_contiguous(),
+                    "FP8 verify requires contiguous E4M3FN Q [B,6,64,128]");
+        TORCH_CHECK(!use_meta && max_context_len == 65600 && batch_size_ == 6 * batch_size &&
+                    batch_size__ == batch_size && max_block_len == 1025 &&
+                    batch_size_next_n == 6 * batch_size && num_heads_ == 64,
+                    "verify requires lengths [6B], weights [6B,64], table [B,1025], no metadata");
+        TORCH_CHECK(num_kv_blocks > 0 && block_kv == 64 && num_heads_kv == 1 &&
+                    head_dim_with_sf == 132 && fused_kv_cache.scalar_type() == torch::kByte &&
+                    weights.scalar_type() == torch::kFloat && block_table.scalar_type() == torch::kInt &&
+                    context_lens.scalar_type() == torch::kInt, "invalid packed verify cache or metadata dtype");
+        for (auto t : {&fused_kv_cache, &weights, &context_lens, &block_table}) {
+            TORCH_CHECK(t->device() == q.device() && t->is_contiguous(),
+                        "verify inputs must be contiguous on the Q device");
+        }
+        const c10::DeviceGuard guard(q.device());
+        hipDeviceProp_t props{};
+        TORCH_CHECK(hipGetDeviceProperties(&props, q.get_device()) == hipSuccess,
+                    "cannot read verify device properties");
+        const std::string arch(props.gcnArchName);
+        TORCH_CHECK(arch.rfind("gfx938", 0) == 0 || arch.rfind("gfx946", 0) == 0,
+                    "FP8 verify requires gfx938 or gfx946");
+        auto output = torch::empty({batch_size * 6, max_context_len}, q.options().dtype(torch::kFloat));
+#if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx938__) || defined(__gfx946__)
+        auto launch = [&](auto groups, auto mix) {
+            paged_mqa_launch_pair_pages<decltype(groups)::value, true, true, true, true,
+                                 decltype(mix)::value, true, true, true, 1025>(
+                reinterpret_cast<const uint8_t*>(q.data_ptr()), fused_kv_cache.data_ptr<uint8_t>(),
+                weights.data_ptr<float>(), context_lens.data_ptr<int>(), block_table.data_ptr<int>(),
+                output.data_ptr<float>(), batch_size, 1025, at::cuda::getCurrentCUDAStream());
+        };
+        // MixRequests uses a wave ballot over requests and is limited to 32.
+        if (batch_size == 8 && arch.rfind("gfx946", 0) == 0)
+            launch(std::integral_constant<int, 8>{}, std::true_type{});
+        else if (batch_size > 32)
+            launch(std::integral_constant<int, 4>{}, std::false_type{});
+        else if (batch_size > 16)
+            launch(std::integral_constant<int, 5>{}, std::true_type{});
+        else
+            launch(std::integral_constant<int, 4>{}, std::true_type{});
+        const auto status = hipGetLastError();
+        TORCH_CHECK(status == hipSuccess, "FP8 verify launch failed: ", hipGetErrorString(status));
+#endif
+        return output;
+    }
 
     if (use_meta) {
         unsigned int BW_SMS = get_sms_info();
