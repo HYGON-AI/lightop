@@ -20,8 +20,8 @@ from ..dsv4_prefill import (
     dsv41_rope_fake_quant_store,
 )
 from .fused_infer_attention import fused_infer_attention
-from .mhc import (fuse_mhc, mhc_repeat_cp_sglang, prepare_fuse_mhc_weight,
-                  supports_mhc_repeat_cp_sglang)
+from .mhc import (fuse_mhc, mhc_combine_rmsnorm, mhc_repeat_cp_sglang,
+                  prepare_fuse_mhc_weight, supports_mhc_repeat_cp_sglang)
 from .mqa import (
     dsv41_gather_index_k_int8,
     dsv41_indexer_rope_int8,
@@ -142,6 +142,7 @@ __all__ = [
     "gammarms_rotary_embedding_fuse_with_kv_store",
     "gammarms_rotary_embedding_fuse_with_kv_store_fake",
     "fuse_mhc",
+    "mhc_combine_rmsnorm",
     "prepare_fuse_mhc_weight",
     "inverse_rope_tail_quant_int8",
     "INVERSE_ROPE_TAIL_QUANT_LAYOUT_ABI",
@@ -190,7 +191,7 @@ from .. import op as _attention_native
 if hasattr(_attention_native, "swa_ring_slots"):
     swa_ring_slots = _attention_native.swa_ring_slots
     __all__.append("swa_ring_slots")
-for _helper in ("inverse_rope_tail_quant_int8", "adaptive_top256_logical_ids", "ordered_top256_logical_ids", "ordered_mqa_logits_bf16", "dsv41_build_swa_token_ids", "dsv41_remap_indices_to_staging", "dsv41_ragged_topk_postprocess"):
+for _helper in ("mhc_combine_rmsnorm", "inverse_rope_tail_quant_int8", "adaptive_top256_logical_ids", "ordered_top256_logical_ids", "ordered_mqa_logits_bf16", "dsv41_build_swa_token_ids", "dsv41_remap_indices_to_staging", "dsv41_ragged_topk_postprocess"):
     if not hasattr(_attention_native, _helper):
         globals().pop(_helper, None)
         __all__ = [name for name in __all__ if name != _helper]

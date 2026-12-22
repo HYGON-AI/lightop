@@ -2482,6 +2482,10 @@ m.def("main_kv_loc_to_compact", &at::native::main_kv_loc_to_compact, py::arg("lo
         py::arg("hc_post_scale") = 2.0, py::arg("sinkhorn_eps") = 1e-6,
         py::arg("rmsnorm_eps") = 1e-6, py::arg("rmsnorm_scale") = 1.0, py::arg("solution") = -1,
         py::arg("combine_fma") = false);
+ m.def("mhc_combine_rmsnorm", &lightop::mhc::mhc_combine_rmsnorm,
+        "Fused 4-stream BF16 mHC combine and RMSNorm(4096)",
+        py::arg("x_flat"), py::arg("pre"), py::arg("weight"),
+        py::arg("rmsnorm_eps") = 1e-6);
  m.def("supports_mhc_repeat_cp_sglang", &at::native::supports_mhc_repeat_cp_sglang,
        "Metadata-only SGLang mHC repeat+CP preflight",
        py::arg("hidden_states"), py::arg("hc_mult"), py::arg("cp_size"), py::arg("cp_rank"));
