@@ -3,10 +3,12 @@
 
 #include "multidie_launch.cuh"
 
-namespace lightop::multidie::detail {
+namespace lightop::multidie {
 
-bool try_launch(const void*, dim3, dim3, std::size_t, hipStream_t, void**, GroupPolicy) {
+unsigned enabled_dies() { return 0; }
+
+bool detail::try_launch(const void*, dim3, dim3, std::size_t, hipStream_t, void**, BlockGrouping) {
     return false;
 }
 
-}  // namespace lightop::multidie::detail
+}  // namespace lightop::multidie
