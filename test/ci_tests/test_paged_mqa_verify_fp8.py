@@ -54,7 +54,7 @@ def test_verify_and_legacy(dtype, n):
 
 @pytest.mark.parametrize("batch", [1, 2, 4, 6, 8, 16, 17, 18, 20, 32, 33, 34])
 def test_verify_fp8_page_order(batch):
-    """Run each LIGHTOP_MQA_VERIFY_PLAN and LIGHTOP_MQA_MULTIDIE setting in a fresh process."""
+    """Check automatic FP8 verify dispatch and page order across graph replays."""
     if not torch.cuda.is_available() or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] not in (
         "gfx938", "gfx946"
     ):

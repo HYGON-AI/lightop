@@ -16,8 +16,8 @@
 #include "utils.h"
 
 #include <c10/core/DeviceGuard.h>
-#include <cstdlib>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 
 namespace lightop {
@@ -306,35 +306,14 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
         auto output = torch::empty({batch_size * 6, max_context_len}, q.options().dtype(torch::kFloat));
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx938__) || defined(__gfx946__)
         const bool gfx946 = arch.rfind("gfx946", 0) == 0;
-        // Opt in before the first verify call. The original Block6 switch is an alias.
-        static const bool group_pairs = [] {
-            const char* value = std::getenv("LIGHTOP_MQA_MULTIDIE");
-            if (!value) value = std::getenv("LIGHTOP_MQA_BLOCK6");
-            return value && value[0] == '1' && value[1] == '\0';
-        }();
-        const unsigned xccs = gfx946 && group_pairs ? lightop::multidie::enabled_dies() : 0;
-        static const VerifyPlan trial = [] {
-            const char* env = std::getenv("LIGHTOP_MQA_VERIFY_PLAN");
-            const std::string name = env ? env : "";
-            if (name == "direct") return VerifyPlan::Direct;
-            if (name == "tail") return VerifyPlan::Tail;
-            if (name == "drain_heads") return VerifyPlan::DrainHeads;
-            if (name == "deferred") return VerifyPlan::Deferred;
-            if (name == "balanced") return VerifyPlan::Balanced;
-            if (name == "contiguous") return VerifyPlan::Contiguous;
-            if (name == "lane") return VerifyPlan::Lane;
-            if (name == "persistent") return VerifyPlan::Persistent;
-            return VerifyPlan::Default;
-        }();
         auto launch = [&](auto groups, auto mix) {
-            paged_mqa_select_pair_plan<decltype(groups)::value, decltype(mix)::value>(
-                gfx946 ? trial : VerifyPlan::Default,
+            paged_mqa_launch_pair_pages<decltype(groups)::value, decltype(mix)::value>(
                 reinterpret_cast<const uint8_t*>(q.data_ptr()), fused_kv_cache.data_ptr<uint8_t>(),
                 weights.data_ptr<float>(), context_lens.data_ptr<int>(), block_table.data_ptr<int>(),
-                output.data_ptr<float>(), batch_size, at::cuda::getCurrentCUDAStream(), xccs, props.multiProcessorCount);
+                output.data_ptr<float>(), batch_size, at::cuda::getCurrentCUDAStream());
         };
         // MixRequests uses a wave ballot over requests and is limited to 32.
-        // G8 is a BS8 compute tuning choice, independent of the die grouping.
+        // Only the gfx946 BS8 grid is eligible for DrainHeads.
         if (batch_size == 8 && gfx946)
             launch(std::integral_constant<int, 8>{}, std::true_type{});
         else if (batch_size > 32)

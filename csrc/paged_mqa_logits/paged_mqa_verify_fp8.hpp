@@ -47,30 +47,7 @@ __device__ __forceinline__ void paged_mqa_issue_pair(
                : "memory");
 }
 
-#include "paged_mqa_pair_work.hpp"
-
-enum class VerifyPlan { Default, Direct, Tail, Deferred, Lane, Persistent, Balanced, Contiguous, DrainHeads };
-
-// Each lane loads a 16-byte segment from each D64 half. Swap the inner
-// eight bytes across lane bit 4 to recover the two D32 operands used by
-// matrix_load_128x16_b8 + ds_read_matrix_trans_format_i8.
-__device__ __forceinline__ void paged_mqa_direct_k(
-    const unsigned char* base, int fragment, int lane, f8x16_t* kr) {
-  const bool odd = lane & 16;
-  const int offset = (16 * fragment + (lane & 15)) * 128 + 32 * int(odd) + 16 * (lane >> 5);
-#pragma unroll
-  for (int half = 0; half < 2; ++half) {
-    v4i v, assembled;
-    __builtin_memcpy(&v, base + offset + half * 64, sizeof(v));
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-      const int peer = __shfl_xor(odd ? v[j] : v[j + 2], 16, 64);
-      assembled[j] = odd ? peer : v[j];
-      assembled[j + 2] = odd ? v[j + 2] : peer;
-    }
-    kr[half] = __builtin_bit_cast(f8x16_t, assembled);
-  }
-}
+enum class VerifyPlan { Default, DrainHeads };
 
 template <int Groups>
 __device__ __forceinline__ void paged_mqa_fill_pair(
@@ -108,13 +85,12 @@ __device__ __forceinline__ void paged_mqa_verify_tile(
 #else
   constexpr bool lane_pages = false;
 #endif
-  constexpr bool lane_lookup = lane_pages || Plan == VerifyPlan::Lane;
   const int row = req * 6 + pair * Rows;
   const int width = pages * Page;
   extern __shared__ __align__(1024) unsigned char scratch[];
   f8x16_t qr[Rows][4][2];
   fp32x4 gate[Rows][4];
-  // On the optional gfx946 path Q and K each own 16 KiB. Store the two
+  // On the gfx946 DrainHeads path Q and K each own 16 KiB. Store the two
   // shared vectors of 64 gate coefficients above both tiles.
   constexpr bool share_weights = Plan == VerifyPlan::DrainHeads && lane_pages &&
                                  Pipeline && EarlyPages && OverlapFragments &&
@@ -160,13 +136,9 @@ __device__ __forceinline__ void paged_mqa_verify_tile(
     minimum = min(minimum, lengths_here[r]);
     maximum = max(maximum, lengths_here[r]);
   }
-  // Both mixed-length plans use contiguous groups even for short rows.
-  // Other plans retain striped short prefixes.
-  constexpr bool use_compact =
-      lane_pages && (Plan == VerifyPlan::Balanced || Plan == VerifyPlan::Contiguous) &&
-      Pipeline && OverlapFragments && PackedReduction && BufferScoreStore && AdjacentPages;
+  // DrainHeads folds the final page into the regular grid.
   constexpr bool folded = Plan == VerifyPlan::DrainHeads && lane_pages;
-  const bool adjacent = AdjacentPages && (folded || use_compact || maximum >= 4096);
+  const bool adjacent = AdjacentPages && (folded || maximum >= 4096);
   const int group = adjacent ? logical_group * Groups : logical_group;
   const int stride = adjacent ? 1 : ceil_div(pages, Groups * Waves);
   if constexpr (share_weights) {
@@ -193,9 +165,7 @@ __device__ __forceinline__ void paged_mqa_verify_tile(
   // ceil(maximum / Page) to one add and shift in the integrated binary.
   const int valid_pages = folded
       ? int((static_cast<unsigned>(maximum) + (Page - 1)) / Page)
-      : Plan == VerifyPlan::Contiguous
-            ? int(static_cast<unsigned>(maximum + (Page - 1)) / Page)
-            : ceil_div(Plan == VerifyPlan::Balanced ? min(maximum, width) : maximum, Page);
+      : ceil_div(maximum, Page);
   if constexpr (!share_weights) {
     wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 64);
     lane = threadIdx.x % 64;
@@ -213,7 +183,7 @@ __device__ __forceinline__ void paged_mqa_verify_tile(
       all_present &= staged_ids[j] >= 0;
     }
     all_present &= first + page_in_cta(Groups - 1) < valid_pages;
-  } else if constexpr (lane_lookup) {
+  } else if constexpr (lane_pages) {
     const int logical = (group + lane * stride) * Waves + wave;
     if (lane < Groups && logical < valid_pages)
       page_lane = page_table[int64_t(req) * pages + logical];
@@ -344,7 +314,7 @@ __device__ __forceinline__ void paged_mqa_verify_tile(
   }
   auto physical_page = [&](int part) {
     if constexpr (share_weights) return early_ids[part];
-    else if constexpr (lane_lookup) return __builtin_amdgcn_readlane(page_lane, part);
+    else if constexpr (lane_pages) return __builtin_amdgcn_readlane(page_lane, part);
     else if constexpr (EarlyPages) return early_ids[part];
     return __builtin_amdgcn_readlane(gathered, part);
   };
@@ -370,8 +340,7 @@ __device__ __forceinline__ void paged_mqa_verify_tile(
     // A fully present set of pages permits lookahead across the page boundary.
     // The partial path keeps per-page bounds checks and the original first
     // load.
-    constexpr bool Direct = Plan == VerifyPlan::Direct || (Plan == VerifyPlan::Tail && !Full);
-    constexpr bool Ring = Full && Pipeline && !Direct;
+    constexpr bool Ring = Full && Pipeline;
     // Only the gfx946 G8 fast path has two guaranteed valid LDS banks
     // and an even number of full pages. Retain single-fragment scheduling
     // for masked or incomplete groups and the large-weight fallback.
@@ -380,8 +349,6 @@ __device__ __forceinline__ void paged_mqa_verify_tile(
     static_assert(!Pipeline || PageOffsets);
     using Payload = float __attribute__((ext_vector_type(2)));
     Payload buffered[Groups];
-    Payload carry_lo{}, carry_hi{};
-    float carry_scale = 0.f;
 #if defined(LIGHTOP_MQA_HAS_LANE_SWAP)
     // For the 16-lane exchange, swap the odd rows of a with the even
     // rows of b. Each lane then owns two terms for its own output key.
@@ -447,7 +414,7 @@ __device__ __forceinline__ void paged_mqa_verify_tile(
       if constexpr (!Full) {
         // CTA synchronization has completed. A wave outside the
         // physical pitch owns no output lanes and can now leave.
-        if (token_base + (Direct ? wave * Page : 0) >= width)
+        if (token_base >= width)
           break;
         if (token_base >= valid_pages * Page) {
           if (key < width)
@@ -508,7 +475,7 @@ __device__ __forceinline__ void paged_mqa_verify_tile(
           if constexpr (!(dual && Plan == VerifyPlan::DrainHeads))
             ahead_scale = (!Masked || id >= 0) ? reinterpret_cast<const float *>(next + 8192)[lane] : 0.f;
         }
-      } else if constexpr (!Direct) {
+      } else {
         if (valid) {
           if constexpr (PageOffsets)
             paged_mqa_issue_page_fragment<0>(uniform_desc, destination);
@@ -521,7 +488,7 @@ __device__ __forceinline__ void paged_mqa_verify_tile(
         // No dot product is needed for a missing page. Restart the two-bank
         // prefetch at the next valid page before leaving this iteration.
         if (current < 0) {
-          if (!Direct && part + 1 < Groups && id >= 0) {
+          if (part + 1 < Groups && id >= 0) {
             paged_mqa_issue_page_fragment<0>(next_desc, destination);
             paged_mqa_issue_page_fragment<16>(next_desc, second);
             PAGED_MQA_FP8_WAIT_VMCNT_0();
@@ -540,15 +507,13 @@ __device__ __forceinline__ void paged_mqa_verify_tile(
       f8x16_t pending[2];
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
-        if constexpr (Last || (Plan == VerifyPlan::Tail && !Full)) {
+        if constexpr (Last) {
           // Keep the whole wave for the final XOR16/32 exchange. Inactive
           // fragments contribute zero, then each row applies its own mask.
           if (!valid || tile * Tile + wave * Page + 16 * i >= maximum) break;
         }
         f8x16_t kr[2] = {};
-        if constexpr (Direct) {
-          if (valid) paged_mqa_direct_k(base, i, lane, kr);
-        } else if constexpr (dual) {
+        if constexpr (dual) {
           // Read both banks before refilling them. Each wave owns disjoint LDS.
           if ((i & 1) == 0) {
             if (Plan == VerifyPlan::DrainHeads && (part > 0 || i == 2)) {
@@ -809,13 +774,6 @@ __device__ __forceinline__ void paged_mqa_verify_tile(
             local[r][i] = sum;
           }
         }
-        if constexpr (dual && (Plan == VerifyPlan::Deferred || use_compact)) {
-          // Finish the preceding page after the first MMACs of this one.
-          if (i == 0 && part > 0) {
-            __builtin_amdgcn_sched_barrier(0);
-            buffered[part - 1] = finish_page(carry_lo, carry_hi, carry_scale);
-          }
-        }
         if constexpr (dual) {
           // Start the XOR16 exchange as soon as fragments 0 and 1 are ready.
           if (i == 1) {
@@ -853,7 +811,7 @@ __device__ __forceinline__ void paged_mqa_verify_tile(
             // The unmasked DrainHeads path already waited before prefetch.
             PAGED_MQA_FP8_WAIT_VMCNT_0();
           }
-        } else if (!Direct && i < 3) {
+        } else if (i < 3) {
           PAGED_MQA_FP8_WAIT_VMCNT_0();
         }
       }
@@ -890,12 +848,6 @@ __device__ __forceinline__ void paged_mqa_verify_tile(
           partial[i] = F2{local[0][i], local[1][i]};
         const F2 lower = dual ? lower_pair : fold_pair(partial[0], partial[1]);
         const F2 upper = fold_pair(partial[2], partial[3]);
-        if constexpr (dual && (Plan == VerifyPlan::Deferred || use_compact)) {
-          carry_lo = lower;
-          carry_hi = upper;
-          carry_scale = scale;
-          if (part + 1 < Groups) continue;
-        }
         const F2 result = finish_page(lower, upper, scale);
         // Hold the page group in registers so the intervening MLS waits
         // do not have to drain a new pair of stores after each page.
@@ -904,23 +856,17 @@ __device__ __forceinline__ void paged_mqa_verify_tile(
         if constexpr (dual && Plan != VerifyPlan::DrainHeads) {
           buffered[part] = result;
           if (part == Groups - 1) {
-            // The uniform path still needs no per-lane length comparisons.
-            auto write_scores = [&](auto complete) {
+            // The unmasked path only reaches complete groups.
 #pragma unroll
-              for (int n = 0; n < Groups; ++n) {
-                const int loc = key - (Groups - 1 - n) * Tile * stride;
+            for (int n = 0; n < Groups; ++n) {
+              const int loc = key - (Groups - 1 - n) * Tile * stride;
 #pragma unroll
-                for (int r = 0; r < Rows; ++r) {
-                  const auto& desc = r == 0 ? out_desc : second_desc;
-                  const float value = (decltype(complete)::value || loc < lengths_here[r])
-                                          ? buffered[n][r] : -INFINITY;
-                  asm volatile("buffer_store_dword %0,%1,%2,0 offen slc"
-                               :: "v"(value), "v"(loc * int(sizeof(float))), "s"(desc) : "memory");
-                }
+              for (int r = 0; r < Rows; ++r) {
+                const auto& desc = r == 0 ? out_desc : second_desc;
+                asm volatile("buffer_store_dword %0,%1,%2,0 offen slc"
+                             :: "v"(buffered[n][r]), "v"(loc * int(sizeof(float))), "s"(desc) : "memory");
               }
-            };
-            if (!use_compact || full_range) write_scores(std::true_type{});
-            else write_scores(std::false_type{});
+            }
           }
         } else if ((Full && !Masked) || key < width) {
 #pragma unroll
@@ -961,17 +907,7 @@ __device__ __forceinline__ void paged_mqa_verify_tile(
     else
       score_pages(full, std::false_type{}, std::false_type{});
   };
-  // Each live physical page contains all 64 tokens. When only one row
-  // reaches the last page, rely on the independent store masks above.
-  // Restrict this to the double-buffered G8 path and safe weights.
-  if constexpr (use_compact) {
-    if (!safe_weights)
-      score_pages(std::false_type{}, std::false_type{}, std::false_type{});
-    else if (all_present)
-      score_pages(std::true_type{}, std::true_type{}, std::false_type{});
-    else
-      score_pages(std::true_type{}, std::true_type{}, std::true_type{});
-  } else if (full_range && all_present)
+  if (full_range && all_present)
     dispatch(std::true_type{});
   else if constexpr (AdjacentPages) {
     if (safe_weights && (full_range || (group + Groups - 1) * Tile < minimum))
@@ -1008,8 +944,8 @@ paged_mqa_verify_pair_pages(const unsigned char *q, const unsigned char *cache,
   int req = blockIdx.y;
   int logical_group = blockIdx.x / (6 / Rows);
   // The launcher selects G8 only for gfx946, B=8, N=6. Keep requests
-  // interleaved and start with the final (usually partial) group. The cyclic
-  // shift is independent of lengths and still visits every tile exactly once.
+  // interleaved. Both rotations visit every tile exactly once and are
+  // independent of the lengths supplied during graph replay.
 #if defined(__gfx946__)
   constexpr bool lane_pages = Groups == 8 && MixRequests && EarlyPages && ContextPages == 1025;
 #else
@@ -1023,45 +959,6 @@ paged_mqa_verify_pair_pages(const unsigned char *q, const unsigned char *cache,
       logical_group = (static_cast<unsigned>(logical_group) + 24) & 31u;
     else
       logical_group = logical_group == 0 ? int(gridDim.y) - 1 : logical_group - 1;
-    if constexpr (Plan == VerifyPlan::Balanced) {
-      // One lane per pair. All waves independently obtain the same prefix
-      // from live lengths. No host synchronization or persistent scratch.
-      const int lane_id = threadIdx.x % 64;
-      const int pairs = gridDim.x;
-      constexpr int n = (ContextPages + Groups * Waves - 1) / (Groups * Waves);
-      if (pairs <= 32) {
-        const int2 ab = lane_id < pairs
-            ? make_int2(lengths[2 * lane_id], lengths[2 * lane_id + 1])
-            : make_int2(0, 0);
-        constexpr int tile = Groups * Waves * Page;
-        const int len = min(ContextPages * Page, max(0, max(ab.x, ab.y)));
-        const int count = (len + tile - 1) / tile;
-        // Keep the original request triplets and tail-first order for
-        // dense batches with at most one empty group per query pair.
-        if (__ballot(lane_id < pairs && count < n - 1)) {
-          int end = count;
-#pragma unroll
-          for (int shift = 1; shift < 32; shift <<= 1) {
-            const int prev = __shfl_up(end, shift, 64);
-            if (lane_id >= shift) end += prev;
-          }
-          // Concatenate live groups, followed by the complementary fill
-          // groups. This is a permutation of the original rectangular grid.
-          const int cursor = blockIdx.y * pairs + blockIdx.x;
-          const int total = __builtin_amdgcn_readlane(end, 31);
-          const bool live = cursor < total;
-          const int rank = live ? cursor : cursor - total;
-          const int stop = live ? end : (lane_id + 1) * n - end;
-          const int owner = __builtin_ctzll(__ballot(lane_id < pairs && stop > rank));
-          // For fill work, subtracting this offset both removes previous
-          // empty groups and skips the owner's leading live groups.
-          const int start = live ? end - count : lane_id * n - end;
-          req = owner / kVerifyPairs;
-          pair_index = owner % kVerifyPairs;
-          logical_group = rank - __builtin_amdgcn_readlane(start, owner);
-        }
-      }
-    }
   } else if constexpr (MixRequests) {
     // All CTAs must make the same choice: this changes visitation order only.
     // Dispatch allows at most 32 requests here. One lane samples each
@@ -1093,109 +990,35 @@ paged_mqa_verify_pair_pages(const unsigned char *q, const unsigned char *cache,
                           pages, req, pair_index, logical_group);
 }
 
-template <int Groups, int ContextPages>
-__attribute__((amdgpu_flat_work_group_size(256, 256),
-               amdgpu_waves_per_eu(1, 2))) __global__ void
-paged_mqa_persistent_pairs(const unsigned char *q, const unsigned char *cache,
-                           const float *weights, const int *lengths,
-                           const int *table, float *out, int batch) {
-  using Work = PagedMqaPairWork<Groups, ContextPages>;
-  // A disjoint set of vector stores handles the empty groups. No global
-  // prefill or host-side lengths snapshot is needed for Graph replay.
-  for (int slot = blockIdx.x; slot < batch * 3 * Work::GroupCount; slot += gridDim.x) {
-    const int row = 2 * (slot / Work::GroupCount);
-    const int g = slot % Work::GroupCount;
-    const int a = lengths[row], b = lengths[row + 1];
-    if (g >= Work::tasks(a, b)) {
-      const bool adjacent = max(a, b) >= 4096;
-      paged_mqa_fill_pair<Groups>(out, row, ContextPages * 64,
-          adjacent ? g * Groups : g, adjacent ? 1 : Work::GroupCount);
-    }
-  }
-  Work work(lengths, batch);
-  int req, pair, group;
-  while (work.next(req, pair, group)) {
-    paged_mqa_verify_tile<Groups, true, true, true, true, true, true, true, true,
-        ContextPages, VerifyPlan::Persistent>(
-        q, cache, weights, lengths, table, out, ContextPages, req, pair, group);
-    // The next pair will reuse all four waves' LDS for Q.
-    PAGED_MQA_FP8_WAIT_VMCNT_0();
-    PAGED_MQA_FP8_WAIT_LGKMCNT_0();
-    PAGED_MQA_FP8_CTA_BARRIER();
-  }
-}
-
-template <int Groups, bool PageOffsets = false, bool Pipeline = false,
-          bool PackedReduction = false, bool AdjacentPages = false,
-          bool MixRequests = false, bool EarlyPages = false,
-          bool OverlapFragments = false, bool BufferScoreStore = false, int ContextPages = 801,
-          VerifyPlan Plan = VerifyPlan::Default>
+template <int Groups, bool MixRequests>
 void paged_mqa_launch_pair_pages(const unsigned char *q, const unsigned char *cache,
-                          const float *weights, const int *lengths,
-                          const int *table, float *out, int batch, int pages,
-                          hipStream_t stream, unsigned xccs = 0) {
-  constexpr bool folded = Plan == VerifyPlan::DrainHeads && Groups == 8 &&
-                          MixRequests && EarlyPages && ContextPages == 1025;
-  const unsigned tiles = folded ? 32 : ceil_div(pages, Groups * 4);
-  const dim3 grid = MixRequests ? dim3(kVerifyPairs * batch, tiles)
-                                : dim3(kVerifyPairs * tiles, batch);
-  constexpr auto kernel = paged_mqa_verify_pair_pages<
-      Groups, PageOffsets, Pipeline, PackedReduction, AdjacentPages, MixRequests,
-      EarlyPages, OverlapFragments, BufferScoreStore, ContextPages, Plan>;
-  constexpr unsigned threads = 256;
-  constexpr unsigned shared = 16384 +
-      (Plan == VerifyPlan::DrainHeads ? 16384 + 2 * 64 * sizeof(float) : 0);
-  const unsigned width = verify_block_width(batch, xccs, MixRequests);
-  lightop::multidie::launch_grouped({width, 1}, kernel, grid, threads, shared, stream,
-                                    q, cache, weights, lengths, table, out, pages);
-}
-
-// Keep the tuned default and all existing guards until measurements justify
-// a change. Only gfx946 with mixed request grids may opt in to a trial.
-template <int Groups, bool Mix>
-void paged_mqa_select_pair_plan(
-    VerifyPlan plan, const unsigned char *q, const unsigned char *cache,
-    const float *weights, const int *lengths, const int *table, float *out,
-    int batch, hipStream_t stream, unsigned xccs, int cus) {
+                                 const float *weights, const int *lengths,
+                                 const int *table, float *out, int batch,
+                                 hipStream_t stream) {
   constexpr int Pages = 1025;
+  constexpr unsigned Pairs = 6 / 2;
   auto launch = [&](auto tag) {
-    paged_mqa_launch_pair_pages<Groups, true, true, true, true, Mix, true,
-        true, true, Pages, decltype(tag)::value>(
-        q, cache, weights, lengths, table, out, batch, Pages, stream, xccs);
+    constexpr VerifyPlan plan = decltype(tag)::value;
+    constexpr bool drain = plan == VerifyPlan::DrainHeads;
+    constexpr auto kernel = paged_mqa_verify_pair_pages<
+        Groups, true, true, true, true, MixRequests, true, true, true, Pages, plan>;
+    constexpr unsigned tiles = drain ? 32 : (Pages + Groups * 4 - 1) / (Groups * 4);
+    const dim3 grid = MixRequests ? dim3(Pairs * batch, tiles) : dim3(Pairs * tiles, batch);
+    constexpr unsigned shared = drain ? 32768 + 2 * 64 * sizeof(float) : 16384;
+    // Keep two complete request triplets together. Zero selects a regular launch.
+    constexpr unsigned width = drain ? 2 * Pairs : 0;
+    lightop::multidie::launch_grouped({width, 1}, kernel, grid, 256, shared, stream,
+                                      q, cache, weights, lengths, table, out, Pages);
   };
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx946__)
-  if constexpr (Mix) {
-    if (plan == VerifyPlan::Persistent && cus > 0 && batch > 0 && batch <= 32) {
-      constexpr int groups = PagedMqaPairWork<Groups, Pages>::GroupCount;
-      const int total = batch * int(kVerifyPairs) * groups;
-      const int workers = total < 2 * cus ? total : 2 * cus;
-      paged_mqa_persistent_pairs<Groups, Pages><<<workers, 256, 16384, stream>>>(
-          q, cache, weights, lengths, table, out, batch);
-      return;
-    }
-    if constexpr (Groups == 8) {
-      if (plan == VerifyPlan::Direct)
-        return launch(std::integral_constant<VerifyPlan, VerifyPlan::Direct>{});
-      if (plan == VerifyPlan::Tail)
-        return launch(std::integral_constant<VerifyPlan, VerifyPlan::Tail>{});
-      if (plan == VerifyPlan::Contiguous)
-        return launch(std::integral_constant<VerifyPlan, VerifyPlan::Contiguous>{});
-      if (plan == VerifyPlan::Balanced)
-        return launch(std::integral_constant<VerifyPlan, VerifyPlan::Balanced>{});
-      if (plan == VerifyPlan::DrainHeads && batch == 8 && xccs == 2)
-        return launch(std::integral_constant<VerifyPlan, VerifyPlan::DrainHeads>{});
-      if (plan == VerifyPlan::Deferred)
-        return launch(std::integral_constant<VerifyPlan, VerifyPlan::Deferred>{});
-    } else if (plan == VerifyPlan::Lane) {
-      return launch(std::integral_constant<VerifyPlan, VerifyPlan::Lane>{});
-    }
+  // The caller selects G8 only on gfx946 at BS8. The compatibility backend
+  // reports zero dies and keeps the original G8 grid and shared memory size.
+  if constexpr (Groups == 8 && MixRequests) {
+    if (batch == 8 && lightop::multidie::enabled_dies() == 2)
+      return launch(std::integral_constant<VerifyPlan, VerifyPlan::DrainHeads>{});
   }
 #endif
   launch(std::integral_constant<VerifyPlan, VerifyPlan::Default>{});
 }
 
-#endif
-
-#ifdef LIGHTOP_MQA_HAS_LANE_SWAP
-#undef LIGHTOP_MQA_HAS_LANE_SWAP
 #endif
