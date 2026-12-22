@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <limits>
 #include <torch/all.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -58,7 +59,7 @@ __launch_bounds__(TPB) __global__
     __shared__ float normalizing_factor;
     __shared__ float float_max;
 
-    const int thread_row_offset = blockIdx.x * num_cols;
+    const int64_t thread_row_offset = static_cast<int64_t>(blockIdx.x) * num_cols;
 
     cub::Sum sum;
     float threadData(-FLT_MAX);
@@ -71,7 +72,7 @@ __launch_bounds__(TPB) __global__
 
     for (int ii = threadIdx.x; ii < num_cols; ii += TPB)
     {
-        const int idx = thread_row_offset + ii;
+        const int64_t idx = thread_row_offset + ii;
         threadData = std::max(static_cast<float>(input[idx]), threadData);
     }
 
@@ -86,7 +87,7 @@ __launch_bounds__(TPB) __global__
 
     for (int ii = threadIdx.x; ii < num_cols; ii += TPB)
     {
-        const int idx = thread_row_offset + ii;
+        const int64_t idx = thread_row_offset + ii;
         threadData += std::exp((static_cast<float>(input[idx]) - float_max));
     }
 
@@ -100,7 +101,7 @@ __launch_bounds__(TPB) __global__
 
     for (int ii = threadIdx.x; ii < num_cols; ii += TPB)
     {
-        const int idx = thread_row_offset + ii;
+        const int64_t idx = thread_row_offset + ii;
         const float val = std::exp((static_cast<float>(input[idx]) - float_max)) * normalizing_factor;
         output[idx] = val;
     }
@@ -130,7 +131,7 @@ __launch_bounds__(TPB) __global__ void moeTopK(
     const int block_row = blockIdx.x;
 
     const bool row_is_active = finished ? !finished[block_row] : true;
-    const int thread_read_offset = blockIdx.x * num_experts;
+    const int64_t thread_read_offset = static_cast<int64_t>(blockIdx.x) * num_experts;
     for (int k_idx = 0; k_idx < k; ++k_idx)
     {
         thread_kvp.key = 0;
@@ -139,7 +140,7 @@ __launch_bounds__(TPB) __global__ void moeTopK(
         cub_kvp inp_kvp;
         for (int expert = threadIdx.x; expert < num_experts; expert += TPB)
         {
-            const int idx = thread_read_offset + expert;
+            const int64_t idx = thread_read_offset + expert;
             inp_kvp.key = expert;
             inp_kvp.value = inputs_after_softmax[idx];
 
@@ -213,7 +214,7 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE) __global__
     }
     const bool row_is_active = finished ? !finished[thread_row] : true;  
 
-    const input_t* thread_row_ptr = input + thread_row * ELTS_PER_ROW;
+    const input_t* thread_row_ptr = input + static_cast<int64_t>(thread_row) * ELTS_PER_ROW;
     const int thread_group_idx = threadIdx.x % THREADS_PER_ROW;
     const int first_elt_read_by_thread = thread_group_idx * ELTS_PER_LDG;
     const input_t* thread_read_ptr = thread_row_ptr + first_elt_read_by_thread;
@@ -385,7 +386,7 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE) __global__
     const bool row_is_active = finished ? !finished[thread_row] : true;
 
 
-    const input_t* thread_row_ptr = input + thread_row * ELTS_PER_ROW;
+    const input_t* thread_row_ptr = input + static_cast<int64_t>(thread_row) * ELTS_PER_ROW;
     const int thread_group_idx = threadIdx.x % THREADS_PER_ROW;
     const int first_elt_read_by_thread = thread_group_idx * ELTS_PER_LDG;
     const input_t* thread_read_ptr = thread_row_ptr + first_elt_read_by_thread;
@@ -581,7 +582,7 @@ void topk2GatingSoftmax_opt(const input_t* input, const bool* finished, float* o
 
     const bool row_is_active = finished ? !finished[thread_row] : true;
 
-    const input_t* thread_row_ptr = input + thread_row * ELTS_PER_ROW;
+    const input_t* thread_row_ptr = input + static_cast<int64_t>(thread_row) * ELTS_PER_ROW;
     const int thread_group_idx = threadIdx.x % THREADS_PER_ROW;
     const int first_elt_read_by_thread = thread_group_idx * ELTS_PER_LDG;
     const input_t* thread_read_ptr = thread_row_ptr + first_elt_read_by_thread;
@@ -895,7 +896,7 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE) __global__
  
     const bool row_is_active = finished ? !finished[thread_row] : true;
 
-    const input_t* thread_row_ptr = input + thread_row * ELTS_PER_ROW;
+    const input_t* thread_row_ptr = input + static_cast<int64_t>(thread_row) * ELTS_PER_ROW;
     const int thread_group_idx = threadIdx.x % THREADS_PER_ROW;
     const int first_elt_read_by_thread = thread_group_idx * ELTS_PER_LDG;
     const input_t* thread_read_ptr = thread_row_ptr + first_elt_read_by_thread;
@@ -1159,7 +1160,7 @@ void topk8GatingSoftmax_no_align(
 
     const bool row_is_active = finished ? !finished[thread_row] : true;
 
-    const input_t* thread_row_ptr = input + thread_row * model_num_experts;
+    const input_t* thread_row_ptr = input + static_cast<int64_t>(thread_row) * model_num_experts;
     const int thread_group_idx = threadIdx.x % THREADS_PER_ROW;
     const int first_elt_read_by_thread = thread_group_idx * ELTS_PER_LDG;
     const input_t* thread_read_ptr = thread_row_ptr + first_elt_read_by_thread;
@@ -1415,7 +1416,7 @@ void topkGatingSoftmax_opt(const input_t* input, const bool* finished, float* ou
     
     const bool row_is_active = finished ? !finished[thread_row] : true;
 
-    const input_t* thread_row_ptr = input + thread_row * ELTS_PER_ROW;
+    const input_t* thread_row_ptr = input + static_cast<int64_t>(thread_row) * ELTS_PER_ROW;
     const int thread_group_idx = threadIdx.x % THREADS_PER_ROW;
     const int first_elt_read_by_thread = thread_group_idx * ELTS_PER_LDG;
     const input_t* thread_read_ptr = thread_row_ptr + first_elt_read_by_thread;
@@ -1728,13 +1729,19 @@ void topk_softmax(
                 gating_output.scalar_type() == at::ScalarType::BFloat16,
                 "gating_output must be Float32, Float16 or BFloat16");
 
-    const int num_experts = gating_output.size(-1);
-    const int num_tokens = gating_output.numel() / num_experts;
-    const int topk = topk_weights.size(-1);
+    const auto num_experts = gating_output.size(-1);
+    const auto topk = topk_weights.size(-1);
+    constexpr auto max_int = std::numeric_limits<int>::max();
+    TORCH_CHECK(num_experts > 0 && num_experts <= max_int, "Invalid number of experts");
+    const auto num_tokens = gating_output.numel() / num_experts;
+    // Output offsets and optional source row IDs are still int32.
+    TORCH_CHECK(topk > 0 && topk <= max_int && num_tokens <= max_int / topk,
+                "topk_softmax requires num_tokens * topk to fit in int32");
 
     const bool is_pow_2 = (num_experts != 0) && ((num_experts & (num_experts - 1)) == 0);
-    const bool needs_workspace = (!is_pow_2 && num_experts != 160) || num_experts > 256;
-    const int64_t workspace_size = needs_workspace ? num_tokens * num_experts : 0;
+    // The fused dispatch covers powers of two through 512 and the 160-expert case.
+    const bool needs_workspace = (!is_pow_2 && num_experts != 160) || num_experts > 512;
+    const int64_t workspace_size = needs_workspace ? gating_output.numel() : 0;
 
     const at::cuda::OptionalCUDAGuard device_guard(device_of(gating_output));
     const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
