@@ -983,7 +983,8 @@ Tensor engram_unpack_columns(const Tensor&, const Tensor&, int64_t);
 Tensor strided_kv_rmsnorm_rope(const Tensor& kv, const Tensor& weight, const Tensor& freqs,
                        const Tensor& positions, double epsilon, bool preserve_neg_zero = false);
 std::tuple<torch::Tensor, torch::Tensor> inverse_rope_tail_quant_int8(
-    const torch::Tensor& x, const torch::Tensor& freqs, const torch::Tensor& positions);
+    const torch::Tensor& x, const torch::Tensor& freqs, const torch::Tensor& positions,
+    bool group_major = false);
 Tensor inverse_rope_copy_bf16_64(const Tensor&, const Tensor&, const Tensor&);
 Tensor engram_gather_owned_fp8(const Tensor& ids, int64_t weight_address,
                                int64_t scale_address, int64_t row_lo, int64_t row_hi);
@@ -1669,9 +1670,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Strided BF16 KV RMSNorm and final 64-column complex rotary embedding",
         py::arg("kv"), py::arg("weight"), py::arg("freqs"), py::arg("positions"),
         py::arg("epsilon"), py::arg("preserve_neg_zero") = false);
+  m.attr("INVERSE_ROPE_TAIL_QUANT_LAYOUT_ABI") = 1;
   m.def("inverse_rope_tail_quant_int8", &at::native::inverse_rope_tail_quant_int8,
         "Fused inverse tail RoPE and per-head-group dynamic INT8 quantization",
-        py::arg("x"), py::arg("freqs"), py::arg("positions"));
+        py::arg("x"), py::arg("freqs"), py::arg("positions"),
+        py::arg("group_major") = false);
   m.def(
       "rms_norm_dynamic_per_token_quant_sglang",
       &at::native::rms_norm_dynamic_per_token_quant_sglang,
