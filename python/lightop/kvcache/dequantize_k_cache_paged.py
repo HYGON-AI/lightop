@@ -118,12 +118,18 @@ def dequantize_k_cache_paged_hcu_counted(
     )
 
 
+DEQUANTIZE_PAGED_KV_DEDUP_VARIANT_ABI = getattr(
+    lightop_native, "DEQUANTIZE_PAGED_KV_DEDUP_VARIANT_ABI", 0
+)
+
+
 def dequantize_paged_kv_dedup_out(
     pages: torch.Tensor,
     indices: torch.Tensor,
     owners: torch.Tensor,
     out: torch.Tensor,
     compact: torch.Tensor,
+    variant: int = 0,
 ) -> None:
     """Gather unique physical KV slots and preserve each query's validity mask.
 
@@ -142,10 +148,20 @@ def dequantize_paged_kv_dedup_out(
     All tensors must be contiguous on one device. Writable buffers must be
     disjoint from all other tensors. Pages and out require 16-byte alignment.
     """
+    if variant != 0:
+        if DEQUANTIZE_PAGED_KV_DEDUP_VARIANT_ABI < 1:
+            raise RuntimeError(
+                "Installed lightop.op extension predates dequantize_paged_kv_dedup_out variant support"
+            )
+        lightop_native.dequantize_paged_kv_dedup_out(
+            pages, indices, owners, out, compact, variant
+        )
+        return
     lightop_native.dequantize_paged_kv_dedup_out(pages, indices, owners, out, compact)
 
 
 __all__ = [
+    "DEQUANTIZE_PAGED_KV_DEDUP_VARIANT_ABI",
     "dequantize_k_cache_paged_hcu_counted",
     "dequantize_paged_kv_dedup_out",
     "dsv4_dequantize_k_cache_paged_out",
