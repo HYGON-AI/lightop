@@ -1550,8 +1550,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("max_context_len"), py::arg("clean_logits") = true,
         py::arg("num_warps") = 4, py::arg("persistent_ctas") = 0,
         py::arg("group_size") = 1);
+  py::class_<lightop::deep_gemm::Fp4RequestPlan>(m, "Fp4RequestPlan");
+  m.def("get_paged_mqa_logits_fp4_request_metadata", &lightop::deep_gemm::get_paged_mqa_logits_fp4_request_metadata,
+        py::arg("context_lens"), py::arg("max_context_len"), py::arg("table_blocks"),
+        py::arg("split_tokens") = 256, py::arg("weighted") = false, py::arg("ctas_per_cu") = 1);
   m.def("paged_mqa_logits_fp4", &lightop::deep_gemm::paged_mqa_logits_fp4,
         "DeepGEMM fp8_fp4_paged_mqa_logits (clean_logits=False) on the fused FP4 index-K pool",
+        py::arg("q"), py::arg("q_sf"), py::arg("kv_cache"), py::arg("weights"),
+        py::arg("context_lens"), py::arg("block_table"), py::arg("schedule_meta"),
+        py::arg("max_context_len"), py::arg("table_block_size") = 64,
+        py::arg("out") = std::nullopt, py::arg("rows_per_request") = 1);
+  m.def("paged_mqa_logits_fp4", &lightop::deep_gemm::paged_mqa_logits_fp4_with_request_plan,
+        "Score with a precomputed gfx946 FP4 request plan",
         py::arg("q"), py::arg("q_sf"), py::arg("kv_cache"), py::arg("weights"),
         py::arg("context_lens"), py::arg("block_table"), py::arg("schedule_meta"),
         py::arg("max_context_len"), py::arg("table_block_size") = 64,

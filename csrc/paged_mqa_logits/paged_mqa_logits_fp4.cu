@@ -62,6 +62,7 @@
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
 #include <hip/hip_runtime.h>
 #include <climits>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -951,6 +952,8 @@ __device__ __forceinline__ void score_split(const Args& a, const RowQ<H, SharedB
     }
 }
 
+#include "request_pipeline.h"
+
 // First row of route `r`, and its row count: one row per route unpaired, else
 // up to two rows of one request, ceil(n / 2) routes per request of n rows.
 template<bool Pair>
@@ -1092,11 +1095,40 @@ __global__ void fp4_paged_logits_row_reuse(const Args a) {
 
 }  // namespace
 
-torch::Tensor paged_mqa_logits_fp4(
+Fp4RequestPlan get_paged_mqa_logits_fp4_request_metadata(
+    const torch::Tensor& context_lens, int64_t max_context_len, int64_t table_blocks,
+    int64_t split_tokens, bool weighted, int64_t ctas_per_cu) {
+    TORCH_CHECK(context_lens.is_cuda() && context_lens.dim() == 1 &&
+                context_lens.is_contiguous() && context_lens.scalar_type() == at::kInt,
+                "FP4 request planner requires contiguous int32 context_lens[B] on GPU");
+    const int64_t batch = context_lens.numel();
+    TORCH_CHECK(batch >= 8 * request_pipeline::Rows && batch <= request_pipeline::MaxRequests * request_pipeline::Rows &&
+                batch % request_pipeline::Rows == 0, "FP4 request planner requires 8 to 32 six-row requests");
+    TORCH_CHECK(max_context_len >= 0 && max_context_len <= INT_MAX - kSplitKV &&
+                table_blocks >= 0 && table_blocks <= INT_MAX / 64, "invalid FP4 request planner extent");
+    TORCH_CHECK(split_tokens == 256 || split_tokens == 512, "FP4 request split must be 256 or 512");
+    TORCH_CHECK(ctas_per_cu == 1 || ctas_per_cu == 2, "FP4 request planner supports 1 or 2 CTAs per CU");
+    const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(context_lens.device());
+    const auto* prop = at::cuda::getCurrentDeviceProperties();
+    TORCH_CHECK(std::string(prop->gcnArchName).rfind("gfx946", 0) == 0, "FP4 request planner requires gfx946");
+    const int ctas = ctas_per_cu * prop->multiProcessorCount;
+    TORCH_CHECK(ctas > 0 && ctas < 256, "unsupported request-major CTA count");
+    const int requests = batch / request_pipeline::Rows;
+    const int cap = std::min(max_context_len, table_blocks * 64);
+    auto boundaries = torch::empty({ctas + 1, 2}, context_lens.options());
+    request_pipeline::make_plan<<<1, 256, 0, at::hip::getCurrentHIPStream()>>>(
+        context_lens.data_ptr<int>(), requests, cap, split_tokens, ctas, weighted,
+        reinterpret_cast<int2*>(boundaries.data_ptr<int>()));
+    TORCH_CHECK(hipGetLastError() == hipSuccess, "FP4 request-major planner launch failed");
+    return {boundaries, requests, cap, static_cast<int>(split_tokens)};
+}
+
+static torch::Tensor paged_mqa_logits_fp4_impl(
     const torch::Tensor& q, const torch::Tensor& q_sf, const torch::Tensor& kv_cache,
     const torch::Tensor& weights, const torch::Tensor& context_lens, const torch::Tensor& block_table,
     const std::optional<torch::Tensor>& schedule_meta, int64_t max_context_len,
-    int64_t table_block_size, std::optional<torch::Tensor> output, int64_t rows_per_request) {
+    int64_t table_block_size, std::optional<torch::Tensor> output, int64_t rows_per_request,
+    const Fp4RequestPlan* request_plan) {
     TORCH_CHECK(q.is_cuda(), "paged_mqa_logits_fp4: q must be a CUDA/HIP tensor");
     TORCH_CHECK((q.dim() == 4 && q.size(1) == 1) || q.dim() == 3,
                 "paged_mqa_logits_fp4: q must be [B,1,H,64] or [B,H,64] packed E2M1");
@@ -1176,6 +1208,54 @@ torch::Tensor paged_mqa_logits_fp4(
     a.max_context_len = static_cast<int>(max_context_len);
 
     auto stream = at::hip::getCurrentHIPStream();
+    // Tensor metadata uses paired routes. Only an explicit request plan or
+    // the opt-in planner below provides request/split boundaries.
+    const char* mode = std::getenv("LIGHTOP_GFX946_FP4_PIPELINE");
+    const bool wave_geometry = !schedule_meta.has_value() && rows_per_request == 6 &&
+        heads == 32 && table_block_size == 64 && batch / 6 >= 8 && batch / 6 <= 32;
+    const bool auto_wave = wave_geometry && batch == 192 && max_context_len >= 65536;
+    if (request_plan || (wave_geometry && ((mode && *mode) || auto_wave) &&
+        std::string(at::cuda::getCurrentDeviceProperties()->gcnArchName).rfind("gfx946", 0) == 0)) {
+        const int cap = static_cast<int>(std::min<int64_t>(max_context_len, block_table.size(1) * 64));
+        const int requests = static_cast<int>(batch / 6);
+        std::optional<Fp4RequestPlan> generated;
+        if (request_plan) {
+            TORCH_CHECK(rows_per_request == 6 && heads == 32 && table_block_size == 64 &&
+                        request_plan->requests == requests && request_plan->cap == cap &&
+                        request_plan->boundaries.device() == q.device(),
+                        "FP4 request plan does not match device, batch, H32/TB64 geometry or clipped width");
+        } else {
+            const std::string name(mode && *mode ? mode : "256");
+            TORCH_CHECK(name == "256" || name == "512" || name == "weighted256" || name == "weighted512",
+                        "invalid LIGHTOP_GFX946_FP4_PIPELINE mode");
+            const int split = (name == "512" || name == "weighted512") ? 512 : 256;
+            generated = get_paged_mqa_logits_fp4_request_metadata(
+                context_lens.view({batch}), max_context_len, block_table.size(1), split,
+                name.rfind("weighted", 0) == 0, 1);
+            request_plan = &*generated;
+        }
+        if (!cap) return out;
+        const int ctas = request_plan->boundaries.size(0) - 1;
+        const int tokens = request_plan->split_tokens;
+        const auto* boundaries = reinterpret_cast<const int2*>(request_plan->boundaries.data_ptr<int>());
+        const int pages = static_cast<int>((static_cast<int64_t>(cap) + 63) / 64);
+        auto flags = torch::empty({requests, pages}, kv_cache.options());
+        if (cap >= 4096) {
+            constexpr int parts = 8;
+            request_pipeline::wave_pages<<<ctas * parts, 256, 0, stream>>>(
+                a, boundaries, tokens, cap, flags.data_ptr<uint8_t>(), pages, parts);
+            TORCH_CHECK(hipGetLastError() == hipSuccess, "FP4 wave-local scorer launch failed");
+            request_pipeline::exceptional_groups<<<dim3((pages + 63) / 64, requests), 256, 0, stream>>>(
+                a, flags.data_ptr<uint8_t>(), pages, cap);
+        } else {
+            request_pipeline::score_pages<<<ctas, 768, 0, stream>>>(a, boundaries, tokens, cap, flags.data_ptr<uint8_t>(), pages);
+            TORCH_CHECK(hipGetLastError() == hipSuccess, "FP4 double-buffer kernel launch failed");
+            request_pipeline::exceptional_pages<<<dim3((pages + 3) / 4, batch), 256, 0, stream>>>(
+                a, flags.data_ptr<uint8_t>(), pages, cap);
+        }
+        TORCH_CHECK(hipGetLastError() == hipSuccess, "FP4 exceptional-page kernel launch failed");
+        return out;
+    }
     dim3 grid;
     bool persistent = false;
     if (schedule_meta.has_value()) {
@@ -1228,6 +1308,24 @@ torch::Tensor paged_mqa_logits_fp4(
 #undef FP4_LAUNCH
     TORCH_CHECK(hipGetLastError() == hipSuccess, "paged_mqa_logits_fp4: launch failed");
     return out;
+}
+
+torch::Tensor paged_mqa_logits_fp4(
+    const torch::Tensor& q, const torch::Tensor& q_sf, const torch::Tensor& kv_cache,
+    const torch::Tensor& weights, const torch::Tensor& context_lens, const torch::Tensor& block_table,
+    const std::optional<torch::Tensor>& schedule_meta, int64_t max_context_len,
+    int64_t table_block_size, std::optional<torch::Tensor> output, int64_t rows_per_request) {
+    return paged_mqa_logits_fp4_impl(q, q_sf, kv_cache, weights, context_lens, block_table, schedule_meta,
+                                     max_context_len, table_block_size, output, rows_per_request, nullptr);
+}
+
+torch::Tensor paged_mqa_logits_fp4_with_request_plan(
+    const torch::Tensor& q, const torch::Tensor& q_sf, const torch::Tensor& kv_cache,
+    const torch::Tensor& weights, const torch::Tensor& context_lens, const torch::Tensor& block_table,
+    const Fp4RequestPlan& plan, int64_t max_context_len,
+    int64_t table_block_size, std::optional<torch::Tensor> output, int64_t rows_per_request) {
+    return paged_mqa_logits_fp4_impl(q, q_sf, kv_cache, weights, context_lens, block_table, std::nullopt,
+                                     max_context_len, table_block_size, output, rows_per_request, &plan);
 }
 
 torch::Tensor get_paged_mqa_logits_fp4_metadata(

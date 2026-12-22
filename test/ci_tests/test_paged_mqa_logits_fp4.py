@@ -416,6 +416,25 @@ def test_rows_per_request_matches_unpaired(op, draft, heads, with_schedule, requ
     assert_logits_close(got, case, width, 64)
 
 
+@pytest.mark.parametrize("length,split,weighted,ctas", [(2049, 256, False, 1), (4101, 512, True, 2)])
+def test_gfx946_six_row_request_plan(op, length, split, weighted, ctas):
+    """Exercise both request kernels with shared pages, short tails and a fallback row."""
+    props = torch.cuda.get_device_properties(0)
+    if not props.gcnArchName.startswith("gfx946") or props.multi_processor_count * ctas >= 256:
+        pytest.skip("requires gfx946 and fewer than 256 request CTAs")
+    from lightop.attention import get_paged_mqa_logits_fp4_request_metadata
+
+    case = verify_case(6, 32, length, seed=946, requests=8)
+    case[1].view(torch.uint8).clamp_(124, 130)
+    scales(case[2]).clamp_(124, 130)
+    case[0][11].zero_()
+    case[1][11].zero_()
+    plan = get_paged_mqa_logits_fp4_request_metadata(
+        case[4], length, case[5].size(1), split, weighted, ctas)
+    got = run(op, case, length, rows_per_request=6, schedule_meta=plan)
+    assert_logits_close(got, case, length, 64)
+
+
 @pytest.mark.parametrize("with_schedule", [False, True])
 def test_gfx946_paired_rows_keep_unpaired_scale_path(op, with_schedule):
     if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx946"):
