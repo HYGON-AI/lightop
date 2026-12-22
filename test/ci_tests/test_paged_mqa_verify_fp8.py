@@ -86,7 +86,7 @@ def test_verify_fp8_page_order(batch):
         return paged_mqa_logits(*args, None, pages * 64, clean_logits=True)
 
     torch.testing.assert_close(launch().cpu(), reference(), atol=0, rtol=0)
-    if batch not in (2, 4, 8, 18, 20, 32):
+    if batch not in (2, 4, 8, 16, 18, 20, 32):
         return
 
     # Reuse a captured grid with new page IDs and lengths. In particular, G4

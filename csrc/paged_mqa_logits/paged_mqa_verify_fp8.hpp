@@ -943,9 +943,9 @@ paged_mqa_verify_pair_pages(const unsigned char *q, const unsigned char *cache,
   constexpr int Rows = 2, Page = 64, Waves = 4;
   int req = blockIdx.y;
   int logical_group = blockIdx.x / (6 / Rows);
-  // The launcher selects G8 only for gfx946, B=8, N=6. Keep requests
-  // interleaved. Both rotations visit every tile exactly once and are
-  // independent of the lengths supplied during graph replay.
+  // The gfx946 G8 grids cover every request and page group exactly once
+  // regardless of the lengths supplied during graph replay. BS8 interleaves
+  // requests along X, while BS16 interleaves page groups along X.
 #if defined(__gfx946__)
   constexpr bool lane_pages = Groups == 8 && MixRequests && EarlyPages && ContextPages == 1025;
 #else
@@ -955,9 +955,15 @@ paged_mqa_verify_pair_pages(const unsigned char *q, const unsigned char *cache,
   if constexpr (lane_pages) {
     req = blockIdx.x / (6 / Rows);
     logical_group = blockIdx.y;
-    if constexpr (Plan == VerifyPlan::DrainHeads)
+    if constexpr (Plan == VerifyPlan::DrainHeads) {
+      // At BS16 distribute one request's page groups across both XCCs.
+      // Every two grid rows cover one request in 32 distinct page groups.
+      if (gridDim.x == 16 * (6 / Rows)) {
+        req = blockIdx.y >> 1;
+        logical_group = (blockIdx.y & 1u) * 16 + blockIdx.x / (6 / Rows);
+      }
       logical_group = (static_cast<unsigned>(logical_group) + 24) & 31u;
-    else
+    } else
       logical_group = logical_group == 0 ? int(gridDim.y) - 1 : logical_group - 1;
   } else if constexpr (MixRequests) {
     // All CTAs must make the same choice: this changes visitation order only.
@@ -994,7 +1000,7 @@ template <int Groups, bool MixRequests>
 void paged_mqa_launch_pair_pages(const unsigned char *q, const unsigned char *cache,
                                  const float *weights, const int *lengths,
                                  const int *table, float *out, int batch,
-                                 hipStream_t stream) {
+                                 hipStream_t stream, bool drain_heads) {
   constexpr int Pages = 1025;
   constexpr unsigned Pairs = 6 / 2;
   auto launch = [&](auto tag) {
@@ -1005,16 +1011,14 @@ void paged_mqa_launch_pair_pages(const unsigned char *q, const unsigned char *ca
     constexpr unsigned tiles = drain ? 32 : (Pages + Groups * 4 - 1) / (Groups * 4);
     const dim3 grid = MixRequests ? dim3(Pairs * batch, tiles) : dim3(Pairs * tiles, batch);
     constexpr unsigned shared = drain ? 32768 + 2 * 64 * sizeof(float) : 16384;
-    // Keep two complete request triplets together. Zero selects a regular launch.
+    // Keep two complete triplets of query pairs together. Zero selects a regular launch.
     constexpr unsigned width = drain ? 2 * Pairs : 0;
     lightop::multidie::launch_grouped({width, 1}, kernel, grid, 256, shared, stream,
                                       q, cache, weights, lengths, table, out, Pages);
   };
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx946__)
-  // The caller selects G8 only on gfx946 at BS8. The compatibility backend
-  // reports zero dies and keeps the original G8 grid and shared memory size.
   if constexpr (Groups == 8 && MixRequests) {
-    if (batch == 8 && lightop::multidie::enabled_dies() == 2)
+    if (drain_heads)
       return launch(std::integral_constant<VerifyPlan, VerifyPlan::DrainHeads>{});
   }
 #endif
