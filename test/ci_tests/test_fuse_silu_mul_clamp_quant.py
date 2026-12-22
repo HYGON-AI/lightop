@@ -165,6 +165,11 @@ def test_product_rounding_ep_matches_torch(hidden, expect_m, use_smooth):
         (64, 1024, 2048, 9, True, torch.bfloat16, 0, 9),
         (64, 1024, 2048, 4, False, torch.bfloat16, 0, 4),
         (64, 512, 2048, 8, True, torch.bfloat16, 0, 8),
+        (48, 1536, 2304, 25, True, torch.bfloat16, 1, None),
+        (16, 1536, 2304, 31, True, torch.bfloat16, 1, None),
+        (48, 1536, 2304, 24, True, torch.bfloat16, 0, 24),
+        (16, 1536, 2304, 30, True, torch.bfloat16, 0, 30),
+        (48, 1536, 2304, 25, False, torch.bfloat16, 0, 25),
         (48, 2048, 2304, 26, True, torch.bfloat16, 0, 26),
         (16, 2048, 2304, 34, True, torch.bfloat16, 0, 34),
         (48, 2048, 2304, 0, True, torch.bfloat16, 0, 16),
@@ -214,6 +219,10 @@ def test_gfx936_ep_compact_rows_match_fallback(
     )
     if compact_waves and expect_m == (25 if experts in (12, 24, 48) else 33):
         counts[experts // 2] = capacity
+    use_lut = capacity == 1536 and compact_waves == 1
+    if use_lut:
+        # More tasks than waves exercises grid-stride reuse in both layouts.
+        counts[2] = capacity
     if compact_waves in (2, 4) and expect_m == 1:
         # An underestimated hint must still process multiple tasks per block.
         # This exercises wave_max reuse across iterations of the grid-stride loop.
@@ -255,14 +264,18 @@ def test_gfx936_ep_compact_rows_match_fallback(
     kernels = [e for e in json.loads(trace.read_text())["traceEvents"] if e.get("cat") == "kernel"]
     assert len(kernels) == 1
     kernel = kernels[0]
-    # These cases use aligned, contiguous FP16/BF16 buffers on Wave64.
-    if gfx938_h2304 and experts <= 64:
+    # The compact LUT path runs before the gfx938 H2304 multiwave dispatch.
+    if use_lut:
+        assert "swiglu_compact_rows<1, 2304, true>" in kernel["name"]
+        assert kernel["args"]["grid"] == [1920 if experts == 48 else 960, 1, 1]
+        assert kernel["args"]["block"] == [64, 1, 1]
+    elif gfx938_h2304 and experts <= 64:
         assert "swiglu_clamp_quant_multiwave_2304_kernel<" in kernel["name"]
         assert kernel["args"]["block"] == [192, 1, 1]
     elif hidden != 2048 and not props.gcnArchName.startswith("gfx936"):
         assert "swiglu_clamp_quant_kernel<" in kernel["name"]
     elif compact_waves:
-        assert f"swiglu_compact_rows<{compact_waves}, {hidden}>" in kernel["name"]
+        assert f"swiglu_compact_rows<{compact_waves}, {hidden}, false>" in kernel["name"]
         assert kernel["args"]["grid"] == [320 if compact_waves == 4 else 480, 1, 1]
         assert kernel["args"]["block"] == ([128, 1, 1] if compact_waves == 2 else [256, 1, 1])
     else:
@@ -271,13 +284,13 @@ def test_gfx936_ep_compact_rows_match_fallback(
     assert torch.equal(q, expected_q)
     assert torch.equal(scales, expected_scales)
 
-    if compact_waves == 4:
+    if compact_waves == 4 or use_lut:
         valid = torch.arange(capacity, device=x.device)[None, :] < mask[:, None]
         _assert_quantized_close((q[valid], scales[valid]), _reference(x[valid], 10.0))
         assert torch.all(q[~valid] == 99)
         assert torch.all(scales[~valid] == -1.0)
 
-    if compact_waves in (2, 4) and expect_m == 1:
+    if use_lut or (compact_waves in (2, 4) and expect_m == 1):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             fuse_silu_mul_clamp_quant_ep(

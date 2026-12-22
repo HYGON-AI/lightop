@@ -2481,7 +2481,7 @@ m.def("main_kv_loc_to_compact", &at::native::main_kv_loc_to_compact, py::arg("lo
         py::arg("hc_norm_eps") = 1e-6, py::arg("hc_pre_eps") = 1e-6,
         py::arg("hc_post_scale") = 2.0, py::arg("sinkhorn_eps") = 1e-6,
         py::arg("rmsnorm_eps") = 1e-6, py::arg("rmsnorm_scale") = 1.0, py::arg("solution") = -1,
-        py::arg("combine_fma") = false);
+        py::arg("combine_fma") = false, py::arg("return_int8") = false);
  m.def("mhc_combine_rmsnorm", &lightop::mhc::mhc_combine_rmsnorm,
         "Fused 4-stream BF16 mHC combine and RMSNorm(4096)",
         py::arg("x_flat"), py::arg("pre"), py::arg("weight"),
@@ -2627,7 +2627,8 @@ m.def("mimo_v2_split_rope_vscale_kv_store", &at::native::mimo_v2_split_rope_vsca
         py::arg("ids"), py::arg("weight"), py::arg("peers"), py::arg("vocab_start"),
         py::arg("vocab_end"), py::arg("vocab_size"), py::arg("rank"), py::arg("waves"));
   m.def("moe_int8_dispatch_workspace_bytes",
-        &lightop::communication::moe_int8_dispatch_workspace_bytes);
+        &lightop::communication::moe_int8_dispatch_workspace_bytes,
+        py::arg("hidden_size") = 4096);
   m.def("moe_int8_dispatch", &lightop::communication::moe_int8_dispatch,
         py::arg("peers"), py::arg("address"), py::arg("rank"), py::arg("x"), py::arg("ids"),
         py::arg("y"), py::arg("scales"), py::arg("counts"), py::arg("src"), py::arg("ranges"),

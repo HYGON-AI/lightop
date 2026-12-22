@@ -14,10 +14,10 @@ from .ipc_peer_buffer import IpcPeerBuffer
 # Keep the public tensor shapes and the IPC partition sizes in sync with
 # csrc/kernels/communication/moe_int8_ipc.h.
 _RANKS = 8
-_LOCAL_EXPERTS = 64
 _HIDDEN = 4096
+_EXPERTS_BY_WIDTH = {_HIDDEN: 64, 5120: 48}
 _TOP_K = 6
-_MAX_CAPACITY = 128
+_MAX_CAPACITY = 192
 _ALIGNMENT = 256
 
 
@@ -27,12 +27,14 @@ class _Partition(NamedTuple):
     size: int
 
 
-def _layout(capacity: int, page_bytes: int) -> tuple[int, list[tuple[int, int]]]:
+def _layout(
+    capacity: int, page_bytes: int, hidden_size: int = _HIDDEN
+) -> tuple[int, list[tuple[int, int]]]:
     """Return the allocation size and (offset, size) in bytes for each IPC region."""
     # One extra Route (INT32 expert, FP32 weight) carries the source row count.
     metadata_bytes = (_TOP_K * capacity + 1) * 8
     # Each rank sends one INT8 vector and one FP32 scale per token.
-    data_bytes = _RANKS * capacity * (_HIDDEN + 4)
+    data_bytes = _RANKS * capacity * (hidden_size + 4)
     epoch_bytes = 128
     position, regions = 0, []
     for size in (page_bytes, metadata_bytes, data_bytes, epoch_bytes):
@@ -47,14 +49,18 @@ class MoeInt8Exchange:
     Each rank must call dispatch and combine in pairs, even with zero input
     tokens. Use one ordered stream per pair, no concurrent pairs or replays,
     and keep the object alive for all replays. The routes must contain distinct
-    physical experts in [0, 512) or -1 for padding. Do not mutate routing
+    physical experts or -1 for padding. Width 4096 has 64 experts per rank
+    (512 total), width 5120 has 48 (384 total). Do not mutate routing
     tensors until combine completes. Only the counted expert rows are defined.
 
-    All ranks must agree on capacity, group ordering and early_publish. With
+    All ranks must agree on width, capacity, group order and publication. With
     early_publish=False the same wire format is used, but the route metadata
     is published by combine with a separate barrier for comparison. The
     optional wave_prefix also uses the wave scan for batches of 40 or more.
     """
+
+    hidden_size = _HIDDEN
+    local_experts = _EXPERTS_BY_WIDTH[_HIDDEN]
 
     def __init__(
         self,
@@ -63,6 +69,7 @@ class MoeInt8Exchange:
         device: torch.device,
         *,
         control_group=None,
+        hidden_size: int = _HIDDEN,
         early_publish: bool = True,
         wave_prefix: bool = False,
     ) -> None:
@@ -78,9 +85,23 @@ class MoeInt8Exchange:
             if torch.cuda.is_current_stream_capturing():
                 raise ValueError("Initialize the HCU exchange before graph capture")
             wave_size = torch.cuda.get_device_properties(device).warp_size
-            page_bytes = op.moe_int8_dispatch_workspace_bytes()
+            width = hidden_size if type(hidden_size) is int else None
+            local_experts = _EXPERTS_BY_WIDTH.get(width)
+            # Negotiate support before allocating or mapping any IPC pages. A
+            # mixed build or invalid width must reject collectively on all ranks.
+            page_bytes = 0
+            if local_experts is not None:
+                try:
+                    if width == _HIDDEN:
+                        page_bytes = op.moe_int8_dispatch_workspace_bytes()
+                    else:
+                        page_bytes = op.moe_int8_dispatch_workspace_bytes(width)
+                except (AttributeError, TypeError, RuntimeError):
+                    pass
             info = (
                 wave_size,
+                width,
+                local_experts,
                 capacity if type(capacity) is int else None,
                 bool(early_publish),
                 page_bytes,
@@ -95,17 +116,20 @@ class MoeInt8Exchange:
                 or not 1 <= capacity <= _MAX_CAPACITY
                 or page_bytes <= 0
             ):
-                raise ValueError("Expected wave64 ranks, matching capacity 1..128 and IPC layout")
+                raise ValueError(
+                    "Expected wave64 ranks, matching capacity 1..192, width 4096/5120 and IPC layout"
+                )
+            self.hidden_size, self.local_experts = width, local_experts
             self.device, self.rank = device, group.rank()
             self.capacity, self._early = capacity, bool(early_publish)
             self._wave_prefix = bool(wave_prefix)
             self._pending = None
             # The metadata fits one in-flight pair. Reuse it across layers.
             self._source = torch.empty(
-                (_LOCAL_EXPERTS, _RANKS * capacity), dtype=torch.int32, device=device
+                (self.local_experts, _RANKS * capacity), dtype=torch.int32, device=device
             )
-            self._ranges = torch.empty((_LOCAL_EXPERTS, _RANKS), dtype=torch.int64, device=device)
-            size, regions = _layout(capacity, page_bytes)
+            self._ranges = torch.empty((self.local_experts, _RANKS), dtype=torch.int64, device=device)
+            size, regions = _layout(capacity, page_bytes, self.hidden_size)
             self._storage = IpcPeerBuffer(
                 group, size, device, control_group=control, data_fine_grained=True
             )
@@ -121,16 +145,16 @@ class MoeInt8Exchange:
     ) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
         """Return ((INT8 payload, FP32 scales), INT32 counts) in physical expert order.
 
-        x is contiguous BF16 [N,4096]. ids and weights are contiguous INT64 and
+        x is contiguous BF16 [N,H]. ids and weights are contiguous INT64 and
         FP32 [N,6]. N can differ between ranks, up to the configured capacity.
-        The payload is [64, 8 * capacity, 4096], with one FP32 scale per
-        row and 64 valid-row counts. Only the counted rows may be read.
+        The payload is [local_experts, 8 * capacity, H], with one FP32
+        scale per row and one count per local expert. Only the counted rows may be read.
         """
         if self._storage is None or self._pending is not None:
             raise RuntimeError("Closed exchange or unmatched dispatch")
         if (
             x.ndim != 2
-            or x.size(1) != _HIDDEN
+            or x.size(1) != self.hidden_size
             or x.size(0) > self.capacity
             or ids.shape != (x.size(0), _TOP_K)
             or weights.shape != ids.shape
@@ -140,14 +164,14 @@ class MoeInt8Exchange:
             or any(t.device != self.device or not t.is_contiguous() for t in (x, ids, weights))
         ):
             raise ValueError(
-                "Expected contiguous BF16 [N,4096], INT64 [N,6] and FP32 [N,6] "
+                "Expected contiguous BF16 [N,H], INT64 [N,6] and FP32 [N,6] "
                 "on the exchange device with N <= capacity"
             )
         stream = torch.cuda.current_stream(self.device).cuda_stream
         rows = self.capacity * _RANKS
-        payload = x.new_empty((_LOCAL_EXPERTS, rows, _HIDDEN), dtype=torch.int8)
-        scales = x.new_empty((_LOCAL_EXPERTS, rows, 1), dtype=torch.float32)
-        counts = x.new_empty((_LOCAL_EXPERTS,), dtype=torch.int32)
+        payload = x.new_empty((self.local_experts, rows, self.hidden_size), dtype=torch.int8)
+        scales = x.new_empty((self.local_experts, rows, 1), dtype=torch.float32)
+        counts = x.new_empty((self.local_experts,), dtype=torch.int32)
         self._storage.start()
         op.moe_int8_dispatch(
             self._page.peers,
@@ -170,7 +194,7 @@ class MoeInt8Exchange:
         return (payload, scales), counts
 
     def combine(self, down: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor:
-        """Combine BF16 expert outputs [64,8*capacity,4096] into BF16 [N,4096].
+        """Combine BF16 expert outputs [local_experts,8*capacity,H] into BF16 [N,H].
 
         Optional out must be contiguous, on the exchange device and disjoint
         from all inputs. N is the local token count from the paired dispatch.
@@ -181,21 +205,21 @@ class MoeInt8Exchange:
         if torch.cuda.current_stream(self.device).cuda_stream != stream:
             raise RuntimeError("Dispatch and combine must execute on the same stream")
         if (
-            down.shape != (_LOCAL_EXPERTS, _RANKS * self.capacity, _HIDDEN)
+            down.shape != (self.local_experts, _RANKS * self.capacity, self.hidden_size)
             or down.dtype != torch.bfloat16
             or down.device != self.device
             or not down.is_contiguous()
         ):
             raise ValueError("Expected contiguous BF16 expert rows on the exchange device")
         if out is None:
-            out = down.new_empty((ids.size(0), _HIDDEN))
+            out = down.new_empty((ids.size(0), self.hidden_size))
         elif (
-            out.shape != (ids.size(0), _HIDDEN)
+            out.shape != (ids.size(0), self.hidden_size)
             or out.dtype != torch.bfloat16
             or out.device != self.device
             or not out.is_contiguous()
         ):
-            raise ValueError("Expected contiguous BF16 out [N,4096] on the exchange device")
+            raise ValueError("Expected contiguous BF16 out [N,H] on the exchange device")
         op.moe_int8_combine_compact(
             self._meta.peers,
             self._data.peers,
@@ -203,7 +227,7 @@ class MoeInt8Exchange:
             self._meta.address,
             self._data.address,
             self._epoch.address,
-            down.view(-1, _HIDDEN),
+            down.view(-1, self.hidden_size),
             self._source,
             self._ranges,
             ids,

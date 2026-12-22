@@ -24,7 +24,7 @@ void ipc_pull_rank_major(const at::Tensor& output, const at::Tensor& input,
                          int64_t blocks_per_peer = 8);
 void ipc_copy_local(int64_t local_address, const at::Tensor& output);
 
-int64_t moe_int8_dispatch_workspace_bytes();
+int64_t moe_int8_dispatch_workspace_bytes(int64_t hidden_size = 4096);
 void moe_int8_dispatch(const at::Tensor& peers, int64_t address, int64_t rank,
                        const at::Tensor& x, const at::Tensor& ids, const at::Tensor& y,
                        const at::Tensor& scales, const at::Tensor& counts, const at::Tensor& src,

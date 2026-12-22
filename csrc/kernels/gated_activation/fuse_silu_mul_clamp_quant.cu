@@ -105,7 +105,10 @@ __device__ __forceinline__ scalar_t swiglu_apply_smooth(
 }
 
 #ifdef USE_ROCM
-template <int kWavesPerRow, int kHidden = 2304>
+// Immutable per device. Clamp at lookup so all limits and streams can share it.
+__device__ uint16_t silu_bf16_table_bits[65536];
+
+template <int kWavesPerRow, int kHidden = 2304, bool kUseLut = false>
 __global__ void swiglu_compact_rows(
     const c10::BFloat16* __restrict__ input, int8_t* __restrict__ output,
     float* __restrict__ scales, const int32_t* __restrict__ masked_m,
@@ -138,6 +141,8 @@ __global__ void swiglu_compact_rows(
   const int total = __shfl(prefix, 63, 64);
   const int rows_per_block = blockDim.x / kWorkers;
   const int worker = threadIdx.x % kWorkers;
+  const BF16 upper = static_cast<BF16>(limit);
+  const BF16 lower = static_cast<BF16>(-limit);
   __shared__ float wave_max[kWavesPerRow];
   for (int task = blockIdx.x * rows_per_block + threadIdx.x / kWorkers;
        task < total; task += gridDim.x * rows_per_block) {
@@ -158,8 +163,22 @@ __global__ void swiglu_compact_rows(
             input + 2 * offset + kHidden + col);
 #pragma unroll
         for (int j = 0; j < kVec; ++j) {
-          const auto v =
-              swiglu_clamp_value<BF16, false, true>(g.v[j], u.v[j], limit);
+          BF16 v;
+          if constexpr (kUseLut) {
+            // Select BF16 operands directly. Round only the limits and the
+            // product, since the table already contains rounded SiLU values.
+            const BF16 gate =
+                static_cast<float>(g.v[j]) <= limit ? g.v[j] : upper;
+            const float value = static_cast<float>(u.v[j]);
+            const BF16 up = !(value >= -limit) ? lower
+                            : value > limit    ? upper
+                                               : u.v[j];
+            BF16 activated;
+            activated.x = silu_bf16_table_bits[gate.x];
+            v = activated * up;
+          } else {
+            v = swiglu_clamp_value<BF16, false, true>(g.v[j], u.v[j], limit);
+          }
           values[chunk][j] = v;
           row_max = fmaxf(row_max, fabsf(static_cast<float>(v)));
         }
@@ -179,7 +198,13 @@ __global__ void swiglu_compact_rows(
     row_max = fmaxf(row_max, 1.0e-10f);
     if (worker == 0)
       scales[row] = row_max / 127.0f;
-    const float inv_scale = 127.0f / row_max;
+    float inv_scale;
+    if constexpr (kUseLut) {
+      inv_scale = lane == 0 ? 127.0f / row_max : 0.0f;
+      inv_scale = __shfl(inv_scale, 0, 64);
+    } else {
+      inv_scale = 127.0f / row_max;
+    }
 #pragma unroll
     for (int chunk = 0; chunk < kChunks; ++chunk) {
       const int col = (chunk * kWorkers + worker) * kVec;
@@ -384,10 +409,7 @@ __global__ void swiglu_clamp_quant_scalar_kernel(
 }
 
 #ifdef USE_ROCM
-// Each table is immutable after initialization. Clamp SiLU inputs at lookup
-// time so streams using different limits can share the same 128 KiB table.
 __device__ uint16_t gelu_bf16_table_bits[65536];
-__device__ uint16_t silu_bf16_table_bits[65536];
 
 template <bool UseGelu>
 __global__ void initialize_activation_bf16_table() {
@@ -944,6 +966,30 @@ static void fuse_silu_mul_clamp_quant_impl(
           expect_m >= 0 ? int64_t(expect_m) : tokens_per_expert;
 #ifdef USE_ROCM
       if constexpr (round_silu) {
+        // EP8 with 192 rows per rank. A single wave owns a live row and
+        // scans current counts on each replay. The hint only sizes the grid.
+        const bool use_compact_lut =
+            tokens_per_expert == 1536 && d == 2304 &&
+            ((num_experts == 48 && expect_m == 25) ||
+             (num_experts == 16 && expect_m == 31));
+        if (use_compact_lut && input.scalar_type() == at::kBFloat16 &&
+            !use_gelu && !smooth_scale_ptr && std::isfinite(limit) &&
+            reinterpret_cast<uintptr_t>(input.data_ptr()) % 8 == 0 &&
+            reinterpret_cast<uintptr_t>(output.data_ptr()) % 4 == 0 &&
+            at::cuda::getDeviceProperties(input.get_device())->warpSize == 64) {
+          const at::cuda::OptionalCUDAGuard guard(device_of(input));
+          const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+          // A first call during capture must not initialize a device table.
+          if (prepare_activation_bf16_table<false>(stream)) {
+            const int blocks = num_experts == 48 ? 1920 : 960;
+            swiglu_compact_rows<1, 2304, true><<<blocks, 64, 0, stream>>>(
+                input.data_ptr<c10::BFloat16>(), output.data_ptr<int8_t>(),
+                scales.data_ptr<float>(), mask_ptr, num_experts,
+                tokens_per_expert, static_cast<float>(limit));
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            return;
+          }
+        }
         // EP8 decode can promote the launch hint to 64. The device-side
         // per-expert counts still determine all work, including hot experts.
         if (num_experts == 64 && tokens_per_expert == 1024 && d == 2048 &&

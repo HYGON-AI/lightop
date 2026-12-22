@@ -197,8 +197,10 @@ def fuse_silu_mul_clamp_quant_ep(
     By default, preallocated flat workspaces with at least 8192 rows and
     expect_m >= 8192 can use the gfx936 BF16 lookup kernel. Set prefill_fast
     to True to allow smaller workspaces, or False to force the regular path.
-    Other layouts and graph capture use the regular path. Supplied output
-    and scales are filled in place for valid rows only.
+    Masked EP workspaces select a kernel from the input layout and expect_m.
+    A compatible BF16 lookup table is reused across limits after warm-up.
+    Only mask_m determines which rows of output and scales are written, even
+    during graph replay. The prefill_fast flag applies to flat workspaces only.
     """
     if input.dim() != 3 or input.shape[-1] % 2 != 0:
         raise ValueError(
