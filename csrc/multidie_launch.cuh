@@ -45,6 +45,14 @@ constexpr BlockGrouping block_grouping(unsigned x, unsigned y, unsigned dies,
 #endif
 
 namespace lightop::multidie {
+
+// Cached for the current device. Zero means that MultiDie is unavailable.
+#if defined(__HIPCC__)
+unsigned enabled_dies();
+#else
+inline unsigned enabled_dies() { return 0; }
+#endif
+
 namespace detail {
 
 template <typename T>
@@ -54,26 +62,39 @@ struct KernelArgument {
 
 #if defined(__HIPCC__)
 bool try_launch(const void* kernel, dim3 grid, dim3 block, std::size_t shared,
-                hipStream_t stream, void** args, GroupPolicy policy);
+                hipStream_t stream, void** args, BlockGrouping grouping);
 #endif
 
 }  // namespace detail
+
+// Explicit MCM grouping is in grid blocks, independent of threads per block.
+// Pass a zero extent to retain the ordinary launch (no adaptive regrouping).
+template <typename Stream, typename... Params>
+inline void launch_grouped(BlockGrouping grouping, void (*kernel)(Params...),
+                           dim3 grid, dim3 block, std::size_t shared, Stream stream,
+                           typename detail::KernelArgument<Params>::type... args) {
+#if defined(__HIPCC__)
+    if (grouping.x && grouping.y) {
+        void* params[] = {static_cast<void*>(&args)...};
+        if (detail::try_launch(reinterpret_cast<const void*>(kernel),
+                               grid, block, shared, stream, params, grouping)) {
+            return;
+        }
+    }
+#endif
+    kernel<<<grid, block, shared, stream>>>(args...);
+}
 
 template <bool Enabled = true, GroupPolicy Policy = GroupPolicy::Adaptive,
           typename Stream, typename... Params>
 inline void launch(void (*kernel)(Params...), dim3 grid, dim3 block,
                    std::size_t shared, Stream stream,
                    typename detail::KernelArgument<Params>::type... args) {
-#if defined(__HIPCC__)
+    BlockGrouping grouping{};
     if constexpr (Enabled) {
-        void* params[] = {static_cast<void*>(&args)...};
-        if (detail::try_launch(reinterpret_cast<const void*>(kernel),
-                               grid, block, shared, stream, params, Policy)) {
-            return;
-        }
+        if (grid.z == 1) grouping = block_grouping(grid.x, grid.y, enabled_dies(), Policy);
     }
-#endif
-    kernel<<<grid, block, shared, stream>>>(args...);
+    launch_grouped(grouping, kernel, grid, block, shared, stream, args...);
 }
 
 }  // namespace lightop::multidie

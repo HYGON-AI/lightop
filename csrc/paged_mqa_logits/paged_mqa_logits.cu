@@ -306,22 +306,13 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
         auto output = torch::empty({batch_size * 6, max_context_len}, q.options().dtype(torch::kFloat));
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx938__) || defined(__gfx946__)
         const bool gfx946 = arch.rfind("gfx946", 0) == 0;
-        unsigned xccs = 0;
-#if defined(LIGHTOP_HAS_MULTIDIE_BLOCK_LAUNCH)
         // Opt in before the first verify call. The original Block6 switch is an alias.
         static const bool group_pairs = [] {
             const char* value = std::getenv("LIGHTOP_MQA_MULTIDIE");
             if (!value) value = std::getenv("LIGHTOP_MQA_BLOCK6");
             return value && value[0] == '1' && value[1] == '\0';
         }();
-        if (gfx946 && group_pairs) {
-            int count = 0;
-            const auto rc = hipDeviceGetAttribute(&count, hipDeviceAttributeNumberOfXccs, q.get_device());
-            TORCH_CHECK(rc == hipSuccess || rc == hipErrorInvalidValue || rc == hipErrorNotSupported,
-                        "cannot query verify XCC count: ", hipGetErrorString(rc));
-            if (rc == hipSuccess && count > 0) xccs = count;
-        }
-#endif
+        const unsigned xccs = gfx946 && group_pairs ? lightop::multidie::enabled_dies() : 0;
         static const VerifyPlan trial = [] {
             const char* env = std::getenv("LIGHTOP_MQA_VERIFY_PLAN");
             const std::string name = env ? env : "";

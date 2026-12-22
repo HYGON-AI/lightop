@@ -1145,21 +1145,9 @@ void paged_mqa_launch_pair_pages(const unsigned char *q, const unsigned char *ca
   constexpr unsigned threads = 256;
   constexpr unsigned shared = 16384 +
       (Plan == VerifyPlan::DrainHeads ? 16384 + 2 * 64 * sizeof(float) : 0);
-#if defined(LIGHTOP_HAS_MULTIDIE_BLOCK_LAUNCH)
   const unsigned width = verify_block_width(batch, xccs, MixRequests);
-  if (width) {
-    // HIP graph replay may outlive the stack frame. Use separate, never
-    // modified descriptors so concurrent captures cannot change each other.
-    static hipLaunchMultiDieConfig one = {{hipDispatchBlockMode, hipDieAll, kVerifyPairs, 1}};
-    static hipLaunchMultiDieConfig two = {{hipDispatchBlockMode, hipDieAll, 2 * kVerifyPairs, 1}};
-    void* args[] = {&q, &cache, &weights, &lengths, &table, &out, &pages};
-    const auto rc = hipLaunchKernelMultiDie(reinterpret_cast<const void*>(kernel),
-        grid, threads, args, shared, stream, width == kVerifyPairs ? &one : &two);
-    TORCH_CHECK(rc == hipSuccess, "FP8 verify MultiDie launch failed: ", hipGetErrorString(rc));
-    return;
-  }
-#endif
-  kernel<<<grid, threads, shared, stream>>>(q, cache, weights, lengths, table, out, pages);
+  lightop::multidie::launch_grouped({width, 1}, kernel, grid, threads, shared, stream,
+                                    q, cache, weights, lengths, table, out, pages);
 }
 
 // Keep the tuned default and all existing guards until measurements justify

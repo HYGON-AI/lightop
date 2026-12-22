@@ -5,6 +5,7 @@
 
 #include "paged_mqa_logits_impl.hpp"
 #include "paged_mqa_pair_dispatch.h"
+#include "../multidie_launch.cuh"
 
 namespace lightop {
 namespace deep_gemm {
