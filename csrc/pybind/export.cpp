@@ -2379,10 +2379,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
  m.def("dsv4_pack_cp_kv_out", &at::native::dsv4_pack_cp_kv_out);
  m.def("dsv4_commit_cp_kv_out", &at::native::dsv4_commit_cp_kv_out);
  m.def("dsv4_scatter_cp_kv_out", &at::native::dsv4_scatter_cp_kv_out);
+ m.attr("DEQUANTIZE_PAGED_KV_DEDUP_VARIANT_ABI") = 1;
  m.def("dequantize_paged_kv_dedup_out", &at::native::dequantize_paged_kv_dedup_out,
        "Dequantize each selected physical KV slot once and remap masked indices",
        py::arg("pages"), py::arg("indices"), py::arg("owners"),
-       py::arg("out"), py::arg("compact"));
+       py::arg("out"), py::arg("compact"), py::arg("variant") = 0);
  m.def("dequantize_selected_attention_rows", &at::native::dequantize_selected_attention_rows,
        py::arg("buffer"), py::arg("positions"), py::arg("requests"), py::arg("prefixes"),
        py::arg("valid"), py::arg("floors"), py::arg("selection"), py::arg("table"),

@@ -7,5 +7,5 @@
 
 namespace at::native {
 void dequantize_paged_kv_dedup_out(const Tensor& pages, const Tensor& indices, const Tensor& owners,
-                                   const Tensor& out, const Tensor& compact);
+                                   const Tensor& out, const Tensor& compact, int64_t variant = 0);
 }  // namespace at::native
