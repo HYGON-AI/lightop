@@ -35,5 +35,26 @@ __all__ = [
 ]
 
 
+INVERSE_ROPE_TAIL_QUANT_LAYOUT_ABI = getattr(
+    lightop_native, "INVERSE_ROPE_TAIL_QUANT_LAYOUT_ABI", 0
+)
+
+
 def inverse_rope_copy_bf16_64(tensor, frequencies, positions):
     return lightop_native.inverse_rope_copy_bf16_64(tensor, frequencies, positions)
+
+
+def inverse_rope_tail_quant_int8(x, freqs, positions, group_major: bool = False):
+    """Fused inverse tail RoPE (64 rotary dims) and per-head-group INT8 quantization."""
+    if group_major:
+        if INVERSE_ROPE_TAIL_QUANT_LAYOUT_ABI < 1:
+            raise RuntimeError(
+                "Installed lightop.op extension predates group_major inverse_rope_tail_quant_int8"
+            )
+        return lightop_native.inverse_rope_tail_quant_int8(
+            x, freqs, positions, group_major=True
+        )
+    return lightop_native.inverse_rope_tail_quant_int8(x, freqs, positions)
+
+
+__all__.extend(("inverse_rope_tail_quant_int8", "INVERSE_ROPE_TAIL_QUANT_LAYOUT_ABI"))

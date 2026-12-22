@@ -2058,19 +2058,24 @@ __device__ __forceinline__ int inverse_rope_quant_vector_index(int thread, int c
   return ((t & 56) << 3) + ((t >> 6) << 3) + (t & 7);
 }
 
-template <class Index>
+template <class Index, bool GroupMajor, bool UseNtStore>
 __global__ __launch_bounds__(256) void inverse_rope_tail_quant_int8_kernel(
     const uint4* __restrict__ x,
     const float2* __restrict__ freqs,
     const Index* __restrict__ positions,
     int2* __restrict__ q,
     float* __restrict__ scales,
+    int rows,
     int64_t freqs_rows) {
   constexpr int kThreads = 256;
   constexpr int kCount = 512 / kThreads;
   const int tid = threadIdx.x;
-  const int64_t row = blockIdx.x;
-  const int64_t base = row * 512;
+  const int64_t src_row = static_cast<int64_t>(blockIdx.x);
+  const int64_t tok = src_row >> 3;
+  const int64_t grp = src_row & 7;
+  const int64_t dst_row = GroupMajor ? (grp * static_cast<int64_t>(rows) + tok) : src_row;
+  const int64_t src_base = src_row * 512;
+  const int64_t dst_base = dst_row * 512;
   float vals[kCount][8];
   float maximum = 0.0f;
 #pragma unroll
@@ -2078,7 +2083,7 @@ __global__ __launch_bounds__(256) void inverse_rope_tail_quant_int8_kernel(
     const int vec = inverse_rope_quant_vector_index(tid, u);
     const int head_vec = vec & 63;
     using U4 = unsigned __attribute__((ext_vector_type(4)));
-    const U4 bits = *reinterpret_cast<const U4*>(x + base + vec);
+    const U4 bits = *reinterpret_cast<const U4*>(x + src_base + vec);
     const auto* b = reinterpret_cast<const unsigned*>(&bits);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -2086,7 +2091,7 @@ __global__ __launch_bounds__(256) void inverse_rope_tail_quant_int8_kernel(
       vals[u][j * 2 + 1] = __uint_as_float(b[j] & 0xffff0000U);
     }
     if (head_vec >= 56) {
-      const int64_t pos = static_cast<int64_t>(positions[row / 8]);
+      const int64_t pos = static_cast<int64_t>(positions[tok]);
       if (pos >= 0 && (freqs_rows < 0 || pos < freqs_rows)) {
         const float2* f = freqs + pos * 32 + (head_vec - 56) * 4;
 #pragma unroll
@@ -2121,7 +2126,7 @@ __global__ __launch_bounds__(256) void inverse_rope_tail_quant_int8_kernel(
   for (int w = 0; w < kThreads / 64; ++w) maximum = fmaxf(maximum, maxima[w]);
   maximum = fmaxf(maximum, 1.0e-10f);
   const float inverse = 127.0f / maximum;
-  if (!tid) scales[row] = maximum / 127.0f;
+  if (!tid) scales[dst_row] = maximum / 127.0f;
 #pragma unroll
   for (int u = 0; u < kCount; ++u) {
     const int vec = inverse_rope_quant_vector_index(tid, u);
@@ -2132,7 +2137,11 @@ __global__ __launch_bounds__(256) void inverse_rope_tail_quant_int8_kernel(
     }
     int64_t word;
     __builtin_memcpy(&word, &packed, sizeof(word));
-    __builtin_nontemporal_store(word, reinterpret_cast<int64_t*>(q + base + vec));
+    if constexpr (UseNtStore) {
+      __builtin_nontemporal_store(word, reinterpret_cast<int64_t*>(q + dst_base + vec));
+    } else {
+      *reinterpret_cast<int64_t*>(q + dst_base + vec) = word;
+    }
   }
 }
 
@@ -2157,7 +2166,8 @@ extern "C" __attribute__((visibility("default"))) int lightop_inverse_rope_tail(
 namespace {
 int launch_inverse_rope_tail_quant_int8(
     const void* x, const float2* f, const void* p,
-    void* q, float* s, int rows, int wide, int64_t freqs_rows, void* stream_ptr) {
+    void* q, float* s, int rows, int wide, bool group_major,
+    int64_t freqs_rows, void* stream_ptr) {
   if (!x || !f || !p || !q || !s || rows <= 0 || rows > INT32_MAX / 8) return -1;
   const uintptr_t p_mask = wide ? 7U : 3U;
   if ((reinterpret_cast<uintptr_t>(x) & 15U) != 0 ||
@@ -2169,39 +2179,88 @@ int launch_inverse_rope_tail_quant_int8(
   }
   auto stream = reinterpret_cast<hipStream_t>(stream_ptr);
   const dim3 grid(rows * 8);
+  const bool nt_store = (rows > 128);
+  const auto* x_u4 = reinterpret_cast<const uint4*>(x);
+  auto* q_i2 = reinterpret_cast<int2*>(q);
   if (wide) {
-    hipLaunchKernelGGL(
-        (inverse_rope_tail_quant_int8_kernel<int64_t>), grid, dim3(256), 0, stream,
-        reinterpret_cast<const uint4*>(x), f, reinterpret_cast<const int64_t*>(p),
-        reinterpret_cast<int2*>(q), s, freqs_rows);
+    const auto* pos = reinterpret_cast<const int64_t*>(p);
+    if (group_major) {
+      if (nt_store) {
+        hipLaunchKernelGGL(
+            (inverse_rope_tail_quant_int8_kernel<int64_t, true, true>), grid, dim3(256), 0, stream,
+            x_u4, f, pos, q_i2, s, rows, freqs_rows);
+      } else {
+        hipLaunchKernelGGL(
+            (inverse_rope_tail_quant_int8_kernel<int64_t, true, false>), grid, dim3(256), 0, stream,
+            x_u4, f, pos, q_i2, s, rows, freqs_rows);
+      }
+    } else {
+      if (nt_store) {
+        hipLaunchKernelGGL(
+            (inverse_rope_tail_quant_int8_kernel<int64_t, false, true>), grid, dim3(256), 0, stream,
+            x_u4, f, pos, q_i2, s, rows, freqs_rows);
+      } else {
+        hipLaunchKernelGGL(
+            (inverse_rope_tail_quant_int8_kernel<int64_t, false, false>), grid, dim3(256), 0, stream,
+            x_u4, f, pos, q_i2, s, rows, freqs_rows);
+      }
+    }
   } else {
-    hipLaunchKernelGGL(
-        (inverse_rope_tail_quant_int8_kernel<int32_t>), grid, dim3(256), 0, stream,
-        reinterpret_cast<const uint4*>(x), f, reinterpret_cast<const int32_t*>(p),
-        reinterpret_cast<int2*>(q), s, freqs_rows);
+    const auto* pos = reinterpret_cast<const int32_t*>(p);
+    if (group_major) {
+      if (nt_store) {
+        hipLaunchKernelGGL(
+            (inverse_rope_tail_quant_int8_kernel<int32_t, true, true>), grid, dim3(256), 0, stream,
+            x_u4, f, pos, q_i2, s, rows, freqs_rows);
+      } else {
+        hipLaunchKernelGGL(
+            (inverse_rope_tail_quant_int8_kernel<int32_t, true, false>), grid, dim3(256), 0, stream,
+            x_u4, f, pos, q_i2, s, rows, freqs_rows);
+      }
+    } else {
+      if (nt_store) {
+        hipLaunchKernelGGL(
+            (inverse_rope_tail_quant_int8_kernel<int32_t, false, true>), grid, dim3(256), 0, stream,
+            x_u4, f, pos, q_i2, s, rows, freqs_rows);
+      } else {
+        hipLaunchKernelGGL(
+            (inverse_rope_tail_quant_int8_kernel<int32_t, false, false>), grid, dim3(256), 0, stream,
+            x_u4, f, pos, q_i2, s, rows, freqs_rows);
+      }
+    }
   }
   return static_cast<int>(hipGetLastError());
 }
 }  // namespace
 
+extern "C" __attribute__((visibility("default"))) int lightop_inverse_rope_tail_quant_int8_layout_bounded(
+    const void* x, const float2* f, const void* p,
+    void* q, float* s, int rows, int wide, int group_major,
+    int64_t freqs_rows, void* stream_ptr) {
+  if (freqs_rows <= 0 || (group_major != 0 && group_major != 1)) return -1;
+  return launch_inverse_rope_tail_quant_int8(
+      x, f, p, q, s, rows, wide, group_major != 0, freqs_rows, stream_ptr);
+}
+
 extern "C" __attribute__((visibility("default"))) int lightop_inverse_rope_tail_quant_int8_bounded(
     const void* x, const float2* f, const void* p,
     void* q, float* s, int rows, int wide, int64_t freqs_rows, void* stream_ptr) {
   if (freqs_rows <= 0) return -1;
-  return launch_inverse_rope_tail_quant_int8(x, f, p, q, s, rows, wide, freqs_rows, stream_ptr);
+  return launch_inverse_rope_tail_quant_int8(x, f, p, q, s, rows, wide, false, freqs_rows, stream_ptr);
 }
 
 extern "C" __attribute__((visibility("default"))) int lightop_inverse_rope_tail_quant_int8(
     const void* x, const float2* f, const void* p,
     void* q, float* s, int rows, int wide, void* stream_ptr) {
-  return launch_inverse_rope_tail_quant_int8(x, f, p, q, s, rows, wide, -1, stream_ptr);
+  return launch_inverse_rope_tail_quant_int8(x, f, p, q, s, rows, wide, false, -1, stream_ptr);
 }
 #endif
 
 namespace at {
 namespace native {
 std::tuple<torch::Tensor, torch::Tensor> inverse_rope_tail_quant_int8(
-    const torch::Tensor& x, const torch::Tensor& freqs, const torch::Tensor& positions) {
+    const torch::Tensor& x, const torch::Tensor& freqs, const torch::Tensor& positions,
+    bool group_major) {
   TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.is_contiguous(),
               "inverse_rope_tail_quant_int8 expects contiguous BF16 CUDA/HIP input");
   TORCH_CHECK((x.dim() == 3 && x.size(1) == 64 && x.size(2) == 512) ||
@@ -2236,6 +2295,7 @@ std::tuple<torch::Tensor, torch::Tensor> inverse_rope_tail_quant_int8(
       scales.data_ptr<float>(),
       static_cast<int>(rows),
       wide ? 1 : 0,
+      group_major,
       f_in.size(0),
       stream);
   TORCH_CHECK(rc == 0, "inverse_rope_tail_quant_int8 launch failed with HIP status ", rc);
