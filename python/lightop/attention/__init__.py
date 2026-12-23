@@ -7,6 +7,12 @@
 # on it because an installed extension may predate the current ABI.
 PAGED_MQA_LOGITS_FP4_ABI = 3
 
+# dsv41_select_candidate_blocks has its own native contract change (the
+# output_mask argument) and is therefore not covered by the marker above.
+# Feature-detect it with dsv41_select_candidate_blocks.supports_mask_free;
+# the default return_mask=True path still works against a build that predates
+# the switch, only return_mask=False requires the rebuilt extension.
+
 from ..minimax31_decode_lt import minimax31_project_qkv
 from ..minimax_qk_norm_rope import (
     minimax_qk_norm_rope,
