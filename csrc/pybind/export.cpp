@@ -3,6 +3,7 @@
 
 #include <torch/extension.h>
 #include "../include/fuse_mhc.h"
+#include "../include/mhc_stage2_dual.h"
 
 namespace at::native {
 torch::Tensor minimax_cp_fp8_pack(torch::Tensor,torch::Tensor,torch::Tensor,double,double,bool,bool);
@@ -15,11 +16,27 @@ std::vector<torch::Tensor> minimax_qk_norm_rope(torch::Tensor,torch::Tensor,torc
 
 #if (defined(LIGHTOP_MHC_REPEAT_CP_ONLY) + defined(LIGHTOP_CP_OUTPUT_ONLY) + \
      defined(LIGHTOP_TOPK_WORKSPACE_ONLY) + defined(LIGHTOP_SPARSE_MQA_ONLY) + \
-     defined(LIGHTOP_PREFILL_FUSION_ONLY) + defined(LIGHTOP_FP8_GEMM_ONLY)) > 1
+     defined(LIGHTOP_PREFILL_FUSION_ONLY) + defined(LIGHTOP_FP8_GEMM_ONLY) + \
+     defined(LIGHTOP_MHC_STAGE2_DUAL_ONLY)) > 1
 #error "Select only one focused LightOp extension"
 #endif
 
-#if defined(LIGHTOP_FP8_GEMM_ONLY)
+#if defined(LIGHTOP_MHC_STAGE2_DUAL_ONLY)
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
+  module.def("mhc_stage2_dual", &lightop::mhc::mhc_stage2_dual,
+             "gfx938 Dual-CTA mHC Stage-2 parallel reduce, DPP4 Sinkhorn, and exact RMSNorm/INT8",
+             py::arg("part_mix"), py::arg("part_sq"), py::arg("scale"),
+             py::arg("base"), py::arg("layer_in") = py::none(),
+             py::arg("norm_w") = py::none(), py::arg("rms_eps") = 1e-20,
+             py::arg("hc_eps") = 1e-6, py::arg("post_mult") = 2.0,
+             py::arg("norm_eps") = 1e-6, py::arg("iters") = 20,
+             py::arg("emit_int8") = false);
+  module.def("supports_mhc_stage2_dual", &lightop::mhc::supports_mhc_stage2_dual,
+             "Check whether device supports mhc_stage2_dual (gfx938)",
+             py::arg("device_index") = -1);
+}
+
+#elif defined(LIGHTOP_FP8_GEMM_ONLY)
 #include "../lmslimquant_native/hipblaslt/blaslt_w8a8_gemm_v2.hpp"
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
@@ -2486,6 +2503,17 @@ m.def("main_kv_loc_to_compact", &at::native::main_kv_loc_to_compact, py::arg("lo
         "Fused 4-stream BF16 mHC combine and RMSNorm(4096)",
         py::arg("x_flat"), py::arg("pre"), py::arg("weight"),
         py::arg("rmsnorm_eps") = 1e-6);
+ m.def("mhc_stage2_dual", &lightop::mhc::mhc_stage2_dual,
+       "gfx938 Dual-CTA mHC Stage-2 parallel reduce, DPP4 Sinkhorn, and exact RMSNorm/INT8",
+       py::arg("part_mix"), py::arg("part_sq"), py::arg("scale"),
+       py::arg("base"), py::arg("layer_in") = py::none(),
+       py::arg("norm_w") = py::none(), py::arg("rms_eps") = 1e-20,
+       py::arg("hc_eps") = 1e-6, py::arg("post_mult") = 2.0,
+       py::arg("norm_eps") = 1e-6, py::arg("iters") = 20,
+       py::arg("emit_int8") = false);
+ m.def("supports_mhc_stage2_dual", &lightop::mhc::supports_mhc_stage2_dual,
+       "Check whether device supports mhc_stage2_dual (gfx938)",
+       py::arg("device_index") = -1);
  m.def("supports_mhc_repeat_cp_sglang", &at::native::supports_mhc_repeat_cp_sglang,
        "Metadata-only SGLang mHC repeat+CP preflight",
        py::arg("hidden_states"), py::arg("hc_mult"), py::arg("cp_size"), py::arg("cp_rank"));

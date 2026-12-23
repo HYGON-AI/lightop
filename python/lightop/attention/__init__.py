@@ -21,7 +21,8 @@ from ..dsv4_prefill import (
 )
 from .fused_infer_attention import fused_infer_attention
 from .mhc import (fuse_mhc, mhc_combine_rmsnorm, mhc_repeat_cp_sglang,
-                  prepare_fuse_mhc_weight, supports_mhc_repeat_cp_sglang)
+                  mhc_stage2_dual, prepare_fuse_mhc_weight,
+                  supports_mhc_repeat_cp_sglang, supports_mhc_stage2_dual)
 from .mqa import (
     dsv41_gather_index_k_int8,
     dsv41_indexer_rope_int8,
@@ -143,7 +144,9 @@ __all__ = [
     "gammarms_rotary_embedding_fuse_with_kv_store_fake",
     "fuse_mhc",
     "mhc_combine_rmsnorm",
+    "mhc_stage2_dual",
     "prepare_fuse_mhc_weight",
+    "supports_mhc_stage2_dual",
     "inverse_rope_tail_quant_int8",
     "INVERSE_ROPE_TAIL_QUANT_LAYOUT_ABI",
     "mhc_repeat_cp_sglang",
