@@ -74,7 +74,7 @@ from .gemmopt import gemm_awq_w4a16_marlin, gemm_awq_w4a16_marlin_dequant, awq_g
 from .moe_fused_gate import moe_fused_gate, moe_fused_gate_sqrtsoftplus, moe_fused_gate_sqrtsoftplus_v41_hcu
 from .moe_fuse_gate_per_gourp_topk import moe_fuse_gate_per_gourp_topk
 from .fuse_silu_mul_quant import fuse_silu_mul_quant, fuse_silu_mul_quant_ep, fuse_silu_and_mul, fuse_silu_mul_fp8_quant, fuse_silu_mul_fp8_quant_ep, moe_swiglu_dynamic_quant, relu2,fuse_silu_mul_per_token_quant,fuse_silu_and_mul_ep
-from .fuse_situ_mul_quant import fuse_situ_mul_quant_contiguous, fuse_situ_mul_quant_ep
+from .fuse_situ_mul_quant import fuse_situ_mul_fp8_quant, fuse_situ_mul_fp8_quant_ep, fuse_situ_mul_quant_contiguous, fuse_situ_mul_quant_ep
 from .fuse_silu_mul_quant import (
     fuse_silu_mul_clamp_quant,
     fuse_silu_mul_clamp_quant_ep,
@@ -124,6 +124,7 @@ else:
     __version__ = version
     __hcu_version__ = hcu_version
 
+from .mhc_gfx938 import hc_boundary_partial_wave4_out, rmsnorm_int8_sinkhorn_out
 from .hc_mix_stats import hc_mix_stats, hc_mix_stats_sinkhorn_bf16x3, hc_mix_stats_sinkhorn_deepgemm, split_bf16_hc_weight, split_tf32_hc_weight
 
 from .swiglu_oai_fp8_quant_contiguous import swiglu_oai_fp8_quant_contiguous

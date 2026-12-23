@@ -16,9 +16,6 @@
 namespace lightop::communication {
 namespace {
 
-using moe_ipc::kExperts;
-using moe_ipc::kHidden;
-using moe_ipc::kLocalExperts;
 using moe_ipc::kRanks;
 using moe_ipc::kTopK;
 using moe_ipc::kWave;
@@ -225,6 +222,7 @@ __global__ void moe_int8_combine_send_per_token_kernel(const int64_t* peers, con
                                             local_weight, topk);
 }
 
+template <typename Shape>
 __global__ void moe_int8_combine_publish_routes_kernel(Route* meta, const int64_t* ids,
                                                        const float* weights, int tokens,
                                                        int capacity) {
@@ -232,17 +230,17 @@ __global__ void moe_int8_combine_publish_routes_kernel(Route* meta, const int64_
     if (!i) meta[capacity * kTopK] = {tokens, 0.f};
     if (i < tokens * kTopK) {
         const int64_t id = ids[i];
-        meta[i] = {id >= 0 && id < kExperts ? static_cast<int>(id) : -1, weights[i]};
+        meta[i] = {id >= 0 && id < Shape::experts ? static_cast<int>(id) : -1, weights[i]};
     }
 }
 
 // Each physical expert has a source-ordered list of (offset, count) pairs.
 // Only the matching origin's segment is searched. A zero weight is a valid route.
-template <int Lanes>
+template <int Lanes, typename Shape>
 __device__ __forceinline__ int find_row(const int32_t* source, const int64_t* ranges, int capacity,
                                         int rank, int origin, int token, int physical, int lane) {
-    const unsigned expert = static_cast<unsigned>(physical) - rank * kLocalExperts;
-    if (expert >= kLocalExperts) return -1;
+    const unsigned expert = static_cast<unsigned>(physical) - rank * Shape::local_experts;
+    if (expert >= Shape::local_experts) return -1;
     const uint64_t segment = ranges[expert * kRanks + origin];
     const uint32_t count = static_cast<uint32_t>(segment);
     const uint32_t begin = segment >> 32;
@@ -256,7 +254,7 @@ __device__ __forceinline__ int find_row(const int32_t* source, const int64_t* ra
     return -1;
 }
 
-template <bool aligned, bool parallel>
+template <bool aligned, bool parallel, typename Shape>
 __global__ void moe_int8_combine_send_compact_kernel(const int64_t* metadata, const int64_t* peers,
                                                      const uint16_t* down, const int32_t* source,
                                                      const int64_t* ranges, int cap, int rank) {
@@ -273,7 +271,7 @@ __global__ void moe_int8_combine_send_compact_kernel(const int64_t* metadata, co
             if (tid < kWave) {
                 const int s = lane / 8, sub = lane % 8;
                 const auto route = routes[token * kTopK + (s < kTopK ? s : 0)];
-                int row = s < kTopK ? find_row<8>(source, ranges, cap, rank, origin, token,
+                int row = s < kTopK ? find_row<8, Shape>(source, ranges, cap, rank, origin, token,
                                                   route.expert, sub)
                                     : -1;
 #pragma unroll
@@ -285,14 +283,14 @@ __global__ void moe_int8_combine_send_compact_kernel(const int64_t* metadata, co
             }
         } else if (tid < kTopK) {
             const auto route = routes[token * kTopK + tid];
-            matched[tid] = find_row<1>(source, ranges, cap, rank, origin, token, route.expert, 0);
+            matched[tid] = find_row<1, Shape>(source, ranges, cap, rank, origin, token, route.expert, 0);
             weights[tid] = route.weight;
         }
         __syncthreads();
         const int local_row = lane < kTopK ? matched[lane] : -1;
         const float local_weight = lane < kTopK ? weights[lane] : 0.0f;
         if (__ballot(local_row >= 0) != 0) {
-            send_quantized_row<aligned, kHidden>(peers, down, cap, rank, origin, token, local_row,
+            send_quantized_row<aligned, Shape::hidden>(peers, down, cap, rank, origin, token, local_row,
                                                  local_weight, kTopK);
         }
         if (token + gridDim.y < rows) __syncthreads();
@@ -483,11 +481,11 @@ void moe_int8_combine_receive(int64_t local_address, const at::Tensor& ids,
                 "Invalid INT8 combine receive buffers");
     const auto tokens = output.size(0);
     const auto hidden = output.size(1);
-    // Compact EP8 sends one scale per 4096-element row. The generic sender
+    // Compact EP8 sends one scale per row. The generic sender
     // retains its original per-token width and its groupwise fallback.
     TORCH_CHECK(local_address > 0 && local_address % 4 == 0 && cap > 0 && cap <= 65535 &&
                     tokens <= cap && hidden > 0 && hidden % kGroup == 0 &&
-                    (!per_token || hidden == kRowHidden || hidden == kHidden) &&
+                    (!per_token || hidden == kRowHidden || hidden == moe_ipc::Exchange4096::hidden) &&
                     hidden <= std::numeric_limits<int>::max() && experts_per_rank > 0 &&
                     experts_per_rank <= std::numeric_limits<int>::max() && topk > 0 &&
                     topk <= kWave && ids.numel() >= tokens * topk && receive_block > 0 &&
@@ -532,13 +530,14 @@ void moe_int8_combine_receive(int64_t local_address, const at::Tensor& ids,
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-void moe_int8_combine_compact(const at::Tensor& peer_meta, const at::Tensor& peer_data,
-                              const at::Tensor& peer_epoch, int64_t meta, int64_t data,
-                              int64_t epoch, const at::Tensor& down, const at::Tensor& src,
-                              const at::Tensor& ranges, const at::Tensor& ids,
-                              const at::Tensor& weights, const at::Tensor& out, int64_t rank,
-                              int64_t capacity, int64_t meta_bytes, int64_t data_bytes,
-                              int64_t epoch_bytes, bool published) {
+template <typename Shape>
+static void moe_int8_combine_compact_impl(const at::Tensor& peer_meta, const at::Tensor& peer_data,
+                                          const at::Tensor& peer_epoch, int64_t meta, int64_t data,
+                                          int64_t epoch, const at::Tensor& down, const at::Tensor& src,
+                                          const at::Tensor& ranges, const at::Tensor& ids,
+                                          const at::Tensor& weights, const at::Tensor& out, int64_t rank,
+                                          int64_t capacity, int64_t meta_bytes, int64_t data_bytes,
+                                          int64_t epoch_bytes, bool published) {
     using namespace moe_ipc;
     TORCH_CHECK(rank >= 0 && rank < kRanks && capacity > 0 && capacity <= kCapacity &&
                     down.is_cuda() && ids.dim() == 2 && ids.size(0) <= capacity,
@@ -548,13 +547,13 @@ void moe_int8_combine_compact(const at::Tensor& peer_meta, const at::Tensor& pee
     check_tensor(peer_meta, device, at::kLong, {kRanks}, "peer_meta");
     check_tensor(peer_data, device, at::kLong, {kRanks}, "peer_data");
     check_tensor(peer_epoch, device, at::kLong, {kRanks}, "peer_epoch");
-    check_tensor(down, device, at::kBFloat16, {kExperts * capacity, kHidden}, "down");
-    check_tensor(src, device, at::kInt, {kLocalExperts, kRanks * capacity}, "src");
-    check_tensor(ranges, device, at::kLong, {kLocalExperts, kRanks}, "ranges");
+    check_tensor(down, device, at::kBFloat16, {Shape::experts * capacity, Shape::hidden}, "down");
+    check_tensor(src, device, at::kInt, {Shape::local_experts, kRanks * capacity}, "src");
+    check_tensor(ranges, device, at::kLong, {Shape::local_experts, kRanks}, "ranges");
     check_tensor(ids, device, at::kLong, {tokens, kTopK}, "ids");
     check_tensor(weights, device, at::kFloat, {tokens, kTopK}, "weights");
-    check_tensor(out, device, at::kBFloat16, {tokens, kHidden}, "out");
-    const auto required = kRanks * capacity * (kHidden + static_cast<int64_t>(sizeof(float)));
+    check_tensor(out, device, at::kBFloat16, {tokens, Shape::hidden}, "out");
+    const auto required = kRanks * capacity * (Shape::hidden + static_cast<int64_t>(sizeof(float)));
     check_disjoint({peer_meta, peer_data, peer_epoch, down, src, ranges, ids, weights, out,
                     Region::metadata(meta, meta_bytes, capacity),
                     Region(data, data_bytes, required, alignof(uint32_t)),
@@ -566,7 +565,7 @@ void moe_int8_combine_compact(const at::Tensor& peer_meta, const at::Tensor& pee
     // routes and ordered the preceding receive before reuse of the INT8 buffer.
     if (!published) {
         const auto blocks = tokens ? (tokens * kTopK + 127) / 128 : 1;
-        moe_int8_combine_publish_routes_kernel<<<blocks, 128, 0, stream>>>(
+        moe_int8_combine_publish_routes_kernel<Shape><<<blocks, 128, 0, stream>>>(
             reinterpret_cast<Route*>(meta), ids.data_ptr<int64_t>(), weights.data_ptr<float>(),
             tokens, capacity);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -580,21 +579,36 @@ void moe_int8_combine_compact(const at::Tensor& peer_meta, const at::Tensor& pee
     const auto* layout = ranges.data_ptr<int64_t>();
     const dim3 grid(kRanks, tokens ? tokens : 1);
     if (!aligned_bf16(values)) {
-        moe_int8_combine_send_compact_kernel<false, false><<<grid, kRowThreads, 0, stream>>>(
+        moe_int8_combine_send_compact_kernel<false, false, Shape><<<grid, kRowThreads, 0, stream>>>(
             metadata, peers, values, source, layout, capacity, rank);
     } else if (tokens >= 13 && tokens != 70) {
-        moe_int8_combine_send_compact_kernel<true, true><<<grid, kRowThreads, 0, stream>>>(
+        moe_int8_combine_send_compact_kernel<true, true, Shape><<<grid, kRowThreads, 0, stream>>>(
             metadata, peers, values, source, layout, capacity, rank);
     } else {
-        moe_int8_combine_send_compact_kernel<true, false><<<grid, kRowThreads, 0, stream>>>(
+        moe_int8_combine_send_compact_kernel<true, false, Shape><<<grid, kRowThreads, 0, stream>>>(
             metadata, peers, values, source, layout, capacity, rank);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     // Never elide this barrier. All peers must finish reading route metadata
     // and writing their rank partials before any rank consumes its contributions.
     ipc_barrier(peer_epoch, epoch, rank);
-    moe_int8_combine_receive(data, ids, out, std::nullopt, 1.0, capacity, kLocalExperts, kTopK,
+    moe_int8_combine_receive(data, ids, out, std::nullopt, 1.0, capacity, Shape::local_experts, kTopK,
                              1024, true);
+}
+
+void moe_int8_combine_compact(const at::Tensor& peer_meta, const at::Tensor& peer_data,
+                              const at::Tensor& peer_epoch, int64_t meta, int64_t data,
+                              int64_t epoch, const at::Tensor& down, const at::Tensor& src,
+                              const at::Tensor& ranges, const at::Tensor& ids,
+                              const at::Tensor& weights, const at::Tensor& out, int64_t rank,
+                              int64_t capacity, int64_t meta_bytes, int64_t data_bytes,
+                              int64_t epoch_bytes, bool published) {
+    TORCH_CHECK(down.dim() == 2, "Expected a matrix of expert exchange rows");
+    moe_ipc::with_exchange_shape(down.size(1), [&](auto shape) {
+        moe_int8_combine_compact_impl<decltype(shape)>(
+            peer_meta, peer_data, peer_epoch, meta, data, epoch, down, src, ranges, ids,
+            weights, out, rank, capacity, meta_bytes, data_bytes, epoch_bytes, published);
+    });
 }
 
 }  // namespace lightop::communication

@@ -32,6 +32,12 @@ torch::Tensor mqa_logits_topk_sampled_int8(
     const torch::optional<torch::Tensor> &stats, bool parallel_histogram,
     int64_t fallback_workspace_rows, bool reuse_full_window, bool sort_topk,
     int64_t min_sample_k, bool direct_candidate_emit);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+sampled_mqa_logits_top512_int8(
+    const torch::Tensor &q, const torch::Tensor &k, const torch::Tensor &weights,
+    const torch::Tensor &kv_scale, const torch::Tensor &ends,
+    int64_t target, int64_t capacity = 0);
 } // namespace lightop::mqa_int8
 
 namespace lightop::mqa_bf16 {

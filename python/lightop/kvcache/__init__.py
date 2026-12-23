@@ -73,10 +73,13 @@ for _name in (
 # Native extensions predating these optional paged-cache operators still import.
 if callable(getattr(_op, "dequantize_paged_kv_dedup_out", None)):
     from .dequantize_k_cache_paged import (
+        DEQUANTIZE_PAGED_KV_DEDUP_VARIANT_ABI as DEQUANTIZE_PAGED_KV_DEDUP_VARIANT_ABI,
         dequantize_paged_kv_dedup_out as dequantize_paged_kv_dedup_out,
     )
 
-    __all__.append("dequantize_paged_kv_dedup_out")
+    __all__.extend(
+        ("DEQUANTIZE_PAGED_KV_DEDUP_VARIANT_ABI", "dequantize_paged_kv_dedup_out")
+    )
 
 for _name in (
     "compact_page_writes",

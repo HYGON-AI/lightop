@@ -185,5 +185,28 @@ class IpcPeerBuffer:
     gather = all_gather
 
 
+def ipc_pull_rank_major(
+    output: torch.Tensor,
+    input: torch.Tensor,
+    local_slot_address: int,
+    peers: torch.Tensor,
+    signal_address: int,
+    rank: int,
+    slot_offset: int,
+    blocks_per_peer: int = 8,
+) -> None:
+    """Stage local payload, barrier on generation signal, and pull 8 ranks in rank-major layout."""
+    op.ipc_pull_rank_major(
+        output,
+        input,
+        local_slot_address,
+        peers,
+        signal_address,
+        rank,
+        slot_offset,
+        blocks_per_peer,
+    )
+
+
 class _HipIpcHandle(ctypes.Structure):
     _fields_ = [("opaque", ctypes.c_char * 64)]

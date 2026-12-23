@@ -164,7 +164,7 @@ __device__ __forceinline__ void expand(const uint8_t* pages, uint4* out, unsigne
             payload[j] = reinterpret_cast<const uint4*>(data + 448)[lane * chunks + j - 56];
     }
 #pragma unroll
-    for (int j = 0; j < chunks; ++j) out[dst * 64 + lane * chunks + j] = payload[j];
+    for (int j = 0; j < chunks; ++j) out[static_cast<size_t>(dst) * 64u + lane * chunks + j] = payload[j];
 }
 
 template <bool Packed, bool Direct = false>
@@ -181,10 +181,102 @@ __global__ void dequantize_paged_kv_dedup_remap_kernel(const uint8_t* pages, con
     if (owner == static_cast<int>(i)) expand<Packed, Direct>(pages, out, slot, i, lane);
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+__global__ __launch_bounds__(256) void dequantize_paged_kv_dedup_mark_vec4_reset_kernel(
+    const int* __restrict__ ids, int* __restrict__ table, unsigned* __restrict__ unique_cnt,
+    unsigned count, unsigned capacity) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        *unique_cnt = 0u;
+    }
+    const unsigned base = (blockIdx.x * blockDim.x + threadIdx.x) * 4u;
+    if (base + 3u < count) {
+        const int4 v = *reinterpret_cast<const int4*>(ids + base);
+        if (static_cast<unsigned>(v.x) < capacity) atomicExch(table + v.x, static_cast<int>(base + 0u));
+        if (static_cast<unsigned>(v.y) < capacity) atomicExch(table + v.y, static_cast<int>(base + 1u));
+        if (static_cast<unsigned>(v.z) < capacity) atomicExch(table + v.z, static_cast<int>(base + 2u));
+        if (static_cast<unsigned>(v.w) < capacity) atomicExch(table + v.w, static_cast<int>(base + 3u));
+    } else {
+        for (unsigned i = base; i < count; ++i) {
+            const unsigned slot = static_cast<unsigned>(ids[i]);
+            if (slot < capacity) atomicExch(table + slot, static_cast<int>(i));
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void dequantize_paged_kv_dedup_mark_col_dedup_reset_kernel(
+    const int* __restrict__ ids, int* __restrict__ table, unsigned* __restrict__ unique_cnt,
+    unsigned rows, unsigned width, unsigned capacity) {
+    if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
+        *unique_cnt = 0u;
+    }
+    const unsigned col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= width) return;
+    const unsigned r_begin = blockIdx.y * 10u;
+    const unsigned r_end = (r_begin + 10u < rows) ? (r_begin + 10u) : rows;
+
+    unsigned prev0 = 0xffffffffu, prev1 = 0xffffffffu;
+    for (unsigned r = r_begin; r < r_end; ++r) {
+        const unsigned idx = r * width + col;
+        const unsigned slot = static_cast<unsigned>(ids[idx]);
+        if (slot < capacity && slot != prev0 && slot != prev1) {
+            atomicExch(table + slot, static_cast<int>(idx));
+            prev1 = prev0;
+            prev0 = slot;
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void dequantize_paged_kv_dedup_remap_ballot_kernel(
+    const int* __restrict__ ids, const int* __restrict__ table, int* __restrict__ compact,
+    unsigned* __restrict__ unique_cnt, uint2* __restrict__ unique_pairs, unsigned count,
+    unsigned capacity) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned slot = 0u;
+    bool is_owner = false;
+    if (i < count) {
+        const int raw_id = ids[i];
+        slot = static_cast<unsigned>(raw_id);
+        const int owner = (raw_id >= 0 && slot < capacity) ? table[slot] : -1;
+        compact[i] = owner;
+        is_owner = (owner == static_cast<int>(i));
+    }
+    const uint64_t mask = __ballot(is_owner);
+    if (mask == 0ULL) return;
+
+    const unsigned lane64 = threadIdx.x & 63u;
+    const unsigned first_lane = __ffsll(static_cast<long long>(mask)) - 1u;
+    unsigned wave_base = 0u;
+    if (lane64 == first_lane) {
+        wave_base = atomicAdd(unique_cnt, static_cast<unsigned>(__popcll(mask)));
+    }
+    wave_base = __shfl(wave_base, first_lane, 64);
+    if (is_owner) {
+        const uint64_t lower = (lane64 == 0u) ? 0ULL : ((1ULL << lane64) - 1ULL);
+        const unsigned pos = wave_base + static_cast<unsigned>(__popcll(mask & lower));
+        unique_pairs[pos] = make_uint2(slot, i);
+    }
+}
+
+template <bool Packed, bool Direct>
+__global__ __launch_bounds__(256) void dequantize_paged_kv_dedup_expand_unique_kernel(
+    const uint8_t* __restrict__ pages, const unsigned* __restrict__ unique_cnt_ptr,
+    const uint2* __restrict__ unique_pairs, uint4* __restrict__ out) {
+    const unsigned total = *unique_cnt_ptr;
+    const unsigned subwarp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const unsigned num_subwarps = (gridDim.x * blockDim.x) >> 5;
+    const unsigned lane32 = threadIdx.x & 31u;
+
+    for (unsigned u = subwarp; u < total; u += num_subwarps) {
+        const uint2 pair = unique_pairs[u];
+        expand<Packed, Direct>(pages, out, pair.x, pair.y, lane32);
+    }
+}
+#endif
+
 }  // namespace
 
 void dequantize_paged_kv_dedup_out(const Tensor& pages, const Tensor& indices, const Tensor& owners,
-                                   const Tensor& out, const Tensor& compact) {
+                                   const Tensor& out, const Tensor& compact, int64_t variant) {
     TORCH_CHECK(pages.is_cuda() && pages.scalar_type() == kByte && pages.dim() == 2 &&
                     pages.size(0) > 0 && pages.size(0) < (1LL << 23) && pages.size(1) == kPageBytes,
                 "expected uint8 pages of 149760 bytes");
@@ -215,6 +307,7 @@ void dequantize_paged_kv_dedup_out(const Tensor& pages, const Tensor& indices, c
         }
     }
 
+    TORCH_CHECK(variant >= 0 && variant <= 9, "expected variant in [0, 9]");
     const unsigned n = indices.numel();
     const int rows = static_cast<int>(indices.size(0));
     const bool direct = width == 640 && rows % 5 == 0;
@@ -225,6 +318,47 @@ void dequantize_paged_kv_dedup_out(const Tensor& pages, const Tensor& indices, c
     auto* dst = reinterpret_cast<uint4*>(out.data_ptr());
     auto* remapped = compact.data_ptr<int>();
     const auto* src = pages.data_ptr<uint8_t>();
+#if defined(__HIP_PLATFORM_AMD__)
+    if (variant > 0 && at::cuda::getDeviceProperties(pages.get_device())->warpSize == 64) {
+        auto scratch = at::empty({static_cast<int64_t>(2) * n + 4}, indices.options());
+        auto* unique_cnt = reinterpret_cast<unsigned*>(scratch.data_ptr<int>());
+        auto* unique_pairs = reinterpret_cast<uint2*>(unique_cnt + 2);
+        const bool packed_only = (!direct) && (width == 640) && (rows >= 40);
+        if ((variant & 1) == 0 && (reinterpret_cast<uintptr_t>(ids) & 15u) == 0) {
+            dequantize_paged_kv_dedup_mark_vec4_reset_kernel<<<(n + 1023u) / 1024u, 256, 0, stream>>>(
+                ids, table, unique_cnt, n, capacity);
+        } else {
+            const dim3 mgrid((static_cast<unsigned>(width) + 255u) / 256u,
+                             (static_cast<unsigned>(rows) + 9u) / 10u);
+            dequantize_paged_kv_dedup_mark_col_dedup_reset_kernel<<<mgrid, 256, 0, stream>>>(
+                ids, table, unique_cnt, static_cast<unsigned>(rows), static_cast<unsigned>(width),
+                capacity);
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        dequantize_paged_kv_dedup_remap_ballot_kernel<<<(n + 255u) / 256u, 256, 0, stream>>>(
+            ids, table, remapped, unique_cnt, unique_pairs, n, capacity);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        const int64_t v_base = variant & ~1LL;
+        unsigned egrid = 160u;
+        if (variant == 5) {
+            egrid = (width >= 2048) ? 480u : 160u;
+        } else {
+            egrid = (v_base == 4) ? 320u : (v_base == 6) ? 480u : (v_base == 8) ? 640u : (v_base >= 2) ? 160u : 80u;
+        }
+        if (direct) {
+            dequantize_paged_kv_dedup_expand_unique_kernel<true, true>
+                <<<egrid, 256, 0, stream>>>(src, unique_cnt, unique_pairs, dst);
+        } else if (packed_only) {
+            dequantize_paged_kv_dedup_expand_unique_kernel<true, false>
+                <<<egrid, 256, 0, stream>>>(src, unique_cnt, unique_pairs, dst);
+        } else {
+            dequantize_paged_kv_dedup_expand_unique_kernel<false, false>
+                <<<egrid, 256, 0, stream>>>(src, unique_cnt, unique_pairs, dst);
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return;
+    }
+#endif
     dequantize_paged_kv_dedup_mark_kernel<<<(n + block - 1) / block, block, 0, stream>>>(
         ids, table, n, capacity);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
