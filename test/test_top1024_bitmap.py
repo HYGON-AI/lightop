@@ -129,5 +129,62 @@ class TestTop1024Bitmap(unittest.TestCase):
             self.assertTrue(torch.equal(replayed.cpu(), ref.expand(6, -1)))
 
 
+def benchmark():
+    """Time graph replays of both kernels after running the correctness tests."""
+    import statistics
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(device)
+    print(f"{props.name}, {props.multi_processor_count} CU, FP8 E4M3FN, 24 rows")
+    torch.manual_seed(1423)
+    rows, steps = 24, 6
+    fp8 = torch.float8_e4m3fn
+    for n, width in ((131072, 131136), (262144, 262208), (524288, 526368)):
+        pages = (width + 31) // 32
+        total = rows // steps * pages
+        q = torch.randn(rows, 64, 128, device=device).to(fp8)
+        w = torch.randn(rows, 64, device=device) * 0.01
+        flat = torch.empty(total, 4224, device=device, dtype=torch.uint8)
+        for chunk in flat.split(4096):
+            keys = torch.randn(len(chunk), 4096, device=device).to(fp8)
+            chunk[:, :4096].copy_(keys.view(torch.uint8))
+        flat[:, 4096:].view(torch.float32).uniform_(0.4, 1.6)
+        cache = flat.view(total, 32, 1, 132)
+        table = torch.randperm(total, device=device, dtype=torch.int32).view(-1, pages)
+        lens = [n - (i % steps + 1) // 2 for i in range(rows)]
+        counts = torch.tensor(lens, dtype=torch.int32, device=device)
+        args = (q, cache, w, counts, table, width)
+        expected = csa_top1024(*args)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = csa_top1024(*args)
+        for _ in range(10):
+            graph.replay()
+        if expected is None or not torch.equal(expected, out):
+            raise AssertionError("eager and graph outputs differ")
+        events = [torch.cuda.Event(enable_timing=True) for _ in range(101)]
+        events[0].record()
+        for event in events[1:]:
+            graph.replay()
+            event.record()
+        events[-1].synchronize()
+        times = [a.elapsed_time(b) * 1000 for a, b in zip(events, events[1:])]
+        mean = statistics.mean(times)
+        # Logical KV traffic counts each key once per pair, including its scale.
+        kv = 132 * sum(max(lens[i:i + 2]) for i in range(0, rows, 2))
+        print(f"{n=} {width=} mean {mean:.2f} us p50 {statistics.median(times):.2f} us "
+              f"p90 {sorted(times)[89]:.2f} us logical KV {kv / mean / 1000:.1f} GB/s")
+
+
 if __name__ == "__main__":
-    unittest.main()
+    import sys
+
+    if "--bench" in sys.argv:
+        sys.argv.remove("--bench")
+        result = unittest.main(exit=False).result
+        if not result.wasSuccessful() or result.skipped:
+            raise SystemExit(1)
+        with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
+            benchmark()
+    else:
+        unittest.main()
