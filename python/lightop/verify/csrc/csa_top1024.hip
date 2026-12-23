@@ -74,6 +74,18 @@ __device__ __forceinline__ I4 transposed(uint8_t *lds) {
   return value;
 }
 
+// For FP8 MMAC results use -median(-inf, -0, -dot). On gfx938 the
+// median of two numbers and one NaN returns the larger number, -0 here.
+// The sign reversal yields +0 for a NaN, matching fmaxf(dot, 0.f).
+// Keep the MMAC dependency visible to the compiler and retain strict FMA.
+__device__ __forceinline__ float positive_dot(float v) {
+#if defined(__gfx938__)
+  return -__builtin_amdgcn_fmed3f(-__builtin_inff(), -0.f, -v);
+#else
+  return fmaxf(v, 0.f);
+#endif
+}
+
 struct Tile {
   I4 x[2];
 };
@@ -99,7 +111,8 @@ template <int Span>
 __global__ __launch_bounds__(256) void csa_pair_scores(Args a, unsigned *hist) {
   const int row = blockIdx.x * 2;
   const int start = blockIdx.y * Span;
-  const int upper = min(a.columns, max(a.lengths[row], a.lengths[row + 1]));
+  const int len[2] = {a.lengths[row], a.lengths[row + 1]};
+  const int upper = min(a.columns, max(len[0], len[1]));
   if (start >= upper)
     return;
   // The query barrier below also makes this initialization visible.
@@ -108,6 +121,18 @@ __global__ __launch_bounds__(256) void csa_pair_scores(Args a, unsigned *hist) {
   const int wave = threadIdx.x / 64, lane = threadIdx.x % 64;
   const int *table = a.table + (row / a.steps) * a.table_stride;
   extern __shared__ __align__(1024) uint8_t scratch[];
+  // Each wave handles two adjacent pages per 256-column strip. Gather
+  // their IDs once while staging Q, then broadcast from the owning lane.
+  constexpr int kParts = Span / 256;
+  static_assert(Span % 256 == 0 && 2 * kParts <= 64);
+  const int first = start + wave * 64;
+  const int page0 = first / 32;
+  const int idx = page0 + (lane / 2) * 8 + lane % 2;
+  const int page =
+      lane < 2 * kParts && idx < a.table_width && idx * 32 < upper
+          ? table[idx]
+          : -1;
+  const int cached = unsigned(page) < unsigned(a.pages) ? page : -1;
   Tile query[2][4];
   F4 gate[2][4];
 #pragma unroll
@@ -130,34 +155,55 @@ __global__ __launch_bounds__(256) void csa_pair_scores(Args a, unsigned *hist) {
   }
   WAIT("s_waitcnt lgkmcnt(0)");
   __syncthreads();
+  // Stream pages across 64-key groups. The last page of a group
+  // prefetches the first page of the next group for this same wave.
   auto local = scratch + wave * 4096;
-#pragma unroll 1
-  for (int part = 0; part < Span / 256; ++part) {
-    const int base = start + part * 256 + wave * 64;
+  auto issue = [&](int id) {
+    if (id < 0)
+      return 0.f;
+    auto kv = a.cache + id * a.page_stride;
+    matrix_copy(local, kv);
+    matrix_copy(local + 2048, kv + 2048);
+    return reinterpret_cast<const float *>(kv + 4096)[lane % 32];
+  };
+  auto page_id = [&](int t) {
+    return __builtin_amdgcn_readlane(cached, t);
+  };
+  int pending = page_id(0);
+  float carried = issue(pending);
+#pragma unroll 2
+  for (int part = 0; part < kParts; ++part) {
+    const int base = first + part * 256;
     if (base >= upper)
       break;
     float sums[2][4] = {};
     float scale = 0.f;
 #pragma unroll
     for (int p = 0; p < 2; ++p) {
-      const int page = base / 32 + p;
-      const int id = (page < a.table_width && page * 32 < upper)
-                         ? uniform(table[page])
-                         : -1;
-      if (id < 0 || id >= a.pages)
-        continue;
-      auto kv = a.cache + id * a.page_stride;
-      matrix_copy(local, kv);
-      matrix_copy(local + 2048, kv + 2048);
-      const float s = reinterpret_cast<const float *>(kv + 4096)[lane % 32];
+      const int id = pending;
       if (lane / 32 == p)
-        scale = s;
+        scale = carried;
+      const int next = 2 * part + p + 1;
+      pending = next < 2 * kParts ? page_id(next) : -1;
       WAIT("s_waitcnt vmcnt(0)");
+
+      Tile key[2];
+      if (id >= 0) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          auto src = local + j * 2048;
+          key[j] = Tile{{transposed(src), transposed(src + 1024)}};
+        }
+        WAIT("s_waitcnt lgkmcnt(0)");
+      }
+      // Both halves of this page are in registers. Reuse this wave's
+      // LDS slice for the next load while computing the current dots.
+      carried = issue(pending);
+      if (id < 0)
+        continue;
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
-        auto src = local + j * 2048;
-        Tile k = {{transposed(src), transposed(src + 1024)}};
-        WAIT("s_waitcnt lgkmcnt(0)");
+        const Tile &k = key[j];
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
           F4 acc = {};
@@ -167,7 +213,7 @@ __global__ __launch_bounds__(256) void csa_pair_scores(Args a, unsigned *hist) {
 #pragma unroll
             for (int i = 0; i < 4; ++i)
               acc[i] =
-                  __builtin_fmaf(fmaxf(dot[i], 0.f), gate[r][h][i], acc[i]);
+                  __builtin_fmaf(positive_dot(dot[i]), gate[r][h][i], acc[i]);
           }
           // Match the adjacent-head FP32 tree used by the reference scorers.
           // Reassociating the adds can change the last selected token.
@@ -192,9 +238,9 @@ __global__ __launch_bounds__(256) void csa_pair_scores(Args a, unsigned *hist) {
       const float other = __int_as_float(__builtin_amdgcn_ds_permute(
           (lane ^ 32) * 4, __float_as_int(pair[1 - hi])));
       if (col < a.columns) {
-        const bool valid = col < a.lengths[row + r];
-        const float score = valid ? (pair[hi] + other) * scale : -INFINITY;
-        a.scores[(row + r) * a.columns + col] = score;
+        const bool valid = col < len[r];
+        const float score = (pair[hi] + other) * scale;
+        a.scores[(row + r) * a.columns + col] = valid ? score : -INFINITY;
         if (valid)
           atomicAdd(bins + (csa_pair::bucket(score) - 384), 1u << (16 * r));
       }
