@@ -55,6 +55,36 @@ print(y.shape)  # torch.Size([4, 4096])
 
 更多调用方式见 [test/](test/)。
 
+### 跨层复用紧凑 KV 缓存
+
+在 HCU 上做 DeepSeek V4.1 Verify 时，如果相邻层共享压缩 KV 和 TopK 索引，只需刷新滑动窗口（SWA）。先在同一条流上执行一次 `reuse_group=6` 的完整 Gather，再原地更新同一对输出缓冲区。以下示例的两层使用相同的 SWA 索引。
+
+```python
+from lightop import kvcache
+
+gather = kvcache.dsv4_gather_upconvert_compact_k_cache_paged
+refresh = getattr(kvcache, "dsv4_refresh_compact_swa_k_cache_paged", None)
+args = (swa_indices, swa_lengths, extra_cache, extra_indices, extra_lengths,
+        out, compact_indices, extra_page_size)
+gather(first_swa_cache, *args, reuse_group=6)
+if refresh is None:  # 旧版扩展
+    gather(next_swa_cache, *args, reuse_group=6)
+else:
+    refresh(next_swa_cache, *args)
+```
+
+Q 必须是 6 的倍数。W 是两组索引宽度之和。所有张量须在同一设备上，输出不得与输入重叠。
+
+| 张量 | 类型和形状 | 约束 |
+| --- | --- | --- |
+| SWA 与额外缓存 | UINT8 `[pages, page_size, 1, 584]` | 页内连续，SWA 页大小为 256，额外页大小为 2、64、128 或 256 |
+| 两组索引 | INT32 `[Q, K]` | 连续，SWA 宽度至少为 5，额外宽度大于 0 |
+| 两组长度 | INT32 `[Q]` | 连续，值在对应的 `[0, K]` 内 |
+| `out` | BF16 `[Q, W, 1, 512]` | 连续，通过 `compact_indices` 读取有效行 |
+| `compact_indices` | INT32 `[Q, 1, W]` | 连续，索引指向 `out.view(-1, 512)` |
+
+调用者须保证额外缓存内容、额外索引、两组长度及布局都没有变化，期间没有其他操作改写输出。仅比较张量地址无法确认内容相同。无法保证时请重新完整 Gather。图回放时也应先执行完整 Gather，再刷新后续层。可参考[数值和图回放测试](test/ci_tests/test_dsv4_gather_upconvert_k_cache.py)。
+
 ## 测试
 
 安装好 LightOp 及 [CI 所列测试依赖](.github/workflows/pr-test.yml) 后，在仓库根目录执行：

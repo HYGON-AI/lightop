@@ -737,6 +737,76 @@ def test_compact_query_reuse_matches_independent_gather(group, extra_page):
         assert (ids[row, 0, n + m:] == 0).all()
 
 
+@pytest.mark.parametrize("page", [2, 64, 128, 256])
+def test_compact_swa_refresh_matches_full_gather_on_replay(page):
+    from lightop.kvcache import (
+        dsv4_gather_upconvert_compact_k_cache_paged as gather,
+        dsv4_refresh_compact_swa_k_cache_paged as refresh,
+    )
+
+    def packed(size, seed):
+        cache = _make_cache(1, size, seed)
+        return cache[:, : size * 584].view(1, size, 1, 584)
+
+    q, ak, bk = 48, 128, 512
+    first, second, extra = packed(256, 39), packed(256, 40), packed(page, 41)
+    rows = torch.arange(q, device="cuda", dtype=torch.int32)
+    ai = torch.arange(ak, device="cuda", dtype=torch.int32) + rows[:, None] % 6
+    bi = torch.arange(bk, device="cuda", dtype=torch.int32).repeat(q, 1) % page
+    ai[-1, 0], bi[-1, 1] = -1, page
+    al, bl = torch.full_like(rows, ak), torch.full_like(rows, bk)
+    out = torch.empty((q, ak + bk, 1, 512), device="cuda", dtype=torch.bfloat16)
+    ids = torch.empty((q, 1, ak + bk), device="cuda", dtype=torch.int32)
+    full, full_ids = torch.empty_like(out), torch.empty_like(ids)
+
+    def run():
+        gather(first, ai, al, extra, bi, bl, out, ids, page, reuse_group=6)
+        refresh(second, ai, al, extra, bi, bl, out, ids, page)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        run()
+    for short in (False, True):
+        if short:
+            # The full gather must repopulate the new extra interval on replay.
+            al.sub_(rows % 6)
+            al[0] = 0
+            bl.sub_(rows)
+            bi.copy_(bi.roll(3, dims=1))
+        graph.replay()
+        gather(second, ai, al, extra, bi, bl, full, full_ids, page, reuse_group=6)
+        assert torch.equal(ids, full_ids)
+        visible = torch.arange(ak + bk, device="cuda") < (al + bl)[:, None]
+        loc = ids[:, 0][visible].long()
+        assert torch.equal(out.view(-1, 512)[loc], full.view(-1, 512)[loc])
+
+
+@pytest.mark.parametrize(
+    "q,ak,bk,error",
+    [
+        (6, 5, 0, "populated extra region"),
+        (5, 5, 1, "complete groups"),
+        (6, 4, 1, "at least five SWA columns"),
+    ],
+)
+def test_compact_swa_refresh_rejects_invalid_layout(q, ak, bk, error):
+    from lightop.kvcache import dsv4_refresh_compact_swa_k_cache_paged as refresh
+
+    cache = torch.zeros((1, 256, 1, 584), device="cuda", dtype=torch.uint8)
+    ai = torch.zeros((q, ak), device="cuda", dtype=torch.int32)
+    bi = torch.zeros((q, bk), device="cuda", dtype=torch.int32)
+    lengths = torch.zeros(q, device="cuda", dtype=torch.int32)
+    out = torch.empty((q, ak + bk, 1, 512), device="cuda", dtype=torch.bfloat16)
+    ids = torch.empty((q, 1, ak + bk), device="cuda", dtype=torch.int32)
+    with pytest.raises(RuntimeError, match=error):
+        refresh(cache, ai, lengths, cache, bi, lengths, out, ids, 256)
+
+
 def test_query_reuse_rejects_too_few_swa_columns():
     from lightop.kvcache import dsv4_gather_upconvert_compact_k_cache_paged
 

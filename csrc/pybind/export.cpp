@@ -1045,6 +1045,9 @@ void dsv4_gather_upconvert_combined_k_cache_paged(
 void dsv4_gather_upconvert_query_reuse_k_cache_paged(
     const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&,
     const Tensor&, const Tensor&, const Tensor&, int64_t, int64_t);
+void dsv4_refresh_compact_swa_k_cache_paged(
+    const Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&,
+    const Tensor&, const Tensor&, const Tensor&, int64_t);
 void dsv4_gather_upconvert_k_cache_paged(
     torch::Tensor const& cache,
     torch::Tensor const& indices,
@@ -2405,6 +2408,11 @@ m.def(
        &at::native::dsv4_gather_upconvert_combined_k_cache_paged);
  m.def("dsv4_gather_upconvert_query_reuse_k_cache_paged",
        &at::native::dsv4_gather_upconvert_query_reuse_k_cache_paged);
+ m.def("dsv4_refresh_compact_swa_k_cache_paged",
+       &at::native::dsv4_refresh_compact_swa_k_cache_paged,
+       "Refresh only SWA rows in the outputs of a group-6 compact gather. "
+       "The extra cache, extra indices and both lengths must be unchanged "
+       "since the full gather on the same stream.");
  m.def(
      "dsv4_gather_upconvert_k_cache_paged",
      &at::native::dsv4_gather_upconvert_k_cache_paged,
