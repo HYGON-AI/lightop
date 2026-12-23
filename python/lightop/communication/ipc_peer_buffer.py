@@ -39,6 +39,11 @@ class IpcPeerBuffer:
                 "HIP IPC requires 2, 4, or 8 ranks and a positive word-aligned capacity"
             )
         self.size = size
+        device = torch.device(device)
+        if device.type != "cuda":
+            raise ValueError("HIP IPC requires an HCU device")
+        if device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
         self.device = device
         self.double_buffer = double_buffer and peer_sync
         self._slot = 0
@@ -48,17 +53,18 @@ class IpcPeerBuffer:
             raise ValueError("HIP IPC requires a process group on one host")
 
         self.hip = ctypes.CDLL("libamdhip64.so")
-        self.storage, self.peers = self._allocate(
-            size * (2 if self.double_buffer else 1),
-            fine_grained=(peer_sync or data_fine_grained),
-        )
-        self.local = self.peers[self.rank : self.rank + 1]
-        self.fence = torch.zeros(1, dtype=torch.int32, device=device)
         self.flags = None
-        if peer_sync and native_sync:
-            self.flag_storage, self.flags = self._allocate(128, fine_grained=True)
-        self.completed = torch.cuda.Event()
-        self.completed.record(torch.cuda.current_stream(self.device))
+        with torch.cuda.device(self.device):
+            self.storage, self.peers = self._allocate(
+                size * (2 if self.double_buffer else 1),
+                fine_grained=(peer_sync or data_fine_grained),
+            )
+            self.local = self.peers[self.rank : self.rank + 1]
+            self.fence = torch.zeros(1, dtype=torch.int32, device=self.device)
+            if peer_sync and native_sync:
+                self.flag_storage, self.flags = self._allocate(128, fine_grained=True)
+            self.completed = torch.cuda.Event()
+            self.completed.record(torch.cuda.current_stream(self.device))
 
     def _allocate(self, size, *, fine_grained=False):
         storage = ctypes.c_void_p()
