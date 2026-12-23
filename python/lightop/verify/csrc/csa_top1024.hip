@@ -594,8 +594,25 @@ __device__ __forceinline__ bool try_pivot(Scratch<Words> &sm, const float *row,
 // Padding is excluded from all votes and candidate stores.
 template <class Visit>
 __device__ __forceinline__ void visit_keys(const float *row, int n, Visit visit) {
-#pragma unroll 4
-  for (int j = 4 * threadIdx.x; j < n; j += 4 * kBins) {
+  // Issue independent vector reads before the divergent LDS updates.
+  // Only the last group needs per-column bounds checks.
+  constexpr int batch = 4;
+  constexpr int step = 4 * kBins;
+  const int full = n / (step * batch) * (step * batch);
+  for (int j = 4 * threadIdx.x; j < full; j += step * batch) {
+    F4 v[batch];
+#pragma unroll
+    for (int k = 0; k < batch; ++k)
+      v[k] = *reinterpret_cast<const F4 *>(row + j + k * step);
+#pragma unroll
+    for (int k = 0; k < batch; ++k) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        visit(key(v[k][i]), unsigned(j + k * step + i));
+    }
+  }
+#pragma unroll 1
+  for (int j = full + 4 * threadIdx.x; j < n; j += step) {
     const F4 v = *reinterpret_cast<const F4 *>(row + j);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -708,12 +725,29 @@ __global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
           mark(p.ordered == lo ? sm.equal : sm.greater, offset);
       }
     } else {
-#pragma unroll 4
-      for (unsigned i = t; i < span; i += kBins) {
-        const bool valid = base + i < unsigned(n);
-        const unsigned v = valid ? key(row[base + i]) : 0;
-        store_masks(sm, i, __ballot(valid && v > lo), __ballot(valid && v == lo));
+      // The threshold can have more ties than fit in LDS. Keep consecutive
+      // lanes in column order for the low-index tie break across windows.
+      constexpr unsigned batch = 4;
+      const unsigned live = min(unsigned(span), unsigned(n - base));
+      const unsigned full = live / (batch * kBins) * (batch * kBins);
+      for (unsigned i = t; i < full; i += batch * kBins) {
+        unsigned v[batch];
+#pragma unroll
+        for (unsigned j = 0; j < batch; ++j)
+          v[j] = key(row[base + i + j * kBins]);
+#pragma unroll
+        for (unsigned j = 0; j < batch; ++j)
+          store_masks(sm, i + j * kBins, __ballot(v[j] > lo), __ballot(v[j] == lo));
       }
+      // Finish the last wave, then clear any unused bitmap words directly.
+      const unsigned end = (live + kWave - 1) & ~(kWave - 1);
+      for (unsigned i = full + t; i < end; i += kBins) {
+        const unsigned v = i < live ? key(row[base + i]) : 0;
+        store_masks(sm, i, __ballot(i < live && v > lo),
+                    __ballot(i < live && v == lo));
+      }
+      for (unsigned i = end / 32 + t; i < words * kBins; i += kBins)
+        sm.greater[i] = sm.equal[i] = 0;
     }
     __syncthreads();
     publish<true>(sm, (Staged ? pending : out) + written, base);

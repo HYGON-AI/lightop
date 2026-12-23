@@ -130,3 +130,16 @@ class TestVerifyLongCandidates(unittest.TestCase):
         scores[1::2] = -0.0
         scores[65536:66036] = 1
         check(scores)
+
+        # Keep the allocation fixed while the two live prefixes straddle a
+        # wave, a group of four reads, and the next 65536-column window.
+        # Poison the suffix so masking errors would displace a real winner.
+        for boundary in (16384, 65536, 65536 + 64, 65536 + 4096, 131072):
+            lens = (boundary - 1, boundary + 1)
+            counts.copy_(torch.tensor(lens, dtype=torch.int32))
+            scores.fill_(1)
+            scores[boundary - 1023 : boundary + 1] = 2
+            scores[boundary + 1 :] = 4
+            check(scores)
+            scores[: boundary + 1].uniform_(0.5, 2.0, generator=rng)
+            check(scores)
