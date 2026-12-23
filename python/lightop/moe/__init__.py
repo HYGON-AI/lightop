@@ -164,3 +164,29 @@ __all__ = [
 from .minimax31_shared_w8a8 import minimax31_shared_gate_up_w8a8
 
 __all__.append("minimax31_shared_gate_up_w8a8")
+
+from .soft_clamp_swiglu_quant import (
+    can_use_soft_clamp_swiglu_quant_int8,
+    is_soft_clamp_swiglu_quant_int8_prepared,
+    prepare_soft_clamp_swiglu_quant_int8,
+    soft_clamp_swiglu_quant_int8,
+)
+from .stable_routing import (
+    can_use_stable_sigmoid_topk,
+    is_stable_sigmoid_topk_prepared,
+    prepare_stable_sigmoid_topk,
+    stable_sigmoid_topk,
+)
+
+__all__.extend(
+    [
+        "can_use_soft_clamp_swiglu_quant_int8",
+        "is_soft_clamp_swiglu_quant_int8_prepared",
+        "prepare_soft_clamp_swiglu_quant_int8",
+        "soft_clamp_swiglu_quant_int8",
+        "can_use_stable_sigmoid_topk",
+        "is_stable_sigmoid_topk_prepared",
+        "prepare_stable_sigmoid_topk",
+        "stable_sigmoid_topk",
+    ]
+)
