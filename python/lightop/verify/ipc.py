@@ -13,6 +13,7 @@ class IpcKernels(NamedTuple):
     gather_quant: object
     gather_ring: object
     peers: object
+    gather_rows: object
 
 
 @cache
@@ -23,6 +24,7 @@ def ipc_kernels():
         bind(lib, "lightop_ihc_ipc_gather_quant", [PTR] * 5 + [INT]),
         bind(lib, "lightop_ihc_ipc_gather_ring", [PTR] * 6 + [INT]),
         bind(lib, "lightop_ihc_ipc_peers", [PTR] * 3 + [INT]),
+        bind(lib, "lightop_ihc_ipc_gather_rows", [PTR] * 5 + [INT]),
     )
 
 

@@ -259,10 +259,9 @@ def finish_gather(
     if not gfx938(residual) or residual.ndim != 2:
         raise ValueError("Expected gfx938 iHC input")
     tokens = residual.size(0)
-    # The two-launch ABI uses fixed-size planes. Only the peer kernel can
-    # publish multiple waves of rows directly into a strided destination.
+    # Only the rotating destination has a fixed six-row plane layout.
     if not 0 < tokens <= (2**31 - 1) // (4 * dim) or (
-        fused_gather is None and tokens != 6
+        gather_destination is not None and tokens != 6
     ):
         raise ValueError("Unsupported row count for the chosen iHC transport")
     d = residual.device
@@ -309,7 +308,8 @@ def finish_gather(
             out_q, out_s = gather_quant
             gather_absmax = out_q is None
             if not (
-                (gather_absmax or tensor(out_q, d, torch.int8, (tokens, dim), 16))
+                (tokens == 6 or not gather_absmax)
+                and (gather_absmax or tensor(out_q, d, torch.int8, (tokens, dim), 16))
                 and tensor(out_s, d, torch.float32, (tokens, 1), 4)
                 and (
                     out_bf16 is not None
@@ -328,8 +328,10 @@ def finish_gather(
         # Reuse the registered six-row slots on the capture stream. Each
         # slot row has independent epochs. Bound the polling grid to the
         # original resident CTA count even with a large request batch.
-        for start in range(0, tokens, 6):
-            count = min(tokens - start, 6)
+        # Explicit planes are sized for the full batch and need no polling.
+        tile = 6 if peers is not None else tokens
+        for start in range(0, tokens, tile):
+            count = min(tokens - start, tile)
             workers = 7 if gather_bf16 else 4
             blocks = workers * count if peers is not None else count
             _ihc_finish_rms_quant_1pass[(blocks,)](
@@ -371,3 +373,4 @@ def finish_gather(
 
 # SGLang negotiates this capability across all peers before capture.
 finish_gather.supports_variable_rows = True
+finish_gather.supports_bulk_planes = True

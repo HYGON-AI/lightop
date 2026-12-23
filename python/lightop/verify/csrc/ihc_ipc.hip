@@ -46,6 +46,34 @@ __global__ __launch_bounds__(kThreads) void ipc_gather_ihc_int8(
   aiter::end_sync<kPeers, true>(signals, local, rank);
 }
 
+// Reuse the registered input for the entire batch. Keep the number of
+// synchronizing blocks independent of the row count, including partial
+// stripes. Every rank assigns exactly the same slices to each block.
+template <bool Both>
+__global__ __launch_bounds__(kThreads) void ipc_gather_ihc_rows(
+    aiter::RankData *peers, aiter::RankSignals signals, aiter::Signal *local,
+    int rank, IpcPack *__restrict__ out, IpcPack *__restrict__ quant,
+    float *__restrict__ scale, int rows) {
+  const int peer = blockIdx.x % kPeers;
+  const int first = blockIdx.x / kPeers * kThreads + threadIdx.x;
+  const int stride = gridDim.x / kPeers * kThreads;
+  const int packs = rows * (D / sizeof(IpcPack));
+  const auto *src = static_cast<const IpcPack *>(peers->ptrs[peer]);
+  const auto *q = src + (Both ? 2 * packs : 0);
+  const auto *s = reinterpret_cast<const float *>(q + packs);
+  aiter::start_sync<kPeers>(signals, local, rank);
+  for (int i = first; i < rows; i += stride)
+    scale[peer * rows + i] = s[i];
+  for (int i = first; i < packs; i += stride) {
+    if constexpr (Both) {
+      out[peer * 2 * packs + i] = src[i];
+      out[peer * 2 * packs + i + packs] = src[i + packs];
+    }
+    quant[peer * packs + i] = q[i];
+  }
+  aiter::end_sync<kPeers, true>(signals, local, rank);
+}
+
 // A wave reads 2 x 8 BF16 values per lane: seven full waves per row.
 // Assign three waves per CTA across row boundaries, always on one peer.
 // The exact row absmax is available, so there is no inter-wave reduction.
@@ -188,6 +216,25 @@ extern "C" int lightop_ihc_ipc_gather_quant(aiter::CustomAllreduce *comm,
   }
   ipc_gather_ihc_quant<<<kPeers *(kPacks / kThreads), kThreads, 0, stream>>>(
       peers, comm->sg_, comm->self_sg_, comm->rank_, out, quant, scale);
+  return hipGetLastError();
+}
+
+extern "C" int lightop_ihc_ipc_gather_rows(aiter::CustomAllreduce *comm,
+                                          void *pool, IpcPack *out,
+                                          IpcPack *quant, float *scale,
+                                          int rows, hipStream_t stream) {
+  if (!comm || comm->world_size_ != kPeers || !comm->input_buffer.count(pool) ||
+      !quant || !scale || rows <= 0 || rows > INT32_MAX / (kPeers * D))
+    return hipErrorInvalidValue;
+  auto *peers = comm->get_buffer_RD(stream, pool);
+  auto launch = [&]<bool Both>() {
+    ipc_gather_ihc_rows<Both><<<kRingBlocks, kThreads, 0, stream>>>(
+        peers, comm->sg_, comm->self_sg_, comm->rank_, out, quant, scale, rows);
+  };
+  if (out)
+    launch.operator()<true>();
+  else
+    launch.operator()<false>();
   return hipGetLastError();
 }
 
