@@ -80,6 +80,30 @@ def test_resolve_hip_device_index_accepts_device_strings(monkeypatch):
     assert mhc_mod._resolve_hip_device_index("not-a-device") is None
 
 
+def test_supports_stage2_dual_device_string_falls_back_cleanly(monkeypatch):
+    import lightop.attention.mhc as mhc_mod
+
+    class _Native:
+        def mhc_stage2_dual(self, *args):
+            pass
+
+        def supports_mhc_stage2_dual(self, device_index):
+            return device_index == 0
+
+    monkeypatch.setattr(mhc_mod, "_stage2_dual_native", lambda: _Native())
+    monkeypatch.setattr(torch.version, "hip", "7.2")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda index: type("Props", (), {"gcnArchName": "gfx938:sramecc+"})(),
+    )
+
+    assert mhc_mod.supports_mhc_stage2_dual("cuda:0") is True
+    assert mhc_mod.supports_mhc_stage2_dual("not-a-device") is False
+
+
 @pytest.mark.parametrize("slices", [80, 160])
 @pytest.mark.parametrize("m", [1, 16, 64, 256])
 def test_stage2_dual_extreme_negative_sigmoid_no_nan(slices, m):
