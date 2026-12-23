@@ -107,11 +107,19 @@ def _resolve_hip_device_index(device):
 
     if device is None:
         return torch.cuda.current_device()
+    if isinstance(device, str):
+        try:
+            device = torch.device(device)
+        except (TypeError, ValueError, RuntimeError):
+            return None
     if isinstance(device, torch.device):
         if device.type != "cuda":
             return None
         return torch.cuda.current_device() if device.index is None else device.index
-    return int(device)
+    try:
+        return int(device)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def supports_mhc_stage2_dual(device=None):

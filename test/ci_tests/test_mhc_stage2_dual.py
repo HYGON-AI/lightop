@@ -70,6 +70,16 @@ def test_stage2_dual_binding_has_no_dead_focused_fallback():
         assert native is mhc_mod.op if hasattr(mhc_mod, "op") else True
 
 
+def test_resolve_hip_device_index_accepts_device_strings(monkeypatch):
+    import lightop.attention.mhc as mhc_mod
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
+    assert mhc_mod._resolve_hip_device_index("cuda:0") == 0
+    assert mhc_mod._resolve_hip_device_index("cuda") == 3
+    assert mhc_mod._resolve_hip_device_index("cpu") is None
+    assert mhc_mod._resolve_hip_device_index("not-a-device") is None
+
+
 @pytest.mark.parametrize("slices", [80, 160])
 @pytest.mark.parametrize("m", [1, 16, 64, 256])
 def test_stage2_dual_extreme_negative_sigmoid_no_nan(slices, m):
