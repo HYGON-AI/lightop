@@ -156,7 +156,7 @@ extern "C" int lightop_topk8(const float *partials, const float *bias,
                             float *scales, int rows, int pad_id, int renorm,
                             float factor, hipStream_t stream) {
   // Extra LDS and a block barrier pay off only on the 16-row tile.
-  if (!valid || !gate_up || rows < 1 || rows > 16)
+  if (!valid || !gate_up || rows < 1 || rows > INT32_MAX / (14 * 576))
     return hipErrorInvalidValue;
   if (rows == 16)
     co_topk_swiglu<7, true><<<2 * rows, Threads, 0, stream>>>(

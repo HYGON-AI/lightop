@@ -28,7 +28,7 @@ def router_topk8_swiglu_(
         return None
     m, d = partials.size(1), partials.device
     if not (
-        1 <= m <= 16
+        0 < m <= (2**31 - 1) // (14 * 576)
         and tensor(partials, d, torch.float32, (14, m, 576), 16)
         and tensor(bias, d, torch.float32, (576,))
         and tensor(logits, d, torch.float32, (m, 576), 16)

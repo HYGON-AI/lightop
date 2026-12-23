@@ -18,6 +18,7 @@ class _Args(ct.Structure):
         ("table_width", INT),
         ("pages", INT),
         ("rows", INT),
+        ("steps", INT),
     ]
 
 
@@ -28,18 +29,25 @@ def _module():
 
 
 def csa_top1024(query, cache, weights, counts, table, width):
-    """Six-token chains. Return ascending INT32 positions or None before launch.
+    """Even chains with one page-table row per request. Return ascending INT32 positions or None before launch.
 
     Each page contains 32 FP8 rows then 32 FP32 scales. Only the live prefix
     of each score row and its histogram are defined; consume them together.
     """
-    if not gfx938(query) or type(width) is not int or not 12288 <= width <= 51200:
+    # Each grid-Y block spans 1024 scores. Width is a padded graph
+    # capacity; the number of live columns changes on every replay.
+    if not gfx938(query) or type(width) is not int or not 1024 <= width <= 65535 * 1024:
         return None
     if query.ndim != 3 or not 0 < query.size(0) <= (2**31 - 1) // width:
         return None
     rows, d = query.size(0), query.device
+    if not isinstance(table, torch.Tensor) or table.ndim != 2 or not table.size(0):
+        return None
+    steps, tail = divmod(rows, table.size(0))
     if not (
-        rows % 6 == 0
+        tail == 0
+        and steps > 0
+        and steps % 2 == 0
         and width % 4 == 0
         and tensor(query, d, torch.float8_e4m3fn, (rows, 64, 128), 16)
         and tensor(weights, d, torch.float32, (rows, 64), 16)
@@ -51,10 +59,8 @@ def csa_top1024(query, cache, weights, counts, table, width):
         and cache.stride()[1:] == (132, 132, 1)
         and cache.stride(0) >= 4224
         and cache.stride(0) % 16 == 0
-        and isinstance(table, torch.Tensor)
-        and table.ndim == 2
-        and 0 < table.size(1) < 2**31
-        and tensor(table, d, torch.int32, (rows // 6, table.size(1)), dense=False)
+        and (width + 31) // 32 <= table.size(1) < 2**31
+        and tensor(table, d, torch.int32, (table.size(0), table.size(1)), dense=False)
         and table.stride(1) == 1
     ):
         return None
@@ -71,6 +77,7 @@ def csa_top1024(query, cache, weights, counts, table, width):
             table.size(1),
             cache.size(0),
             rows,
+            steps,
         )
         launch(_module(), ct.byref(args), hist.data_ptr(), out.data_ptr())
     return out

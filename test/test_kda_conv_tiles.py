@@ -20,7 +20,7 @@ class TestKdaTiles(unittest.TestCase):
 
         weights = torch.randn(9216, 4, device=device)
         gates = bf(2, 3072, 128)
-        for steps, rows in ((4, 4), (4, 5), (4, 6), (6, 4)):
+        for steps, rows in ((4, 4), (4, 5), (4, 6), (6, 4), (6, 16), (6, 19), (5, 7), (3, 2)):
             qkv, bfg = bf(rows * steps, 9216), bf(rows * steps, 280)
             initial = bf(rows, 3, 9216)
 

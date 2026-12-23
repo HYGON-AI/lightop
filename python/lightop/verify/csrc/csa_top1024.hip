@@ -25,6 +25,7 @@ struct Args {
   int table_width;
   int pages;
   int rows;
+  int steps;
 };
 
 #define WAIT(instr)                                                            \
@@ -99,14 +100,14 @@ __global__ __launch_bounds__(256) void csa_pair_scores(Args a, unsigned *hist) {
   __shared__ unsigned bins[256];
   bins[threadIdx.x] = 0;
   const int wave = threadIdx.x / 64, lane = threadIdx.x % 64;
-  const int *table = a.table + (row / 6) * a.table_stride;
+  const int *table = a.table + (row / a.steps) * a.table_stride;
   extern __shared__ __align__(1024) uint8_t scratch[];
   Tile query[2][4];
   F4 gate[2][4];
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
     const int offset = r * 8192 + wave * 2048;
-    matrix_copy(scratch + offset, a.q + row * 8192 + offset);
+    matrix_copy(scratch + offset, a.q + int64_t(row) * 8192 + offset);
   }
   WAIT("s_waitcnt vmcnt(0)");
   __syncthreads();
@@ -323,10 +324,14 @@ __device__ __forceinline__ void store_masks(Scratch<Words> &sm, unsigned i,
   }
 }
 
+struct CutKey {
+  unsigned threshold, mask;
+};
+
 template <bool Wide, unsigned Words>
-__device__ __forceinline__ void refine(Scratch<Words> &sm, const float *row,
-                                       int n, unsigned cut,
-                                       unsigned population) {
+__device__ __forceinline__ CutKey refine_key(Scratch<Words> &sm, const float *row,
+                                            int n, unsigned cut,
+                                            unsigned population) {
   const int t = threadIdx.x;
   const int limit = Wide ? n : population;
   const bool full = csa_pair::tail(cut);
@@ -348,6 +353,16 @@ __device__ __forceinline__ void refine(Scratch<Words> &sm, const float *row,
     mask |= 1023u << shift;
     __syncthreads();
   }
+  return {threshold, mask};
+}
+
+template <bool Wide, unsigned Words>
+__device__ __forceinline__ void refine(Scratch<Words> &sm, const float *row,
+                                       int n, unsigned cut,
+                                       unsigned population) {
+  const int t = threadIdx.x;
+  const auto boundary = refine_key<Wide>(sm, row, n, cut, population);
+  const unsigned threshold = boundary.threshold, mask = boundary.mask;
   if constexpr (Wide) {
     const unsigned end = (n + kWave - 1) & ~(kWave - 1);
     for (unsigned i = t; i < end; i += kBins) {
@@ -359,7 +374,7 @@ __device__ __forceinline__ void refine(Scratch<Words> &sm, const float *row,
                   __ballot(i < n && b == cut && low == threshold));
     }
   } else {
-    for (int i = t; i < limit; i += kBins) {
+    for (int i = t; i < population; i += kBins) {
       const Pair p = sm.candidates[i];
       const unsigned low = p.ordered & mask;
       if (low > threshold)
@@ -370,8 +385,9 @@ __device__ __forceinline__ void refine(Scratch<Words> &sm, const float *row,
   }
 }
 
-template <unsigned Words>
-__device__ __forceinline__ void publish(Scratch<Words> &sm, int32_t *out) {
+template <bool Windowed = false, unsigned Words>
+__device__ __forceinline__ void publish(Scratch<Words> &sm, int32_t *out,
+                                        unsigned base = 0) {
   const unsigned t = threadIdx.x;
   // Each lane owns Words consecutive 32-column bitmaps. Prefix sums on the
   // threshold ties implement the lowest-index tie break before packing.
@@ -386,7 +402,7 @@ __device__ __forceinline__ void publish(Scratch<Words> &sm, int32_t *out) {
   }
   unsigned offset, dst;
   {
-    // The packed rows have at most 51200 columns. Keep the counts for
+    // A short row or one long-row window fits in 16 bits. Keep the counts for
     // threshold ties and larger scores in separate halves of one scan.
     unsigned higher = 0;
 #pragma unroll
@@ -395,6 +411,12 @@ __device__ __forceinline__ void publish(Scratch<Words> &sm, int32_t *out) {
     const unsigned pair = prefix(sm, (higher << 16) | votes);
     offset = pair & 65535u;
     dst = (pair >> 16) + min(offset, sm.need);
+    if constexpr (Windowed) {
+      if (t == kBins - 1) {
+        sm.population = offset + votes;
+        sm.size = (pair >> 16) + higher + min(offset + votes, sm.need);
+      }
+    }
   }
   int allow = static_cast<int>(sm.need) - static_cast<int>(offset);
 #pragma unroll
@@ -414,7 +436,7 @@ __device__ __forceinline__ void publish(Scratch<Words> &sm, int32_t *out) {
   for (int i = 0; i < Words; ++i) {
     unsigned mask = keep[i];
     while (mask) {
-      out[dst++] = (Words * t + i) * 32 + __ffs(mask) - 1;
+      out[dst++] = base + (Words * t + i) * 32 + __ffs(mask) - 1;
       mask &= mask - 1;
     }
   }
@@ -513,6 +535,63 @@ __device__ __forceinline__ bool try_pivot(Scratch<Words> &sm, const float *row,
   return sm.size != 0;
 }
 
+// A histogram tile contains at most 1024 votes per query. Unpack each
+// tile before summing: a whole row may overflow either 16-bit half.
+__global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
+  __shared__ Scratch<1> sm;
+  const unsigned t = threadIdx.x;
+  const int r = blockIdx.x;
+  int32_t *out = a.out + r * kK;
+  const int n = min(a.columns, max(0, a.counts[r]));
+  if (n <= kK) {
+    out[t] = int(t) < n ? int(t) : -1;
+    return;
+  }
+  const float *row = a.scores + r * a.stride;
+  const unsigned *hist = a.hist + (r / 2) * a.groups * 256 + 255 - (t % 256);
+  const unsigned limit = (n + 1023) / 1024;
+  unsigned count = 0;
+  for (unsigned g = t / 256; g < limit; g += 4)
+    count += (hist[g * 256] >> ((r & 1) * 16)) & 0xffffu;
+  sm.hist[t] = count;
+  __syncthreads();
+  unsigned total = 0;
+  if (t >= 384 && t < 640) {
+    const unsigned b = t - 384;
+    total = sm.hist[b] + sm.hist[b + 256] + sm.hist[b + 512] + sm.hist[b + 768];
+  }
+  find_cut(sm, total, kK);
+  const unsigned cut = sm.bucket;
+  // Signed zeros form their own bucket, so its tie quota is already exact.
+  const auto boundary = cut == 512 ? CutKey{0, 0}
+                                   : refine_key<true>(sm, row, n, cut, 0);
+
+  // Reuse 32K columns of LDS bitmaps. Process windows in ascending order
+  // and carry the exact number of unfilled threshold ties between them.
+  constexpr int span = 32 * kBins;
+  unsigned written = 0;
+  for (int base = 0; base < n; base += span) {
+    for (unsigned i = t; i < span; i += kBins) {
+      const bool valid = base + i < unsigned(n);
+      const float x = valid ? row[base + i] : 0.0f;
+      const unsigned b = sm.bin(x);
+      const unsigned low = key(x) & boundary.mask;
+      const bool high = b > cut || (b == cut && low > boundary.threshold);
+      store_masks(sm, i, __ballot(valid && high),
+                  __ballot(valid && b == cut && low == boundary.threshold));
+    }
+    __syncthreads();
+    publish<true>(sm, out + written, base);
+    __syncthreads();
+    written += sm.size;
+    if (t == 0)
+      sm.need -= min(sm.need, sm.population);
+    __syncthreads();
+    if (written == kK)
+      break;
+  }
+}
+
 template <unsigned Words>
 __global__ __launch_bounds__(kBins) void csa_pick_ascending(Args a) {
   __shared__ Scratch<Words> sm;
@@ -532,7 +611,7 @@ __global__ __launch_bounds__(kBins) void csa_pick_ascending(Args a) {
       const unsigned *hist = a.hist + (r / 2) * a.groups * 256 + (bin - 384);
       // Never read an unwritten group beyond the live prefix of this row.
       const unsigned limit = (n + 1023) / 1024;
-      // Each half accumulates at most 50 groups of 1024 votes, so the
+      // Each half accumulates at most 32 groups of 1024 votes, so the
       // low count cannot carry into the high count. Unpack only once.
       unsigned g = 0;
       for (; g + 8 <= limit; g += 8) {
@@ -549,7 +628,7 @@ __global__ __launch_bounds__(kBins) void csa_pick_ascending(Args a) {
       total = (total >> ((r % 2) * 16)) & 65535;
     }
   } else if constexpr (Words == 2) {
-    // With 33..50 groups, use all four 256-thread stripes for the loads.
+    // With 33..64 groups, use all four 256-thread stripes for the loads.
     // Each stripe handles a disjoint set of groups for the same bins.
     const unsigned *hist = a.hist + (r / 2) * a.groups * 256 + 255 - (t % 256);
     const unsigned limit = (n + 1023) / 1024;
@@ -627,7 +706,9 @@ __global__ __launch_bounds__(kBins) void csa_pick_ascending(Args a) {
 extern "C" int csa_top1024(const Args *a, unsigned *hist, int32_t *out,
                            hipStream_t stream) {
   const int n = a->columns;
-  if (a->rows <= 0 || a->rows % 6 || n < 12288 || n > 51200 || n % 4)
+  if (a->rows <= 0 || a->steps <= 0 || a->steps % 2 || a->rows % a->steps ||
+      n < 1024 || n > 65535 * 1024 || n % 4 ||
+      int64_t(a->rows) * n > INT32_MAX || a->table_width < (n + 31) / 32)
     return hipErrorInvalidValue;
   const unsigned groups = (n + 1023) / 1024;
   csa_pair_scores<<<dim3(a->rows / 2, groups), 256, 16384, stream>>>(*a, hist);
@@ -635,7 +716,9 @@ extern "C" int csa_top1024(const Args *a, unsigned *hist, int32_t *out,
   if (status != hipSuccess)
     return status;
   selector::Args pick{a->scores, a->lengths, out, hist, n, n, groups};
-  if (n <= 32768)
+  if (n > UINT16_MAX)
+    selector::csa_pick_long<<<a->rows, 1024, 0, stream>>>(pick);
+  else if (n <= 32768)
     selector::csa_pick_ascending<1><<<a->rows, 1024, 0, stream>>>(pick);
   else
     selector::csa_pick_ascending<2><<<a->rows, 1024, 0, stream>>>(pick);

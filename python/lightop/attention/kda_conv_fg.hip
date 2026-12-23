@@ -31,8 +31,10 @@ __device__ __forceinline__ H bf(float x) {
 
 // Separate vectorized convolution control. Every tile owns all time
 // steps for a contiguous band of channels. Keep raw windows for rollback.
-template <int steps>
-__device__ __forceinline__ void conv_tile(Args a, H *out, int row, int tile) {
+template <int Steps>
+__device__ __forceinline__ void conv_tile(Args a, H *out, int row, int tile,
+                                          int runtime_steps) {
+  const int steps = Steps ? Steps : runtime_steps;
   constexpr int width = 2, channels = 9216;
   using Vec = H __attribute__((ext_vector_type(width)));
   const int slot = a.ids[row];
@@ -106,11 +108,14 @@ template <int Threads>
 __device__ __forceinline__ void fg_tile(GateArgs g, int block, int m) {
   const int t = threadIdx.x, lane = t % 16, group = (t / 16) % 4;
   constexpr int tiles = gate_tiles<Threads> / 2;
+  // A gate CTA covers 32 tokens. Keep the full M stride between F and G.
+  const int first = (block / gate_tiles<Threads>) * 32;
+  block %= gate_tiles<Threads>;
   const int branch = block / tiles;
   const int n = (block % tiles) * columns<Threads> + (t / 64) * 16;
-  if (block < m && t < 6)
-    reinterpret_cast<H4 *>(g.beta + block * 24)[t] =
-        reinterpret_cast<const H4 *>(g.bfg + block * 280)[t];
+  if (block < 32 && first + block < m && t < 6)
+    reinterpret_cast<H4 *>(g.beta + (first + block) * 24)[t] =
+        reinterpret_cast<const H4 *>(g.bfg + (first + block) * 280)[t];
   F4 acc[2] = {};
 #pragma unroll
   for (int k = 0; k < 128; k += 16) {
@@ -119,7 +124,7 @@ __device__ __forceinline__ void fg_tile(GateArgs g, int block, int m) {
         g.weight + (branch * 3072 + n + lane) * 128 + offset);
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
-      int row = j * 16 + lane;
+      int row = first + j * 16 + lane;
       B4 x = row < m ? *reinterpret_cast<const B4 *>(g.bfg + row * 280 + 24 +
                                                      branch * 128 + offset)
                      : B4{};
@@ -129,7 +134,7 @@ __device__ __forceinline__ void fg_tile(GateArgs g, int block, int m) {
   }
 #pragma unroll
   for (int j = 0; j < 2; ++j) {
-    int row = j * 16 + lane;
+    int row = first + j * 16 + lane;
     if (row < m) {
       H4 y;
 #pragma unroll
@@ -143,24 +148,27 @@ __device__ __forceinline__ void fg_tile(GateArgs g, int block, int m) {
 
 template <int Steps, int Threads>
 __global__ __launch_bounds__(Threads) void conv_kda_fg(Args a, H *out, GateArgs g,
-                                                      int rows) {
+                                                      int rows, int steps) {
   static_assert(Threads % 64 == 0 && 9216 % (Threads * 2) == 0 &&
                 3072 % columns<Threads> == 0);
   const int id = blockIdx.x;
-  if (id < gate_tiles<Threads>) {
-    fg_tile<Threads>(g, id, rows * Steps);
+  const int m = rows * (Steps ? Steps : steps);
+  const int gates = gate_tiles<Threads> * ((m + 31) / 32);
+  if (id < gates) {
+    fg_tile<Threads>(g, id, m);
   } else {
-    const int tile = id - gate_tiles<Threads>;
+    const int tile = id - gates;
     conv_tile<Steps>(a, out, tile / conv_tiles<Threads>,
-                     tile % conv_tiles<Threads>);
+                     tile % conv_tiles<Threads>, steps);
   }
 }
 
 template <int Steps, int Threads>
-void launch(const Args *a, H *out, const GateArgs *g, int rows,
+void launch(const Args *a, H *out, const GateArgs *g, int rows, int steps,
             hipStream_t stream) {
-  const int blocks = gate_tiles<Threads> + rows * conv_tiles<Threads>;
-  conv_kda_fg<Steps, Threads><<<blocks, Threads, 0, stream>>>(*a, out, *g, rows);
+  const int blocks = gate_tiles<Threads> * ((rows * steps + 31) / 32) +
+                     rows * conv_tiles<Threads>;
+  conv_kda_fg<Steps, Threads><<<blocks, Threads, 0, stream>>>(*a, out, *g, rows, steps);
 }
 
 template <int Steps>
@@ -169,13 +177,14 @@ void dispatch(const Args *a, H *out, const GateArgs *g, int rows, int cus,
   // With four waves per block, a partial row beyond two CU rounds
   // benefits from finer tiles. Short windows spanning two 16-row MMAC
   // tiles have enough independent work for two waves per block.
-  const int tail = gate_tiles<256> + rows * conv_tiles<256> - 2 * cus;
+  const int tail = gate_tiles<256> * ((rows * Steps + 31) / 32) +
+                   rows * conv_tiles<256> - 2 * cus;
   if (tail > 0 && tail < conv_tiles<256>)
-    launch<Steps, 192>(a, out, g, rows, stream);
+    launch<Steps, 192>(a, out, g, rows, Steps, stream);
   else if (Steps == 4 && rows * Steps > 16)
-    launch<Steps, 128>(a, out, g, rows, stream);
+    launch<Steps, 128>(a, out, g, rows, Steps, stream);
   else
-    launch<Steps, 256>(a, out, g, rows, stream);
+    launch<Steps, 256>(a, out, g, rows, Steps, stream);
 }
 
 } // namespace
@@ -183,12 +192,14 @@ void dispatch(const Args *a, H *out, const GateArgs *g, int rows, int cus,
 extern "C" int launch_kda_conv_fg(const Args *a, H *out, const GateArgs *g,
                                   int rows, int steps, int cus,
                                   hipStream_t stream) {
-  if (a->strides[3] != 9216 || (steps != 4 && steps != 6) || rows < 1 ||
-      rows * steps < 8 || rows * steps > 24)
+  if (a->strides[3] != 9216 || steps < 1 || rows < 1 ||
+      rows > INT32_MAX / 9216 / steps)
     return hipErrorInvalidValue;
   if (steps == 6)
     dispatch<6>(a, out, g, rows, cus, stream);
-  else
+  else if (steps == 4)
     dispatch<4>(a, out, g, rows, cus, stream);
+  else
+    launch<0, 256>(a, out, g, rows, steps, stream);
   return hipGetLastError();
 }

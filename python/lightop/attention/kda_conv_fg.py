@@ -60,7 +60,7 @@ def supports_kda_conv_fg(
     rows, steps = ids.numel(), scratch.size(1)
     m = rows * steps
     channels = 9216
-    if steps not in (4, 6) or not 8 <= m <= 24:
+    if steps <= 0 or not 0 < m <= (2**31 - 1) // channels:
         return False
     bf = torch.bfloat16
     dense = (

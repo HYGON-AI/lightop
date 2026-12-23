@@ -14,11 +14,33 @@ class TestTop1024Bitmap(unittest.TestCase):
         device = torch.device("cuda", torch.cuda.current_device())
         if torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] != "gfx938":
             self.skipTest("requires gfx938")
-        for width in (12288, 32772, 51200):
+        for width in (1056, 12288, 32772, 51200, 65532, 65536, 131136, 262208, 524352):
             with self.subTest(width=width):
                 self.check_width(device, width)
+        self.check_request_offsets(device)
+
+    def check_request_offsets(self, device):
+        # Two four-token chains read disjoint pages with inverted rankings.
+        width = 65536
+        pages = width // 32
+        fp8 = torch.float8_e4m3fn
+        query = torch.ones(8, 64, 128, device=device).to(fp8)
+        weights = torch.ones(8, 64, device=device)
+        counts = torch.full((8,), width, device=device, dtype=torch.int32)
+        table = torch.arange(2 * pages, device=device, dtype=torch.int32).view(2, -1)
+        cache = torch.empty(2 * pages, 32, 1, 132, dtype=torch.uint8, device=device)
+        flat = cache.view(2 * pages, -1)
+        flat[:, :4096].view(fp8).fill_(1)
+        scales = flat[:, 4096:].view(torch.float32)
+        scales.fill_(1)
+        scales[-32:].fill_(2)
+        actual = csa_top1024(query, cache, weights, counts, table, width)
+        first = torch.arange(1024, device=device, dtype=torch.int32)
+        self.assertTrue(torch.equal(actual[:4], first.expand(4, -1)))
+        self.assertTrue(torch.equal(actual[4:], (first + width - 1024).expand(4, -1)))
 
     def check_width(self, device, width):
+        # Use rows with different live lengths, including partial last pages.
         pages = (width + 31) // 32
         fp8 = torch.float8_e4m3fn
         query = torch.ones(6, 64, 128, device=device).to(fp8)
@@ -47,6 +69,24 @@ class TestTop1024Bitmap(unittest.TestCase):
             actual = csa_top1024(query, cache, weights, counts, table, width)
             self.assertIsNotNone(actual)
             self.assertTrue(torch.equal(actual.cpu(), expected))
+        if width < 65536:
+            return
+
+        # Both halves overflow a 16-bit sum. The final 1023 highest scores
+        # must be emitted after the first tied winner, even across windows.
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            replayed = csa_top1024(query, cache, weights, counts, table, width)
+        for n in (width, 65535, 32769, 1025, width - 17):
+            scales.fill_(1)
+            scales[n - 1023:n] = 2
+            scales[n:] = 4  # poison padding and the inactive graph suffix
+            flat[:, 4096:].view(torch.float32).copy_(scales.view(pages, 32))
+            counts.fill_(n)
+            graph.replay()
+            ref = torch.cat((torch.zeros(1, dtype=torch.int32),
+                             torch.arange(n - 1023, n, dtype=torch.int32)))
+            self.assertTrue(torch.equal(replayed.cpu(), ref.expand(6, -1)))
 
 
 if __name__ == "__main__":
