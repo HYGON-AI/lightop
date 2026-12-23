@@ -118,8 +118,11 @@ class MultinodeAllGather:
     def close(self) -> None:
         if self._comm:
             self._ipc.completed.synchronize()
-            op.multinode_all_gather_destroy(self._comm)
-            self._comm = 0
+            try:
+                op.multinode_all_gather_destroy(self._comm)
+            finally:
+                self._comm = 0
+                self._ipc.close()
 
 
 class TwoNodeAllGather(MultinodeAllGather):

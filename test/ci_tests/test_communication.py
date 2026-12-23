@@ -270,6 +270,28 @@ def test_multinode_all_gather_topology(counts, topology):
         _all_gather_topology(hosts)
 
 
+def test_multinode_all_gather_close_releases_ipc(monkeypatch):
+    from types import SimpleNamespace
+
+    from lightop.communication import multinode_all_gather as mod
+
+    events = []
+    monkeypatch.setattr(
+        mod, "op", SimpleNamespace(multinode_all_gather_destroy=lambda c: events.append(("destroy", c)))
+    )
+    gather = mod.MultinodeAllGather.__new__(mod.MultinodeAllGather)
+    gather._comm = 42
+    gather._ipc = SimpleNamespace(
+        completed=SimpleNamespace(synchronize=lambda: events.append(("sync",))),
+        close=lambda: events.append(("ipc_close",)),
+    )
+
+    gather.close()
+    gather.close()
+    assert events == [("sync",), ("destroy", 42), ("ipc_close",)]
+    assert gather._comm == 0
+
+
 def test_multinode_all_gather():
     world = int(os.environ.get("WORLD_SIZE", "1"))
     local_size = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
