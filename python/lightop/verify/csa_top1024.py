@@ -34,9 +34,11 @@ def csa_top1024(query, cache, weights, counts, table, width):
     Each page contains 32 FP8 rows then 32 FP32 scales. Only the live prefix
     of each score row and its histogram are defined; consume them together.
     """
-    # Each grid-Y block spans 1024 scores. Width is a padded graph
-    # capacity; the number of live columns changes on every replay.
-    if not gfx938(query) or type(width) is not int or not 1024 <= width <= 65535 * 1024:
+    # Match the scorer's grid-Y span. Live counts may change on graph replay.
+    if not gfx938(query) or type(width) is not int:
+        return None
+    span = 2048 if width > 65535 else 1024
+    if not 1024 <= width <= 65535 * span:
         return None
     if query.ndim != 3 or not 0 < query.size(0) <= (2**31 - 1) // width:
         return None
@@ -66,7 +68,7 @@ def csa_top1024(query, cache, weights, counts, table, width):
         return None
     with torch.cuda.device(d):
         scores = weights.new_empty((rows, width))
-        hist = counts.new_empty((rows // 2, (width + 1023) // 1024, 256))
+        hist = counts.new_empty((rows // 2, (width + span - 1) // span, 256))
         out = counts.new_empty((rows, 1024))
         tensors = query, cache, weights, counts, table, scores
         args = _Args(
