@@ -25,14 +25,16 @@ class _Args(ct.Structure):
 @cache
 def _module():
     lib = library(SRC / "csa_top1024.hip", (SRC / "csa_pair_hist.cuh",))
-    return bind(lib, "csa_top1024", [ct.POINTER(_Args), PTR, PTR])
+    return bind(lib, "csa_top1024", [ct.POINTER(_Args), PTR, PTR, INT])
 
 
-def csa_top1024(query, cache, weights, counts, table, width):
+def csa_top1024(query, cache, weights, counts, table, width, *, out=None):
     """Even chains with one page-table row per request. Return ascending INT32 positions or None before launch.
 
     Each page contains 32 FP8 rows then 32 FP32 scales. Only the live prefix
     of each score row and its histogram are defined; consume them together.
+    Optional out is a disjoint aligned INT32 [rows, 1024] destination, e.g.
+    the local rank's registered all-gather input. Return it by identity.
     """
     # Match the scorer's grid-Y span. Live counts may change on graph replay.
     if not gfx938(query) or type(width) is not int:
@@ -66,10 +68,20 @@ def csa_top1024(query, cache, weights, counts, table, width):
         and table.stride(1) == 1
     ):
         return None
+    if out is not None and not (
+        tensor(out, d, torch.int32, (rows, 1024), 16)
+        and not any(
+            torch._C._overlaps(out, src)
+            for src in (query, cache, weights, counts, table)
+        )
+    ):
+        raise ValueError("Expected disjoint aligned INT32 [rows, 1024] output")
+    staged = out is not None
     with torch.cuda.device(d):
         scores = weights.new_empty((rows, width))
         hist = counts.new_empty((rows // 2, (width + span - 1) // span, 256))
-        out = counts.new_empty((rows, 1024))
+        if out is None:
+            out = counts.new_empty((rows, 1024))
         tensors = query, cache, weights, counts, table, scores
         args = _Args(
             (PTR * 6)(*(t.data_ptr() for t in tensors)),
@@ -81,8 +93,11 @@ def csa_top1024(query, cache, weights, counts, table, width):
             rows,
             steps,
         )
-        launch(_module(), ct.byref(args), hist.data_ptr(), out.data_ptr())
+        launch(_module(), ct.byref(args), hist.data_ptr(), out.data_ptr(), staged)
     return out
+
+
+csa_top1024.supports_out = True
 
 
 def prepare():
