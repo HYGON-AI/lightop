@@ -70,11 +70,20 @@ def test_wide_hip_edge_values(width: int) -> None:
     assert torch.isinf(s_hip[5:]).all()
     assert torch.isinf(s_ref[5:]).all()
 
+    # Mixed row with finite values + NaN must exclude NaN from absmax (matching Triton/C++).
     x_nan = torch.zeros((2, width), device="cuda", dtype=torch.bfloat16)
-    x_nan[0, 3] = float("nan")
+    x_nan[0, 0] = 254.0
+    x_nan[0, 8] = float("nan")
+    x_nan[1] = torch.randn((width,), device="cuda", dtype=torch.bfloat16)
+    x_nan[1, 13] = float("nan")
     q_nan, s_nan = per_token_quant_int8_wide_hip(x_nan)
+    q_nan_ref, s_nan_ref = triton_ref(x_nan)
     torch.cuda.synchronize()
-    assert q_nan.shape == x_nan.shape and s_nan.shape == (2, 1)
+    torch.testing.assert_close(s_nan, s_nan_ref, rtol=0, atol=0)
+    assert s_nan[0, 0].item() == 2.0
+    assert q_nan[0, 0].item() == 127
+    finite_mask = ~torch.isnan(x_nan)
+    torch.testing.assert_close(q_nan[finite_mask], q_nan_ref[finite_mask], rtol=0, atol=0)
 
 
 def test_wide_hip_rejects_invalid_inputs() -> None:
@@ -199,3 +208,76 @@ def test_wide_hip_capture_guard_and_cuda_graph_replay(
 
     torch.testing.assert_close(q_out, q_eager, rtol=0, atol=0)
     torch.testing.assert_close(s_out, s_eager, rtol=0, atol=0)
+
+
+def test_auto_cold_capture_falls_back_bit_exact(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _require_gfx938()
+    monkeypatch.setattr(int8_mod, "_wide_int8_enabled", True)
+    monkeypatch.setattr(int8_mod, "_int8_method", "auto")
+
+    # Pre-warm Triton so cold Wide HIP capture exercises real CUDA Graph capture.
+    x_buf = torch.zeros((9, 7168), device="cuda", dtype=torch.bfloat16)
+    vals = torch.tensor(
+        [254.0, 1.0, 3.0, 5.0, -1.0, -3.0, -5.0],
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    x_buf[:, : vals.numel()] = vals
+    triton_ref(x_buf)
+    torch.cuda.synchronize()
+
+    # Clear Wide HIP cache so Wide HIP is cold during capture.
+    hip_mod._launch_fn.cache_clear()
+    assert not hip_mod.is_wide_hip_int8_prepared()
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        q_cap, s_cap = per_token_quant_int8(x_buf)
+    assert not hip_mod.is_wide_hip_int8_prepared()
+
+    g.replay()
+    # Now run warm eager (loads Wide HIP) on the exact same input.
+    q_warm, s_warm = per_token_quant_int8(x_buf)
+    assert hip_mod.is_wide_hip_int8_prepared()
+    torch.cuda.synchronize()
+
+    torch.testing.assert_close(q_cap, q_warm, rtol=0, atol=0)
+    torch.testing.assert_close(s_cap, s_warm, rtol=0, atol=0)
+    assert q_warm[0, :7].tolist() == [127, 0, 2, 2, 0, -2, -2]
+    assert s_warm[0, 0].item() == 2.0
+
+    # Warm capture + replay through public per_token_quant_int8() uses Wide HIP directly.
+    g_warm = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_warm):
+        q_wcap, s_wcap = per_token_quant_int8(x_buf)
+    x_new = torch.randn_like(x_buf)
+    x_buf.copy_(x_new)
+    g_warm.replay()
+    q_ref2, s_ref2 = per_token_quant_int8(x_new)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(q_wcap, q_ref2, rtol=0, atol=0)
+    torch.testing.assert_close(s_wcap, s_ref2, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("width", sorted(SUPPORTED_WIDE_BF16_WIDTHS))
+def test_wide_hip_nan_mixed_row_all_widths(width: int) -> None:
+    _require_gfx938()
+    torch.manual_seed(500 + width)
+    x = torch.randn((4, width), device="cuda", dtype=torch.bfloat16)
+    x[0].zero_()
+    x[0, 0] = 254.0
+    x[0, 8] = float("nan")
+    x[1, 17] = float("nan")
+    x[2, 5] = float("inf")
+    x[2, 9] = float("nan")
+    q_hip, s_hip = per_token_quant_int8_wide_hip(x)
+    q_ref, s_ref = triton_ref(x)
+    torch.cuda.synchronize()
+    # Rows 0, 1, 3 have finite scales matching Triton; row 2 has Inf scale matching Triton.
+    torch.testing.assert_close(s_hip[[0, 1, 3]], s_ref[[0, 1, 3]], rtol=0, atol=0)
+    assert torch.isinf(s_hip[2]).all() and torch.isinf(s_ref[2]).all()
+    assert s_hip[0, 0].item() == 2.0 and q_hip[0, 0].item() == 127
+    fin = torch.isfinite(x) & torch.isfinite(s_ref)
+    torch.testing.assert_close(q_hip[fin], q_ref[fin], rtol=0, atol=0)

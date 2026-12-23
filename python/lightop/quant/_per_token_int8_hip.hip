@@ -48,14 +48,20 @@ __global__ __launch_bounds__(Threads) void per_token_quant_int8_bf16_wide(
       cached[i] = v;
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        peak = max(peak, static_cast<int>(v[j] & 0x7fffu));
+        const uint16_t abs_bits = v[j] & 0x7fffu;
+        if (abs_bits <= 0x7f80u) {
+          peak = max(peak, static_cast<int>(abs_bits));
+        }
       }
     } else if (c < VecCols) {
       B8 v = input[row_off + c];
       cached[i] = v;
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        peak = max(peak, static_cast<int>(v[j] & 0x7fffu));
+        const uint16_t abs_bits = v[j] & 0x7fffu;
+        if (abs_bits <= 0x7f80u) {
+          peak = max(peak, static_cast<int>(abs_bits));
+        }
       }
     }
   }

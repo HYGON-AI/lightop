@@ -85,6 +85,11 @@ def _launch_fn():
     return fn
 
 
+def is_wide_hip_int8_prepared() -> bool:
+    """Return True when the wide BF16 per-token INT8 HIP library is already loaded."""
+    return _launch_fn.cache_info().currsize > 0
+
+
 def prepare_per_token_quant_int8_wide_hip() -> None:
     """Compile and load the wide BF16 per-token INT8 HIP library before graph capture."""
     _launch_fn()

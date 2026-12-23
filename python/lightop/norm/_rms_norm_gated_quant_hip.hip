@@ -101,8 +101,10 @@ __global__ __launch_bounds__(RowsPerBlock * 64) void rms_norm_gated_h12_wave_ker
                        v[j + 1] * inv * bf16_to_f32(w[j + 1]) * sig[j + 1]);
       y[i][j] = z[0];
       y[i][j + 1] = z[1];
-      peak = max(peak, max(static_cast<int>(z[0] & 0x7fffu),
-                           static_cast<int>(z[1] & 0x7fffu)));
+      const uint16_t a0_bits = z[0] & 0x7fffu;
+      const uint16_t a1_bits = z[1] & 0x7fffu;
+      if (a0_bits <= 0x7f80u) peak = max(peak, static_cast<int>(a0_bits));
+      if (a1_bits <= 0x7f80u) peak = max(peak, static_cast<int>(a1_bits));
     }
   }
 
@@ -168,8 +170,10 @@ __global__ __launch_bounds__(Threads) void rms_norm_gated_sigmoid_quant_int8_ker
                        v[j + 1] * inv * bf16_to_f32(w[j + 1]) * sig[j + 1]);
       y[i][j] = z[0];
       y[i][j + 1] = z[1];
-      peak = max(peak, max(static_cast<int>(z[0] & 0x7fffu),
-                           static_cast<int>(z[1] & 0x7fffu)));
+      const uint16_t a0_bits = z[0] & 0x7fffu;
+      const uint16_t a1_bits = z[1] & 0x7fffu;
+      if (a0_bits <= 0x7f80u) peak = max(peak, static_cast<int>(a0_bits));
+      if (a1_bits <= 0x7f80u) peak = max(peak, static_cast<int>(a1_bits));
     }
   }
 
