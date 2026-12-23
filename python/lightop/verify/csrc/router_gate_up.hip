@@ -258,14 +258,18 @@ __global__ __launch_bounds__(256) void router_gate_up(
     const router::B8 *x, const router::B8 *w, float *partials, const uint8_t *q,
     const N32Word *gate, const float *sx, const float *sw, hip_bfloat16 *out,
     int rows) {
+  // Each grid-Y tile consumes a disjoint set of tokens. Router partials
+  // keep the full row stride between K splits, including a short last tile.
+  const int first = blockIdx.y * 16;
   if (blockIdx.x < GatePanels) {
-    project_panel<1, 1, 4>(q, gate, sx, sw, out, rows, 6144, 7168);
+    project_panel<1, 1, 4>(q + first * 7168, gate, sx + first, sw,
+                           out + first * 6144, min(16, rows - first), 6144, 7168);
   } else {
     extern __shared__ I32x4 dense_partials[];
     auto *a = reinterpret_cast<router::B8 *>(dense_partials);
     const int tile = int(blockIdx.x) - GatePanels;
     router::project_tile<1>(x, w, partials, rows, (tile % 9) * 64, tile / 9, a,
-                            a + 16 * 16);
+                            a + 16 * 16, -1, nullptr, first);
   }
 }
 
@@ -275,11 +279,12 @@ extern "C" int lightop_router_gate_up(const router::B8 *x, const router::B8 *w,
                                      const N32Word *gate, const float *sx,
                                      const float *sw, hip_bfloat16 *out,
                                      int rows, hipStream_t stream) {
-  if (rows < 1 || rows > 16)
+  if (rows < 1 || rows > INT32_MAX / (14 * 576))
     return hipErrorInvalidValue;
   // Reuse the same dynamic LDS: 6 KiB for GateUp or 20 KiB for the router.
   constexpr int bytes = (16 + 64) * 16 * sizeof(router::B8);
-  router_gate_up<<<GatePanels + RouterTiles, 256, bytes, stream>>>(
+  dim3 grid(GatePanels + RouterTiles, (rows + 15) / 16);
+  router_gate_up<<<grid, 256, bytes, stream>>>(
       x, w, partials, q, gate, sx, sw, out, rows);
   return hipGetLastError();
 }

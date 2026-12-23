@@ -25,7 +25,7 @@ def prepare():
 
 def router_gate_up(x, weight, q, sx, gate, sw):
     """BF16 router partials (FP32 accumulation) and N32 INT8 GateUp in one grid."""
-    if not gfx938(x) or x.ndim != 2 or not 1 <= x.size(0) <= 16:
+    if not gfx938(x) or x.ndim != 2 or not 0 < x.size(0) <= (2**31 - 1) // (14 * 576):
         return None
     m, d = x.size(0), x.device
     if not (

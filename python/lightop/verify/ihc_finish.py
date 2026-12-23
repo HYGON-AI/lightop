@@ -78,6 +78,8 @@ def _ihc_finish_rms_quant_1pass(
     RANK: tl.constexpr = 0,
     SLOT_BYTES: tl.constexpr = 0,
     GATHER_BF16: tl.constexpr = False,
+    TILE_ROWS: tl.constexpr = 6,
+    OUTPUT_STRIDE: tl.constexpr = 6,
 ):
     # Resolve the producer slot on device on each replay. Both planes are
     # contiguous and the register layout for the RMS reduction stays intact.
@@ -98,8 +100,8 @@ def _ihc_finish_rms_quant_1pass(
         # 6 producers, 18 INT8 receivers and, for CSA, 18 BF16 receivers.
         # Each 128 B row holds INT8 notifications [0:4], local epochs
         # [4:11] and independent early BF16 notifications [12:16].
-        worker = token // 6
-        token = token % 6
+        worker = token // TILE_ROWS
+        token = token % TILE_ROWS
         me = tl.load(Peers + RANK)
         flags = (me + 2 * SLOT_BYTES).to(tl.pointer_type(tl.int32)) + token * 32
         old = tl.load(flags + 4 + worker, volatile=True)
@@ -136,7 +138,7 @@ def _ihc_finish_rms_quant_1pass(
             )
             tl.debug_barrier()
             c = tl.arange(0, BLOCK_D)
-            row = 6 * peer + token
+            row = OUTPUT_STRIDE * peer + token
             if bf_plane:
                 bf = src.to(tl.pointer_type(tl.bfloat16))
                 value = tl.load(bf + token * D + c, c < D, 0)
@@ -196,7 +198,7 @@ def _ihc_finish_rms_quant_1pass(
         bf_dst = aligned.to(tl.pointer_type(tl.bfloat16))
         tl.store(bf_dst + token * D + col, normed, mask)
         _ihc_publish_row(targets, token, epoch, RANK, SLOT_BYTES, 12)
-        tl.store(OutBF16 + (6 * RANK + token) * D + col, normed, mask)
+        tl.store(OutBF16 + (OUTPUT_STRIDE * RANK + token) * D + col, normed, mask)
     else:
         tl.store(OutBF16 + token * D + col, normed, mask)
 
@@ -224,8 +226,8 @@ def _ihc_finish_rms_quant_1pass(
             tl.store((local + 6 * D).to(tl.pointer_type(tl.float32)) + token, qscale)
             _ihc_publish_row(targets, token, epoch, RANK, SLOT_BYTES, 0)
             tl.store(flags + 4, epoch.to(tl.int32))
-            tl.store(OutQ + (6 * RANK + token) * D + col, qc, mask)
-            tl.store(OutS + 6 * RANK + token, qscale)
+            tl.store(OutQ + (OUTPUT_STRIDE * RANK + token) * D + col, qc, mask)
+            tl.store(OutS + OUTPUT_STRIDE * RANK + token, qscale)
         else:
             tl.store(OutQ + token * D + col, qc, mask)
             tl.store(OutS + token, qscale)
@@ -253,9 +255,16 @@ def finish_gather(
     The caller must order identical calls on a single stream on all four ranks.
     A device destination refers to two consecutive 128 KiB registered slots.
     """
-    tokens, dim, splits = 6, 7168, 28
-    if not gfx938(residual):
+    dim, splits = 7168, 28
+    if not gfx938(residual) or residual.ndim != 2:
         raise ValueError("Expected gfx938 iHC input")
+    tokens = residual.size(0)
+    # The two-launch ABI uses fixed-size planes. Only the peer kernel can
+    # publish multiple waves of rows directly into a strided destination.
+    if not 0 < tokens <= (2**31 - 1) // (4 * dim) or (
+        fused_gather is None and tokens != 6
+    ):
+        raise ValueError("Unsupported row count for the chosen iHC transport")
     d = residual.device
     if not (
         tensor(residual, d, torch.bfloat16, (tokens, 4 * dim), 16)
@@ -287,8 +296,8 @@ def finish_gather(
             and slot_bytes == (18 if gather_bf16 else 6) * dim + 128
         ):
             raise ValueError("Invalid iHC TP4 gather workspace")
-        out_q = residual.new_empty((24, dim), dtype=torch.int8)
-        out_s = residual.new_empty((24, 1), dtype=torch.float32)
+        out_q = residual.new_empty((4 * tokens, dim), dtype=torch.int8)
+        out_s = residual.new_empty((4 * tokens, 1), dtype=torch.float32)
     else:
         if gather_destination is not None and not tensor(
             gather_destination, d, torch.int64, (1,), 8
@@ -311,42 +320,54 @@ def finish_gather(
             if gather_absmax:
                 out_q = residual.new_empty((tokens, dim), dtype=torch.int8)
     if out_bf16 is None:
-        out_bf16 = residual.new_empty((24 if gather_bf16 else tokens, dim))
+        out_bf16 = residual.new_empty((4 * tokens if gather_bf16 else tokens, dim))
     elif not tensor(out_bf16, d, torch.bfloat16, (tokens, dim), 16):
         raise ValueError("Invalid iHC BF16 output buffer")
     post = torch.empty((tokens, 4), device=residual.device, dtype=torch.float32)
     with torch.cuda.device(residual.device):
-        blocks = (42 if gather_bf16 else 24) if peers is not None else tokens
-        _ihc_finish_rms_quant_1pass[(blocks,)](
-            residual,
-            partial,
-            squares,
-            scale,
-            base,
-            rms_weight,
-            out_bf16,
-            out_q,
-            out_s,
-            post,
-            dim,
-            triton.next_power_of_2(dim),
-            splits,
-            triton.next_power_of_2(splits),
-            rms_eps,
-            hc_eps,
-            magnitude,
-            rms_norm_eps,
-            gather_absmax,
-            gather_destination if gather_quant is not None else None,
-            peers,
-            rank,
-            slot_bytes,
-            gather_bf16,
-            num_warps=8,
-            enable_fp_fusion=False,
-        )
+        # Reuse the registered six-row slots on the capture stream. Each
+        # slot row has independent epochs. Bound the polling grid to the
+        # original resident CTA count even with a large request batch.
+        for start in range(0, tokens, 6):
+            count = min(tokens - start, 6)
+            workers = 7 if gather_bf16 else 4
+            blocks = workers * count if peers is not None else count
+            _ihc_finish_rms_quant_1pass[(blocks,)](
+                residual[start:],
+                partial[start:],
+                squares[start:],
+                scale,
+                base,
+                rms_weight,
+                out_bf16[start:],
+                out_q[start:] if peers is not None else out_q,
+                out_s[start:] if peers is not None else out_s,
+                post[start:],
+                dim,
+                triton.next_power_of_2(dim),
+                splits,
+                triton.next_power_of_2(splits),
+                rms_eps,
+                hc_eps,
+                magnitude,
+                rms_norm_eps,
+                gather_absmax,
+                gather_destination if gather_quant is not None else None,
+                peers,
+                rank,
+                slot_bytes,
+                gather_bf16,
+                count,
+                tokens,
+                num_warps=8,
+                enable_fp_fusion=False,
+            )
     if gather_absmax or gather_destination is not None:
         # Scratch and absmax are not an INT8 operand. Only the IPC consumer
         # can publish the final quantized pair.
         out_q = out_s = None
     return out_bf16, post, out_q, out_s
+
+
+# SGLang negotiates this capability across all peers before capture.
+finish_gather.supports_variable_rows = True

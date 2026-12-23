@@ -28,7 +28,8 @@ template <int Tiles>
 __device__ __forceinline__ void
 project_tile(const B8 *__restrict__ x, const B8 *__restrict__ w,
              float *__restrict__ partial, int rows, int n, int split, B8 *a,
-             B8 *b, int owner = -1, const B8 *owned = nullptr) {
+             B8 *b, int owner = -1, const B8 *owned = nullptr,
+             int first_row = 0) {
   int t = threadIdx.x, wave = t / 64, lane = t % 16, group = (t / 16) % 4;
   int r = t / 16, v = t % 16, start = split * 64 + v;
   B8 ax[Tiles], bx[4];
@@ -38,7 +39,7 @@ project_tile(const B8 *__restrict__ x, const B8 *__restrict__ w,
       bx[i] = w[(n + r + i * 16) * Vectors + start + phase * 16];
 #pragma unroll
     for (int i = 0; i < Tiles; ++i) {
-      int row = r + i * 16;
+      int row = first_row + r + i * 16;
       ax[i] = row >= rows
                   ? B8{}
                   : (row == owner ? owned[v + phase * 16]
@@ -73,7 +74,7 @@ project_tile(const B8 *__restrict__ x, const B8 *__restrict__ w,
   }
 #pragma unroll
   for (int j = 0; j < Tiles; ++j) {
-    int row = j * 16 + lane;
+    int row = first_row + j * 16 + lane;
     if (row < rows)
       *reinterpret_cast<F4 *>(partial + (split * rows + row) * N + n +
                               wave * 16 + group * 4) = acc[j];
