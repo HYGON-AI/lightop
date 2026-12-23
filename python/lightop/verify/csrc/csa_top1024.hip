@@ -163,7 +163,9 @@ __global__ __launch_bounds__(256) void csa_pair_scores(Args a, unsigned *hist) {
               acc[i] =
                   __builtin_fmaf(fmaxf(dot[i], 0.f), gate[r][h][i], acc[i]);
           }
-          sums[r][p * 2 + j] = (acc[0] + acc[2]) + (acc[1] + acc[3]);
+          // Match the adjacent-head FP32 tree used by the reference scorers.
+          // Reassociating the adds can change the last selected token.
+          sums[r][p * 2 + j] = (acc[0] + acc[1]) + (acc[2] + acc[3]);
         }
       }
     }

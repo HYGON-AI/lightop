@@ -18,6 +18,36 @@ class TestTop1024Bitmap(unittest.TestCase):
             with self.subTest(width=width):
                 self.check_width(device, width)
         self.check_request_offsets(device)
+        self.check_rounding_at_cutoff(device)
+
+    def check_rounding_at_cutoff(self, device):
+        # The last two candidates contribute [1, 0, 0, 0] and [1, e, 0, e].
+        # At e=2**-24 the adjacent-head sum rounds to 1, so ID 1023 wins.
+        fp8 = torch.float8_e4m3fn
+        rows, width = 24, 131136
+        q = torch.zeros(rows, 64, 128, device=device)
+        q[:, :4, :4] = torch.eye(4, device=device)
+        q = q.to(fp8)
+        w = torch.zeros(rows, 64, device=device)
+        w[:, 0] = 1
+        lengths = torch.full((rows,), width, dtype=torch.int32, device=device)
+        table = torch.arange(width // 32, device=device, dtype=torch.int32)
+        table = table.clamp_max_(33).repeat(rows // 6, 1)
+        keys = torch.zeros(34 * 32, 128, device=device)
+        keys[:1023, 0] = 2
+        keys[1023:1025, 0] = 1
+        keys[1024, 1] = keys[1024, 3] = 1
+        flat = torch.empty(34, 4224, dtype=torch.uint8, device=device)
+        flat[:, :4096].copy_(keys.to(fp8).view(torch.uint8).view(34, 4096))
+        flat[:, 4096:].view(torch.float32).fill_(1)
+        cache = flat.view(34, 32, 1, 132)
+        expected = torch.arange(1024, device=device, dtype=torch.int32)
+        for e, last in ((0, 1023), (2**-24, 1023), (2**-23, 1024)):
+            w[:, 1] = w[:, 3] = e
+            expected[-1] = last
+            actual = csa_top1024(q, cache, w, lengths, table, width)
+            self.assertIsNotNone(actual)
+            self.assertTrue(torch.equal(actual, expected.expand(rows, -1)), e)
 
     def check_request_offsets(self, device):
         # Two four-token chains read disjoint pages with inverted rankings.
