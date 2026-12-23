@@ -773,6 +773,7 @@ setup(
             "attention/kda_conv_fg.hip",
             "verify/csrc/*.hip",
             "quant/_per_token_int8_hip.hip",
+            "norm/_rms_norm_gated_quant_hip.hip",
             "verify/csrc/*.cuh",
             "configs/*"
         ]
