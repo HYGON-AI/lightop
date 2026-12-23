@@ -48,6 +48,7 @@ _NATIVE_APIS = {"lm_faster_rmsquant"}
 
 from .rms_norm_gated_quant import (
     can_use_rms_norm_gated_sigmoid_quant_int8,
+    prepare_rms_norm_gated_sigmoid_quant_int8,
     rms_norm_gated_sigmoid_quant_int8,
 )
 from .glm_xt_ihc import (
@@ -70,6 +71,7 @@ __all__ = [
     "glm_xt_ihc_post",
     "prepare_glm_xt_ihc_weight",
     "can_use_rms_norm_gated_sigmoid_quant_int8",
+    "prepare_rms_norm_gated_sigmoid_quant_int8",
     "rms_norm_gated_sigmoid_quant_int8",
     "add_rms_norm_dynamic_quant",
     "addrmsnormdynamicquant",

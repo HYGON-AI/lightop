@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fused KDA RMSNorm(head_dim=128) + sigmoid gate + per-token INT8 quant on gfx938."""
+"""Fused KDA RMSNorm(head_dim=128) + sigmoid gate + per-token INT8 quant on gfx938.
+
+Call ``prepare_rms_norm_gated_sigmoid_quant_int8()`` once before CUDA graph capture
+so JIT compilation and library loading happen outside capture.
+"""
 
 import ctypes as ct
 import functools
@@ -22,9 +26,21 @@ def _is_gfx938_device(device_index: int) -> bool:
 
 @functools.cache
 def _launch_fn():
+    source = Path(__file__).with_name("_rms_norm_gated_quant_hip.hip")
+    if not torch.version.hip or not torch.cuda.is_available():
+        raise RuntimeError(
+            "rms_norm_gated_sigmoid_quant_int8 requires a HIP device"
+        )
+    if not _is_gfx938_device(torch.cuda.current_device()):
+        raise RuntimeError("rms_norm_gated_sigmoid_quant_int8 requires gfx938")
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            f"Warm up {source.name} via prepare_rms_norm_gated_sigmoid_quant_int8() "
+            "before CUDA graph capture"
+        )
+
     from torch.utils.cpp_extension import load
 
-    source = Path(__file__).with_name("_rms_norm_gated_quant_hip.hip")
     options = [
         "-O3",
         "-fno-fast-math",
@@ -59,16 +75,32 @@ def _launch_fn():
     return fn
 
 
+def prepare_rms_norm_gated_sigmoid_quant_int8() -> None:
+    """Compile and load the KDA fused RMSNorm+sigmoid+INT8 HIP library before graph capture."""
+    _launch_fn()
+
+
 def can_use_rms_norm_gated_sigmoid_quant_int8(
     x: torch.Tensor,
     gate: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
+    *,
+    mode: int = 1,
 ) -> bool:
     if not (
         isinstance(x, torch.Tensor)
         and isinstance(gate, torch.Tensor)
         and isinstance(weight, torch.Tensor)
+        and x.layout == torch.strided
+        and gate.layout == torch.strided
+        and weight.layout == torch.strided
+        and not x.is_nested
+        and not gate.is_nested
+        and not weight.is_nested
+        and not x.is_neg()
+        and not gate.is_neg()
+        and not weight.is_neg()
         and x.is_cuda
         and _is_gfx938_device(x.device.index)
         and gate.device == x.device
@@ -89,9 +121,16 @@ def can_use_rms_norm_gated_sigmoid_quant_int8(
         and not isinstance(eps, bool)
         and math.isfinite(eps)
         and eps > 0
+        and isinstance(mode, int)
+        and not isinstance(mode, bool)
+        and mode in (0, 1)
         and x.data_ptr() % 16 == 0
         and gate.data_ptr() % 16 == 0
         and weight.data_ptr() % 16 == 0
+        and not (
+            torch.is_grad_enabled()
+            and (x.requires_grad or gate.requires_grad or weight.requires_grad)
+        )
     ):
         return False
     rows = x.numel() // (x.shape[-2] * 128)
@@ -107,6 +146,14 @@ def rms_norm_gated_sigmoid_quant_int8(
     mode: int = 1,
 ):
     """Return (x_q [rows, heads*128] int8, scales [rows, 1] float32)."""
+    if not can_use_rms_norm_gated_sigmoid_quant_int8(x, gate, weight, eps, mode=mode):
+        raise ValueError(
+            "rms_norm_gated_sigmoid_quant_int8 requires contiguous 16-byte-aligned "
+            "bfloat16 tensors on one gfx938 device with x.ndim in (3, 4), "
+            f"x.shape[-2] in {sorted(SUPPORTED_KDA_HEADS)}, x.shape[-1] == 128, "
+            "matching gate shape/numel, weight.shape == (128,), finite eps > 0, "
+            "and mode in (0, 1)"
+        )
     heads = x.shape[-2]
     width = heads * 128
     rows = x.numel() // width

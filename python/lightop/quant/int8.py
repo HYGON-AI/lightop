@@ -11,6 +11,7 @@ from ._per_token_int8_triton import per_token_quant_int8_segments_kernel as _seg
 from ._per_token_int8_hip import (
     can_use_wide_hip_int8 as _can_use_wide_hip_int8,
     per_token_quant_int8_wide_hip as _per_token_quant_int8_wide_hip,
+    prepare_per_token_quant_int8_wide_hip,
 )
 
 from .. import op as lightop_native
@@ -30,10 +31,13 @@ if _wide_int8 is None:
         from ..lightop_per_token_int8_candidate import per_token_quant_int8_minimax_out as _wide_int8
     except ImportError:
         pass
+_VALID_INT8_METHODS = ("auto", "hip", "segments", "native", "triton")
 _wide_int8_enabled = os.environ.get("LIGHTOP_PER_TOKEN_INT8_NATIVE", "1") == "1"
-_int8_method = os.environ.get("LIGHTOP_PER_TOKEN_INT8_METHOD", "segments")
-if _int8_method not in ("segments", "native", "triton"):
-    raise ValueError("LIGHTOP_PER_TOKEN_INT8_METHOD must be segments, native, or triton")
+_int8_method = os.environ.get("LIGHTOP_PER_TOKEN_INT8_METHOD", "auto")
+if _int8_method not in _VALID_INT8_METHODS:
+    raise ValueError(
+        "LIGHTOP_PER_TOKEN_INT8_METHOD must be auto, hip, segments, native, or triton"
+    )
 
 
 try_stage_moe_int8_out = getattr(lightop_native, "try_stage_moe_int8_out", None)
@@ -45,7 +49,10 @@ def per_token_quant_int8(x, *, use_native: bool = False):
     The DeepSeek-V4 prefill workload uses a native HIP fast path for its
     BF16 ``[262144, 128]`` query matrix. MiniMax BF16 dense rows of widths
     3072, 6144 and 12288 use an exact three-segment reduction.
-    LIGHTOP_PER_TOKEN_INT8_METHOD selects segments, native, or original triton. Other inputs retain the existing
+    LIGHTOP_PER_TOKEN_INT8_METHOD selects auto (default: wide HIP on gfx938,
+    falling back to segments), hip (wide HIP on gfx938), segments, native, or
+    original triton. Call prepare_per_token_quant_int8_wide_hip() before CUDA
+    graph capture when using the wide HIP fast path. Other inputs retain the existing
     Triton implementation and its public behavior. Set use_native to
     request the native BF16 operator directly, including its supported
     wide rows on gfx936.
@@ -67,12 +74,12 @@ def per_token_quant_int8(x, *, use_native: bool = False):
         return x_q, scales
     if (
         _wide_int8_enabled
-        and _int8_method != "triton"
+        and _int8_method in ("auto", "hip")
         and _can_use_wide_hip_int8(x)
     ):
         return _per_token_quant_int8_wide_hip(x)
     if (
-        _wide_int8_enabled and _int8_method == "segments"
+        _wide_int8_enabled and _int8_method in ("auto", "segments")
         and x.ndim >= 2 and x.is_cuda and torch.version.hip is not None
         and x.dtype == torch.bfloat16 and x.is_contiguous()
         and x.shape[-1] in (3072, 6144, 12288)

@@ -37,14 +37,24 @@ def _is_gfx938_device(device_index: int) -> bool:
 
 
 def is_gfx938(t: torch.Tensor) -> bool:
-    return t.is_cuda and _is_gfx938_device(t.device.index)
+    return isinstance(t, torch.Tensor) and t.is_cuda and _is_gfx938_device(t.device.index)
 
 
 @functools.cache
 def _launch_fn():
+    source = Path(__file__).with_suffix(".hip")
+    if not torch.version.hip or not torch.cuda.is_available():
+        raise RuntimeError("Wide BF16 per-token INT8 HIP kernel requires a HIP device")
+    if not _is_gfx938_device(torch.cuda.current_device()):
+        raise RuntimeError("Wide BF16 per-token INT8 HIP kernel requires gfx938")
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            f"Warm up {source.name} via prepare_per_token_quant_int8_wide_hip() "
+            "before CUDA graph capture"
+        )
+
     from torch.utils.cpp_extension import load
 
-    source = Path(__file__).with_suffix(".hip")
     options = [
         "-O3",
         "-fno-fast-math",
@@ -75,19 +85,37 @@ def _launch_fn():
     return fn
 
 
+def prepare_per_token_quant_int8_wide_hip() -> None:
+    """Compile and load the wide BF16 per-token INT8 HIP library before graph capture."""
+    _launch_fn()
+
+
 def can_use_wide_hip_int8(x: torch.Tensor) -> bool:
-    return (
-        x.ndim >= 2
+    if not (
+        isinstance(x, torch.Tensor)
+        and x.layout == torch.strided
+        and not x.is_nested
+        and not x.is_neg()
+        and x.ndim >= 2
         and is_gfx938(x)
         and x.dtype == torch.bfloat16
         and x.is_contiguous()
         and x.shape[-1] in SUPPORTED_WIDE_BF16_WIDTHS
         and x.data_ptr() % 16 == 0
-        and x.numel() // x.shape[-1] <= 2**31 - 1
-    )
+        and not (torch.is_grad_enabled() and x.requires_grad)
+    ):
+        return False
+    rows = x.numel() // x.shape[-1]
+    return 0 <= rows <= 2**31 - 1
 
 
 def per_token_quant_int8_wide_hip(x: torch.Tensor):
+    if not can_use_wide_hip_int8(x):
+        raise ValueError(
+            "per_token_quant_int8_wide_hip requires a contiguous 16-byte-aligned "
+            "bfloat16 tensor on gfx938 with ndim >= 2 and last dim in "
+            f"{sorted(SUPPORTED_WIDE_BF16_WIDTHS)}"
+        )
     width = x.shape[-1]
     rows = x.numel() // width
     x_q = torch.empty_like(x, dtype=torch.int8)
