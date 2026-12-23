@@ -12,7 +12,8 @@ from lightop import tuning
 def devices(monkeypatch, tmp_path):
     monkeypatch.delenv("LIGHTOP_GEMM_CONFIG", raising=False)
     monkeypatch.delenv("LIGHTOP_GFX936_GEMM_CONFIG", raising=False)
-    profiles = [("gfx936", 80), ("gfx938", 64), ("gfx938", 72), ("gfx90a", 64)]
+    profiles = [("gfx936", 80), ("gfx938", 64), ("gfx938", 72), ("gfx90a", 64),
+                ("gfx946", 64), ("gfx946", 80)]
     def props(i):
         arch, cu = profiles[i]
         return SimpleNamespace(gcnArchName=arch + ":xnack-", multi_processor_count=cu)
@@ -48,6 +49,8 @@ def test_arch_cu_and_contract(devices, monkeypatch):
     assert get(20, 4096, 2048, 1) == ("lt", 64)
     assert get(20, 4096, 2048, 2) == ("lt", 72)
     assert get(20, 4096, 2048, 3) is None
+    for device in (4, 5):
+        assert get(20, 4096, 2048, device) is None
     assert get(21, 4096, 2048, 0) is None
     assert tuning.bf16_mhc_solution(20, 2048, 0) == -1
 
@@ -68,3 +71,16 @@ def test_legacy_override_is_hardware_scoped(devices, monkeypatch):
     monkeypatch.setenv("LIGHTOP_GFX936_GEMM_CONFIG", str(old))
     assert tuning.scaled_w8a8_solution(1, 2, 3, 0) == ("lt", 17)
     assert tuning.scaled_w8a8_solution(1, 2, 3, 1) is None
+
+
+def test_gfx946_no_smooth_asm(devices, monkeypatch):
+    from lightop import gemmopt
+
+    monkeypatch.setenv("LIGHTOP_GEMM_W8A8_SMOOTH", "1")
+    monkeypatch.setattr(gemmopt, "isNOt_exist_co_dir", lambda: False)
+    # Avoid carrying mocked device properties into other tests.
+    monkeypatch.setattr(gemmopt, "_smooth_asm_unsupported", gemmopt._smooth_asm_unsupported.__wrapped__)
+    a = SimpleNamespace(shape=(17, 128), ndim=2, dim=lambda: 2, is_contiguous=lambda: True,
+                        is_cuda=True, device=4, dtype=torch.int8)
+    b = SimpleNamespace(shape=(128, 64), ndim=2, dtype=torch.int8, dim=lambda: 2, is_contiguous=lambda: False)
+    assert gemmopt.gemm_w8a8_smooth(a, b, None, None, None, torch.float16) == (False, None)

@@ -94,9 +94,9 @@ def _is_smooth_gfx936_80cu(device):
 
 
 @functools.lru_cache(maxsize=None)
-def _is_smooth_gfx92a(device):
+def _smooth_asm_unsupported(device):
     properties = torch.cuda.get_device_properties(device)
-    return getattr(properties, "gcnArchName", "").partition(":")[0] == "gfx92a"
+    return getattr(properties, "gcnArchName", "").partition(":")[0] in ("gfx92a", "gfx946")
 
 
 def _try_tuned_w8a8_smooth(a, b, scale_a, scale_b, bias, out_dtype):
@@ -204,7 +204,7 @@ def gemm_w8a8_smooth(a, b, scale_a, scale_b, bias, out_dtype, *,
                 if output is not None:
                     return True, output
             if (backend == "asm" and k % 256 == 0
-                    and not _is_smooth_gfx92a(a.device) and not isNOt_exist_co_dir()):
+                    and not _smooth_asm_unsupported(a.device) and not isNOt_exist_co_dir()):
                 return True, op.gemm_w8a8_smooth_asm(
                     a, b, scale_a, scale_b, None, out_dtype, m, n, k, True, solution)
 
@@ -262,8 +262,8 @@ def gemm_w8a8_smooth(a, b, scale_a, scale_b, bias, out_dtype, *,
         else:
             return False, None
     else:
-        # gfx92a only ships the MQA code object. Let callers fall back for large M.
-        if isNOt_exist_co_dir() or (a.is_cuda and _is_smooth_gfx92a(a.device)):
+        # No Smooth ASM code objects for gfx92a or gfx946. Let callers fall back for large M.
+        if isNOt_exist_co_dir() or (a.is_cuda and _smooth_asm_unsupported(a.device)):
             return False, None
         if bias is not None:
             return False, None
@@ -1474,7 +1474,6 @@ def fused_bmm(x: torch.Tensor,                                       # [batch_si
 
     assert dtype in [
         torch.float8_e4m3fn,
-        torch.float8_e5m2,
         torch.bfloat16,
     ], f"Output dtype {dtype} is currently not supported in fused_bmm"
 

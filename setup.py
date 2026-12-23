@@ -9,7 +9,7 @@ import shlex
 import shutil
 import subprocess
 import sys
-from torch.utils.cpp_extension import BuildExtension, CUDAExtension, ROCM_HOME
+from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 from setuptools import find_packages, setup
 from setuptools.command.build_ext import build_ext
 from setuptools.command.build_py import build_py
@@ -17,10 +17,9 @@ from packaging import version
 from get_version import get_version, get_dtk_version
 
 def _get_pytorch_version_int():
-    version=torch.__version__.split('.') # '2.9.0'
-    return int(version[0])*100+int(version[1])*10+int(version[2])
+    parsed = version.parse(torch.__version__)
+    return parsed.major * 100 + parsed.minor * 10 + parsed.micro
 
-dtk_version = get_dtk_version(ROCM_HOME)
 torch_version = _get_pytorch_version_int()
 
 
@@ -43,59 +42,45 @@ def _find_rocm_home() -> Optional[str]:
     return rocm_home
 
 
-def _get_rocm_arch_flags(cflags: Optional[List[str]] = None) -> List[str]:
-    if cflags is not None:
-        for flag in cflags:
-            if 'amdgpu-target' in flag:
-                return ['-fno-gpu-rdc']
-    dtk_ver = int(str(dtk_version)[:4])  # dtk命名问题25042和2604  取前四位比较
-    if dtk_ver >= 2604:  # dtk>=26042 can support gfx938
-        #archs = os.environ.get('PYTORCH_ROCM_ARCH', 'gfx906;gfx926;gfx928;gfx936;gfx938')
-        default_archs = 'gfx928;gfx936;gfx938'
-        if dtk_ver >= 2610:
-            default_archs += ';gfx92a'
-        archs = os.environ.get('PYTORCH_ROCM_ARCH', default_archs)
+def _offload_arch_flags(*, marlin=False):
+    # DTK patch releases may be encoded as e.g. 26042 or 27041.
+    release = int(str(dtk_version)[:4])
+    explicit = os.environ.get('PYTORCH_ROCM_ARCH')
+    if explicit is None:
+        targets = ['gfx928', 'gfx936']
+        if marlin or release < 2604:
+            targets = ['gfx906', 'gfx926'] + targets
+        if release >= 2604:
+            targets.append('gfx938')
+        if release >= 2610:
+            targets.append('gfx92a')
     else:
-        archs = os.environ.get('PYTORCH_ROCM_ARCH', 'gfx906;gfx926;gfx928;gfx936')
-    flags = ['--offload-arch=%s' % arch for arch in archs.split(';')]
-    flags += ['-fno-gpu-rdc']
-    flags +=['--gpu-max-threads-per-block=1024']
-    return flags
+        targets = [target.strip() for target in explicit.split(';')]
+        if not all(targets):
+            raise ValueError('PYTORCH_ROCM_ARCH must contain non-empty semicolon-separated targets')
+        if release < 2704 and any(t.partition(':')[0] == 'gfx946' for t in targets):
+            raise ValueError('Explicit gfx946 builds require DTK 27.04 or newer')
+    return [f'--offload-arch={target}' for target in targets]
+
+
+def _get_rocm_arch_flags(cflags: Optional[List[str]] = None) -> List[str]:
+    if cflags and any('amdgpu-target' in flag for flag in cflags):
+        return ['-fno-gpu-rdc']
+    return _offload_arch_flags() + ['-fno-gpu-rdc', '--gpu-max-threads-per-block=1024']
+
 
 def _get_rocm_arch_flags_marlin_w4a8(cflags: Optional[List[str]] = None) -> List[str]:
-    dtk_ver = int(str(dtk_version)[:4])
-    if dtk_ver >= 2604:  # dtk>=26042 can support gfx938
-        default_archs = 'gfx906;gfx926;gfx928;gfx936;gfx938'
-        if dtk_ver >= 2610:
-            default_archs += ';gfx92a'
-        archs = os.environ.get('PYTORCH_ROCM_ARCH', default_archs)
-    else:
-        archs = os.environ.get('PYTORCH_ROCM_ARCH', 'gfx906;gfx926;gfx928;gfx936')
-    flags = ['--offload-arch=%s' % arch for arch in archs.split(';')]
-    flags +=['--gpu-max-threads-per-block=512']
-    flags +=['-mllvm']
-    flags +=['-enable-num-vgprs-512=true']
-    # flags +=['--save-temps']
-    return flags
-# 4 warp
+    return _offload_arch_flags(marlin=True) + [
+        '--gpu-max-threads-per-block=512', '-mllvm', '-enable-num-vgprs-512=true',
+    ]
+
+
 def _get_rocm_arch_flags_marlin_w4a16(cflags: Optional[List[str]] = None) -> List[str]:
-    dtk_ver = int(str(dtk_version)[:4])
-    if dtk_ver >= 2604:  # dtk>=26042 can support gfx938
-        default_archs = 'gfx906;gfx926;gfx928;gfx936;gfx938'
-        if dtk_ver >= 2610:
-            default_archs += ';gfx92a'
-        archs = os.environ.get('PYTORCH_ROCM_ARCH', default_archs)
-    else:
-        archs = os.environ.get('PYTORCH_ROCM_ARCH', 'gfx906;gfx926;gfx928;gfx936')
-    flags = ['--offload-arch=%s' % arch for arch in archs.split(';')]
-    flags +=['--gpu-max-threads-per-block=256']
-    # flags +=['-mllvm']
-    # flags +=['-enable-num-vgprs-512=true']
-    # flags +=['--save-temps']
-    return flags
+    return _offload_arch_flags(marlin=True) + ['--gpu-max-threads-per-block=256']
 
 
 ROCM_HOME = _find_rocm_home()
+dtk_version = get_dtk_version(ROCM_HOME)
 IS_HIP_EXTENSION = True if ((ROCM_HOME is not None) and (torch.version.hip is not None)) else False
 COMMON_HIP_FLAGS = [
     '-fPIC',
@@ -539,12 +524,14 @@ def torch_version_over2120():
     return int(version[0])*100+int(version[1])>=212
 
 def get_extensions():
+    # Validate the explicit request before hipifying any sources.
+    print('hipcc targets:', ' '.join(_offload_arch_flags()))
     extensions = []
     include_dirs = []
     define_macros = []
 
     # 全局默认编译选项
-    extra_compile_args = {'cxx': ['-O3','-ldl', '-lrocblas','-w'], 'nvcc': ['-O3','-ldl', '-lrocblas','-w','-mllvm -enable-num-vgprs-512=true', '-DHIP_ENABLE_WARP_SYNC_BUILTINS']}
+    extra_compile_args = {'cxx': ['-O3','-ldl', '-lrocblas','-w'], 'nvcc': ['-O3','-ldl', '-lrocblas','-w','-mllvm', '-enable-num-vgprs-512=true', '-DHIP_ENABLE_WARP_SYNC_BUILTINS']}
     if torch_version_over110():
         extra_compile_args['nvcc'].append('-DTORCH_VERSION_OVER_110')
     if torch_version >= 290:
