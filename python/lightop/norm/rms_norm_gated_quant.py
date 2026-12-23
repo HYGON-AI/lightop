@@ -123,7 +123,7 @@ def can_use_rms_norm_gated_sigmoid_quant_int8(
         and eps > 0
         and isinstance(mode, int)
         and not isinstance(mode, bool)
-        and mode in (0, 1)
+        and (mode in (0, 1) or (mode in (2, 4) and x.shape[-2] == 12))
         and x.data_ptr() % 16 == 0
         and gate.data_ptr() % 16 == 0
         and weight.data_ptr() % 16 == 0
@@ -152,7 +152,7 @@ def rms_norm_gated_sigmoid_quant_int8(
             "bfloat16 tensors on one gfx938 device with x.ndim in (3, 4), "
             f"x.shape[-2] in {sorted(SUPPORTED_KDA_HEADS)}, x.shape[-1] == 128, "
             "matching gate shape/numel, weight.shape == (128,), finite eps > 0, "
-            "and mode in (0, 1)"
+            "and mode in (0, 1) (or 2, 4 when heads == 12)"
         )
     heads = x.shape[-2]
     width = heads * 128

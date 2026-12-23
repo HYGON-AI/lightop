@@ -56,7 +56,7 @@ def test_public_exports() -> None:
 
 @pytest.mark.parametrize(
     "heads,mode",
-    [(12, 1), (12, 0), (24, 1), (48, 1), (96, 1)],
+    [(12, 0), (12, 1), (12, 2), (12, 4), (24, 1), (48, 1), (96, 1)],
 )
 def test_kda_rms_norm_gated_quant_all_heads(heads: int, mode: int) -> None:
     _require_gfx938()
@@ -137,9 +137,12 @@ def test_kda_rms_norm_gated_quant_rejects_invalid_inputs() -> None:
         (x, gate, w, float("nan"), 1),
         (x, gate, w, float("inf"), 1),
         (x, gate, w, True, 1),
-        (x, gate, w, 1e-6, 2),
+        (x, gate, w, 1e-6, 3),
+        (x, gate, w, 1e-6, 5),
         (x, gate, w, 1e-6, -1),
         (x, gate, w, 1e-6, True),
+        (torch.randn((4, 24, 128), device="cuda", dtype=torch.bfloat16), torch.randn((4, 24, 128), device="cuda", dtype=torch.bfloat16), w, 1e-6, 2),
+        (torch.randn((4, 24, 128), device="cuda", dtype=torch.bfloat16), torch.randn((4, 24, 128), device="cuda", dtype=torch.bfloat16), w, 1e-6, 4),
         (x_unaligned, gate, w, 1e-6, 1),
     ]
     for bx, bg, bw, beps, bmode in bad_calls:
@@ -148,7 +151,7 @@ def test_kda_rms_norm_gated_quant_rejects_invalid_inputs() -> None:
             rms_norm_gated_sigmoid_quant_int8(bx, bg, bw, beps, mode=bmode)
 
 
-def test_kda_rms_norm_gated_quant_capture_guard_and_cuda_graph_replay(
+def test_kda_rms_norm_gated_quant_capture_guard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _require_gfx938()
@@ -157,24 +160,32 @@ def test_kda_rms_norm_gated_quant_capture_guard_and_cuda_graph_replay(
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     with pytest.raises(RuntimeError, match="prepare_rms_norm_gated_sigmoid_quant_int8"):
         kda_mod._launch_fn()
-    monkeypatch.undo()
+
+
+@pytest.mark.parametrize("mode", [0, 1, 2, 4])
+def test_kda_rms_norm_gated_quant_cuda_graph_replay(mode: int) -> None:
+    _require_gfx938()
 
     prepare_rms_norm_gated_sigmoid_quant_int8()
-    x_buf = torch.randn((1, 64, 12, 128), device="cuda", dtype=torch.bfloat16)
-    g_buf = torch.randn((1, 64, 12, 128), device="cuda", dtype=torch.bfloat16)
+    x_buf = torch.randn((1, 65, 12, 128), device="cuda", dtype=torch.bfloat16)
+    g_buf = torch.randn((1, 65, 12, 128), device="cuda", dtype=torch.bfloat16)
     w_buf = torch.randn((128,), device="cuda", dtype=torch.bfloat16)
     torch.cuda.synchronize()
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        q_out, s_out = rms_norm_gated_sigmoid_quant_int8(x_buf, g_buf, w_buf, 1e-6)
+        q_out, s_out = rms_norm_gated_sigmoid_quant_int8(
+            x_buf, g_buf, w_buf, 1e-6, mode=mode
+        )
 
     nx = torch.randn_like(x_buf)
     ng = torch.randn_like(g_buf)
     x_buf.copy_(nx)
     g_buf.copy_(ng)
     graph.replay()
-    q_eager, s_eager = rms_norm_gated_sigmoid_quant_int8(nx, ng, w_buf, 1e-6)
+    q_eager, s_eager = rms_norm_gated_sigmoid_quant_int8(
+        nx, ng, w_buf, 1e-6, mode=mode
+    )
     torch.cuda.synchronize()
 
     torch.testing.assert_close(q_out, q_eager, rtol=0, atol=0)
