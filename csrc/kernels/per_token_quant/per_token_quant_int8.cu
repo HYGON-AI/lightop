@@ -227,7 +227,10 @@ void per_token_quant_int8_out(
     const int64_t width = input.size(-1);
 #ifdef USE_ROCM
     const bool wide = input.dim() == 2 &&
-        (width == 1280 || width == 1792 || width == 2048 || width == 4096 || width == 14336);
+        (width == 1280 || width == 1536 || width == 1792 || width == 2048 ||
+         width == 2688 || width == 3072 || width == 4096 || width == 4608 ||
+         width == 5376 || width == 6144 || width == 7168 || width == 12288 ||
+         width == 14336 || width == 16384);
     TORCH_CHECK(width == 128 || wide,
                 "input must have width 128 or a supported wide BF16 token layout");
 #else
@@ -280,14 +283,24 @@ void per_token_quant_int8_out(
         TORCH_CHECK(num_tokens <= std::numeric_limits<int>::max(), "too many tokens for the wide INT8 grid");
         const auto* props = at::cuda::getDeviceProperties(input.get_device());
         const std::string_view arch(props->gcnArchName);
-        TORCH_CHECK(props->warpSize == 64 && arch.substr(0, arch.find(':')) == "gfx936",
-                    "wide BF16 per-token INT8 quantization requires gfx936 wave64");
+        const auto base_arch = arch.substr(0, arch.find(':'));
+        TORCH_CHECK(props->warpSize == 64 && (base_arch == "gfx936" || base_arch == "gfx938"),
+                    "wide BF16 per-token INT8 quantization requires gfx936/gfx938 wave64");
         switch (width) {
             case 1280: launch_per_token_quant_int8_bf16_wide<1280, 256>(input, out, scales, num_tokens, stream); break;
+            case 1536: launch_per_token_quant_int8_bf16_wide<1536, 192>(input, out, scales, num_tokens, stream); break;
             case 1792: launch_per_token_quant_int8_bf16_wide<1792, 256>(input, out, scales, num_tokens, stream); break;
             case 2048: launch_per_token_quant_int8_bf16_wide<2048, 256>(input, out, scales, num_tokens, stream); break;
+            case 2688: launch_per_token_quant_int8_bf16_wide<2688, 192>(input, out, scales, num_tokens, stream); break;
+            case 3072: launch_per_token_quant_int8_bf16_wide<3072, 192>(input, out, scales, num_tokens, stream); break;
             case 4096: launch_per_token_quant_int8_bf16_wide<4096, 512>(input, out, scales, num_tokens, stream); break;
+            case 4608: launch_per_token_quant_int8_bf16_wide<4608, 320>(input, out, scales, num_tokens, stream); break;
+            case 5376: launch_per_token_quant_int8_bf16_wide<5376, 384>(input, out, scales, num_tokens, stream); break;
+            case 6144: launch_per_token_quant_int8_bf16_wide<6144, 384>(input, out, scales, num_tokens, stream); break;
+            case 7168: launch_per_token_quant_int8_bf16_wide<7168, 448>(input, out, scales, num_tokens, stream); break;
+            case 12288: launch_per_token_quant_int8_bf16_wide<12288, 512>(input, out, scales, num_tokens, stream); break;
             case 14336: launch_per_token_quant_int8_bf16_wide<14336, 512>(input, out, scales, num_tokens, stream); break;
+            case 16384: launch_per_token_quant_int8_bf16_wide<16384, 512>(input, out, scales, num_tokens, stream); break;
         }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return;

@@ -8,6 +8,10 @@ import os
 import torch
 
 from ._per_token_int8_triton import per_token_quant_int8_segments_kernel as _segments_int8
+from ._per_token_int8_hip import (
+    can_use_wide_hip_int8 as _can_use_wide_hip_int8,
+    per_token_quant_int8_wide_hip as _per_token_quant_int8_wide_hip,
+)
 
 from .. import op as lightop_native
 from .._lmslim_native.layers.gemm.int8_utils import (
@@ -61,6 +65,12 @@ def per_token_quant_int8(x, *, use_native: bool = False):
         )
         lightop_native.per_token_quant_int8_out(x_q, x, scales)
         return x_q, scales
+    if (
+        _wide_int8_enabled
+        and _int8_method != "triton"
+        and _can_use_wide_hip_int8(x)
+    ):
+        return _per_token_quant_int8_wide_hip(x)
     if (
         _wide_int8_enabled and _int8_method == "segments"
         and x.ndim >= 2 and x.is_cuda and torch.version.hip is not None
