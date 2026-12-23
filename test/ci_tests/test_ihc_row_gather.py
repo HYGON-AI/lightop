@@ -29,7 +29,17 @@ def test_ihc_row_gather():
 
     # Alternate one and two CTAs per row and reuse the same slots across
     # graph shapes. The other three ranks are prepopulated on this device.
-    for rows, bf in ((24, True), (48, False), (25, True), (7, True), (23, False)):
+    for rows, bf, force_absmax in (
+        (16, True, False),
+        (48, False, False),
+        (24, True, False),
+        (7, True, False),
+        (6, True, True),
+        (23, False, False),
+        (_ROW_CAPACITY + 1, True, False),
+        (2 * _ROW_CAPACITY, False, False),
+        (17, True, False),
+    ):
         args = (
             rand(rows, 4 * dim, bf=True),
             rand(rows, 28, 8),
@@ -45,8 +55,13 @@ def test_ihc_row_gather():
         q = torch.empty(rows, dim, dtype=torch.int8, device=d)
         s = torch.empty(rows, 1, device=d)
         local, post, _, _ = finish_gather(*args, gather_quant=(q, s))
-        epoch = flags[:rows, 4].long()
-        index = torch.arange(rows, device=d) + (epoch % 2) * _ROW_CAPACITY
+        rounds = (rows + _ROW_CAPACITY - 1) // _ROW_CAPACITY
+        active = (rows + rounds - 1) // rounds
+        ids = torch.arange(rows, device=d)
+        physical = ids % active
+        epoch = flags[:active, 4].long()
+        slot_id = (epoch[physical] + ids // active) % 2
+        latest = epoch + (rows + active - 1 - ids[:active]) // active
         reference = [[], [], []]
         for peer in range(4):
             if peer == rank:
@@ -57,6 +72,17 @@ def test_ihc_row_gather():
                     torch.full_like(q, peer),
                     rand(rows, 1),
                 )
+                if bf and (force_absmax or 4 * rows > _ROW_CAPACITY):
+                    x = values[0]
+                    x[:, 0] = 127
+                    x[:, 1] = 2.5
+                    x[:, 2] = -3.5
+                    values = x, torch.round(x.float()).to(torch.int8), torch.ones_like(s)
+                    # Poison the unused INT8 plane. Reconstruct from BF16
+                    # with an exact unit scale, including ties to even.
+                    payload = x, torch.full_like(q, -99), torch.full_like(s, 127)
+                else:
+                    payload = values
                 data = pool[peer, : 2 * slot].view(2, slot)
                 stride = _ROW_CAPACITY * dim
                 planes = (
@@ -64,14 +90,14 @@ def test_ihc_row_gather():
                     data[:, 2 * stride : 3 * stride].view(2, -1, dim),
                     data[:, 3 * stride :].view(torch.float32).view(2, -1, 1),
                 )
-                for plane, value in zip(planes, values):
-                    plane[index // _ROW_CAPACITY, index % _ROW_CAPACITY] = value
-                flags[:rows, peer] = epoch + 1
-                flags[:rows, 12 + peer] = epoch + 1
+                for plane, value in zip(planes, payload):
+                    plane[slot_id, physical] = value
+                flags[:active, peer] = latest
+                flags[:active, 12 + peer] = latest
             for parts, value in zip(reference, values):
                 parts.append(value)
         y, gate, quant, scales = finish_gather(
-            *args, fused_gather=(peers, rank, slot, bf)
+            *args, fused_gather=(peers, rank, slot, bf), fused_absmax=force_absmax
         )
         expected = [torch.cat(parts) for parts in reference]
         for actual, ref in (
@@ -81,4 +107,5 @@ def test_ihc_row_gather():
             (scales, expected[2]),
         ):
             assert torch.equal(actual.view(torch.uint8), ref.view(torch.uint8))
-        assert torch.equal(flags[:rows, 4], flags[:rows, 5])
+        assert torch.equal(flags[:active, 4], latest)
+        assert torch.equal(flags[:active, 5], latest)

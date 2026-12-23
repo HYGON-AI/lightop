@@ -8,9 +8,9 @@ from triton.language.extra import libdevice
 
 from ._jit import gfx938, tensor
 
-# Limit polling to 48 CTAs on a TP group with at least 64 CUs per rank.
+# Limit polling to one CTA per CU on a TP group with at least 64 CUs per rank.
 # Use the remaining space for FP32 scales, aligned before the next slot.
-_ROW_CAPACITY = 48
+_ROW_CAPACITY = 64
 _ROW_SLOT_BYTES = 3 * _ROW_CAPACITY * 7168 + 256
 
 
@@ -116,7 +116,16 @@ def _ihc_pull_row(
             bf = src.to(tl.pointer_type(tl.bfloat16))
             x = tl.load(bf + token * D + c, c < D, 0)
             tl.store(OutBF16 + row * D + c, x, c < D)
-        if Q:
+        if Q and BF16:
+            # The indexer already needs the BF16 payload. Reconstruct the
+            # exact INT8 operand from those bits and the producer's absmax.
+            amax = tl.load(
+                (src + 3 * CAPACITY * D).to(tl.pointer_type(tl.float32)) + token
+            )
+            q = libdevice.nearbyint(x.to(tl.float32) * (127.0 / amax)).to(tl.int8)
+            tl.store(OutQ + row * D + c, q, c < D)
+            tl.store(OutS + row, amax / 127.0)
+        elif Q:
             qsrc = src + 2 * CAPACITY * D
             other = tl.load(qsrc + token * D + c, c < D, 0)
             ss = tl.load((qsrc + CAPACITY * D).to(tl.pointer_type(tl.float32)) + token)
@@ -154,6 +163,7 @@ def _ihc_finish_rms_quant_1pass(
     OUTPUT_STRIDE: tl.constexpr = 6,
     ROW_CAPACITY: tl.constexpr = 0,
     SPLIT_BF16: tl.constexpr = False,
+    RowEpoch=None,
 ):
     # Resolve the producer slot on device on each replay. Both planes are
     # contiguous and the register layout for the RMS reduction stays intact.
@@ -172,15 +182,19 @@ def _ihc_finish_rms_quant_1pass(
     token = tl.program_id(0)
     if Peers is not None:
         # The original ring assigns one receiver per remote plane.
-        # The larger ring has one producer per row. It pulls all remote
-        # quantized rows itself and can delegate BF16 to one extra CTA.
+        # The larger ring has one producer per row. It pulls INT8, or
+        # reconstructs it locally if the remote payload is BF16 + absmax.
+        # A small grid can delegate the BF16 pull to one extra CTA.
         # Each 128 B row holds INT8 notifications [0:4], local epochs
         # [4:11] and independent early BF16 notifications [12:16].
         worker = token // TILE_ROWS
         token = token % TILE_ROWS
         me = tl.load(Peers + RANK)
         flags = (me + 2 * SLOT_BYTES).to(tl.pointer_type(tl.int32)) + token * 32
-        old = tl.load(flags + 4 + worker, volatile=True)
+        if RowEpoch is None:
+            old = tl.load(flags + 4 + worker, volatile=True)
+        else:
+            old = RowEpoch
         epoch = old.to(tl.uint32) + 1
         slot = (old & 1) * SLOT_BYTES
         slot_rows: tl.constexpr = ROW_CAPACITY if ROW_CAPACITY else 6
@@ -302,10 +316,12 @@ def _ihc_finish_rms_quant_1pass(
             local = tl.multiple_of(
                 (me + slot + q_offset).to(tl.pointer_type(tl.int8)), 16
             )
-            tl.store(local + token * D + col, qc, mask)
-            tl.store(
-                (local + slot_rows * D).to(tl.pointer_type(tl.float32)) + token, qscale
-            )
+            scale_ptr = (local + slot_rows * D).to(tl.pointer_type(tl.float32)) + token
+            if ROW_CAPACITY and GATHER_BF16 and not SPLIT_BF16:
+                tl.store(scale_ptr, absmax)
+            else:
+                tl.store(local + token * D + col, qc, mask)
+                tl.store(scale_ptr, qscale)
             _ihc_publish_row(targets, token, epoch, RANK, SLOT_BYTES, 0)
             tl.store(flags + 4, epoch.to(tl.int32))
             tl.store(OutQ + (OUTPUT_STRIDE * RANK + token) * D + col, qc, mask)
@@ -338,6 +354,78 @@ def _ihc_finish_rms_quant_1pass(
             tl.store(OutS + token, qscale)
 
 
+@triton.jit
+def _ihc_finish_rms_quant_persistent(
+    X,
+    Partial,
+    Squares,
+    Scale,
+    Base,
+    RmsW,
+    OutBF16,
+    OutQ,
+    OutS,
+    Post,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    SPLITS: tl.constexpr,
+    SPAD: tl.constexpr,
+    EPS: tl.constexpr,
+    HC_EPS: tl.constexpr,
+    MULT: tl.constexpr,
+    RMS_EPS: tl.constexpr,
+    Peers,
+    RANK: tl.constexpr,
+    SLOT_BYTES: tl.constexpr,
+    GATHER_BF16: tl.constexpr,
+    ROWS: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    STRIDE: tl.constexpr,
+):
+    # Each resident CTA owns one physical slot row on every rank. Only
+    # active rows advance their epoch, including a partial last iteration.
+    lane = tl.program_id(0)
+    me = tl.load(Peers + RANK)
+    flags = (me + 2 * SLOT_BYTES).to(tl.pointer_type(tl.int32)) + lane * 32
+    old = tl.load(flags + 4, volatile=True).to(tl.uint32)
+    for i in tl.range(0, tl.cdiv(ROWS - lane, STRIDE), num_stages=1):
+        start = i * STRIDE
+        _ihc_finish_rms_quant_1pass(
+            X + start * 4 * D,
+            Partial + start * SPLITS * 8,
+            Squares + start * SPLITS,
+            Scale,
+            Base,
+            RmsW,
+            OutBF16 + start * D,
+            OutQ + start * D,
+            OutS + start,
+            Post + start * 4,
+            D,
+            BLOCK_D,
+            SPLITS,
+            SPAD,
+            EPS,
+            HC_EPS,
+            MULT,
+            RMS_EPS,
+            False,
+            None,
+            Peers,
+            RANK,
+            SLOT_BYTES,
+            GATHER_BF16,
+            STRIDE,
+            ROWS,
+            CAPACITY,
+            False,
+            (old + i.to(tl.uint32)).to(tl.int32),
+        )
+        # Complete this row's remote reads before any wave publishes the
+        # next epoch. The other slot remains live for slower peers.
+        tl.debug_barrier()
+
+
 def finish_gather(
     residual,
     partial,
@@ -354,6 +442,7 @@ def finish_gather(
     gather_quant=None,
     gather_destination=None,
     fused_gather=None,
+    fused_absmax=False,
 ):
     """Consume local partials and publish into a group-owned, prevalidated workspace.
 
@@ -370,6 +459,8 @@ def finish_gather(
     ):
         raise ValueError("Unsupported row count for the chosen iHC transport")
     d = residual.device
+    if fused_absmax and fused_gather is None:
+        raise ValueError("Fused absmax requires a TP4 row workspace")
     if not (
         tensor(residual, d, torch.bfloat16, (tokens, 4 * dim), 16)
         and tensor(partial, d, torch.float32, (tokens, splits, 8))
@@ -391,10 +482,7 @@ def finish_gather(
     if fused_gather is not None:
         peers, rank, slot_bytes, gather_bf16 = fused_gather
         if type(slot_bytes) is int and slot_bytes == _ROW_SLOT_BYTES:
-            if (
-                tokens > _ROW_CAPACITY
-                or torch.cuda.get_device_properties(d).multi_processor_count < 64
-            ):
+            if torch.cuda.get_device_properties(d).multi_processor_count < 64:
                 raise ValueError("iHC row-wise gather exceeds the resident grid budget")
             row_capacity = _ROW_CAPACITY
         if not (
@@ -405,6 +493,7 @@ def finish_gather(
             and type(rank) is int
             and 0 <= rank < 4
             and type(gather_bf16) is bool
+            and (not fused_absmax or (row_capacity and gather_bf16))
             and (row_capacity or slot_bytes == (18 if gather_bf16 else 6) * dim + 128)
         ):
             raise ValueError("Invalid iHC TP4 gather workspace")
@@ -438,12 +527,50 @@ def finish_gather(
         raise ValueError("Invalid iHC BF16 output buffer")
     post = torch.empty((tokens, 4), device=residual.device, dtype=torch.float32)
     with torch.cuda.device(residual.device):
+        if row_capacity and tokens > row_capacity:
+            # Spread a partial last wave of rows over the entire loop. For
+            # example 65 rows use 33 CTAs, each with at most two iterations.
+            blocks = triton.cdiv(tokens, triton.cdiv(tokens, row_capacity))
+            _ihc_finish_rms_quant_persistent[(blocks,)](
+                residual,
+                partial,
+                squares,
+                scale,
+                base,
+                rms_weight,
+                out_bf16,
+                out_q,
+                out_s,
+                post,
+                dim,
+                triton.next_power_of_2(dim),
+                splits,
+                triton.next_power_of_2(splits),
+                rms_eps,
+                hc_eps,
+                magnitude,
+                rms_norm_eps,
+                peers,
+                rank,
+                slot_bytes,
+                gather_bf16,
+                tokens,
+                row_capacity,
+                blocks,
+                num_warps=8,
+                enable_fp_fusion=False,
+            )
+            return out_bf16, post, out_q, out_s
         # Reuse the registered six-row slots on the capture stream. Each
         # slot row has independent epochs. Bound the polling grid to the
         # original resident CTA count even with a large request batch.
         # Explicit planes are sized for the full batch and need no polling.
         tile = 6 if peers is not None and not row_capacity else tokens
-        split_bf16 = bool(gather_bf16 and 2 * tokens <= row_capacity)
+        # Small grids benefit from a dedicated early BF16 receiver. As
+        # the links fill, send BF16 + absmax and omit the INT8 transfer.
+        split_bf16 = bool(
+            gather_bf16 and not fused_absmax and 4 * tokens <= row_capacity
+        )
         for start in range(0, tokens, tile):
             count = min(tokens - start, tile)
             if row_capacity:
@@ -494,3 +621,5 @@ def finish_gather(
 finish_gather.supports_variable_rows = True
 finish_gather.supports_bulk_planes = True
 finish_gather.row_slot_bytes = _ROW_SLOT_BYTES
+finish_gather.supports_persistent_rows = True
+finish_gather.supports_fused_absmax = True
