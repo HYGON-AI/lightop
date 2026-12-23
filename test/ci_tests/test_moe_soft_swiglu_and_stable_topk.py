@@ -44,37 +44,83 @@ def test_public_exports() -> None:
         assert hasattr(lightop.moe, name)
 
 
-@pytest.mark.parametrize("rows", [0, 1, 17, 256, 2048])
-def test_soft_swiglu_quant_accuracy_and_edges(rows: int) -> None:
+@pytest.mark.parametrize(
+    "out_width",
+    sorted(swiglu_mod.SUPPORTED_SOFT_CLAMP_SWIGLU_OUTPUT_WIDTHS),
+)
+def test_soft_swiglu_quant_all_supported_widths(out_width: int) -> None:
     _require_gfx938()
-    torch.manual_seed(42 + rows)
-    x = torch.randn((rows, 6144), device="cuda", dtype=torch.bfloat16)
-    if rows >= 5:
-        x[0].zero_()
-        x[1].fill_(1e-4)
-        x[2].fill_(50.0)
-        x[3].fill_(-50.0)
-        x[4, 0] = 5.0
-        x[4, 3072] = 5.0
+    rows = 17
+    in_width = 2 * out_width
+    torch.manual_seed(100 + out_width)
+    x = torch.randn((rows, in_width), device="cuda", dtype=torch.bfloat16)
+    x[0].zero_()
+    x[1].fill_(1e-4)
+    x[2].fill_(50.0)
+    x[3].fill_(-50.0)
+    x[4, 0] = 5.0
+    x[4, out_width] = 5.0
+    # NaN mixed row: finite elements must still determine row scale
+    x[5].zero_()
+    x[5, 0] = 5.0
+    x[5, out_width] = 5.0
+    x[5, 8] = float("nan")
 
     assert can_use_soft_clamp_swiglu_quant_int8(x, 10.0)
     q, scales = soft_clamp_swiglu_quant_int8(x, 10.0)
     torch.cuda.synchronize()
-    assert q.shape == (rows, 3072) and q.dtype == torch.int8
+    assert q.shape == (rows, out_width) and q.dtype == torch.int8
+    assert scales.shape == (rows, 1) and scales.dtype == torch.float32
+
+    gate = 10.0 * torch.tanh(x[:, :out_width].float() / 10.0)
+    up = 10.0 * torch.tanh(x[:, out_width:].float() / 10.0)
+    y = (torch.nn.functional.silu(gate) * up).to(torch.bfloat16).float()
+    y_fin = torch.where(torch.isnan(y), torch.zeros_like(y), y)
+    mx = y_fin.abs().amax(dim=-1, keepdim=True).clamp(min=1e-10)
+    s_ref = mx / 127.0
+    q_ref = torch.round(y_fin * (127.0 / mx)).clamp(-127, 127).to(torch.int8)
+
+    assert torch.isfinite(scales).all()
+    assert (q[0] == 0).all()
+    # Row 5 finite positions must match reference scale & quant
+    s5_rel = ((scales[5] - s_ref[5]).abs() / s_ref[5].abs().clamp_min(1e-12)).item()
+    assert s5_rel <= 1e-3
+    assert abs(int(q[5, 0].item()) - int(q_ref[5, 0].item())) <= 1
+
+    # Compare all non-NaN rows
+    non_nan_rows = [r for r in range(rows) if r != 5]
+    s_rel = (
+        (scales[non_nan_rows] - s_ref[non_nan_rows]).abs()
+        / s_ref[non_nan_rows].abs().clamp_min(1e-12)
+    ).max().item()
+    q_diff = (q[non_nan_rows].int() - q_ref[non_nan_rows].int()).abs()
+    assert s_rel <= 1e-3, f"out_width={out_width} s_rel={s_rel}"
+    assert q_diff.max().item() <= 1, f"out_width={out_width} q_max={q_diff.max().item()}"
+    assert (q_diff == 0).float().mean().item() >= 0.999
+
+
+@pytest.mark.parametrize("rows,out_width,limit", [(0, 3072, 10.0), (0, 2688, 10.0), (256, 2688, 7.5), (256, 3072, 20.0), (2048, 2688, 10.0)])
+def test_soft_swiglu_quant_edges_and_custom_limits(
+    rows: int, out_width: int, limit: float
+) -> None:
+    _require_gfx938()
+    torch.manual_seed(42 + rows + out_width)
+    x = torch.randn((rows, 2 * out_width), device="cuda", dtype=torch.bfloat16)
+    assert can_use_soft_clamp_swiglu_quant_int8(x, limit)
+    q, scales = soft_clamp_swiglu_quant_int8(x, limit)
+    torch.cuda.synchronize()
+    assert q.shape == (rows, out_width) and q.dtype == torch.int8
     assert scales.shape == (rows, 1) and scales.dtype == torch.float32
     if rows == 0:
         return
 
-    gate = 10.0 * torch.tanh(x[:, :3072].float() / 10.0)
-    up = 10.0 * torch.tanh(x[:, 3072:].float() / 10.0)
+    gate = limit * torch.tanh(x[:, :out_width].float() / limit)
+    up = limit * torch.tanh(x[:, out_width:].float() / limit)
     y = (torch.nn.functional.silu(gate) * up).to(torch.bfloat16).float()
     mx = y.abs().amax(dim=-1, keepdim=True).clamp(min=1e-10)
     s_ref = mx / 127.0
     q_ref = torch.round(y * (127.0 / mx)).clamp(-127, 127).to(torch.int8)
 
-    assert torch.isfinite(scales).all()
-    if rows >= 5:
-        assert (q[0] == 0).all()
     s_rel = ((scales - s_ref).abs() / s_ref.abs().clamp_min(1e-12)).max().item()
     q_diff = (q.int() - q_ref.int()).abs()
     assert s_rel <= 1e-3
@@ -94,11 +140,14 @@ def test_soft_swiglu_quant_rejects_invalid_and_graph_replay(
         (valid.cpu(), 10.0),
         (valid.half(), 10.0),
         (valid.float(), 10.0),
-        (valid[:, :3072].contiguous(), 10.0),
+        (valid[:, :3000].contiguous(), 10.0),  # unsupported width
         (valid.t(), 10.0),
         (valid.view(2, 4, 6144), 10.0),
         (unaligned, 10.0),
-        (valid, 8.0),
+        (valid, 0.0),
+        (valid, -10.0),
+        (valid, float("nan")),
+        (valid, float("inf")),
         (valid, True),
     ]:
         assert not can_use_soft_clamp_swiglu_quant_int8(bad, lim)
@@ -114,18 +163,19 @@ def test_soft_swiglu_quant_rejects_invalid_and_graph_replay(
 
     prepare_soft_clamp_swiglu_quant_int8()
     assert is_soft_clamp_swiglu_quant_int8_prepared()
-    x_buf = torch.randn((33, 6144), device="cuda", dtype=torch.bfloat16)
-    torch.cuda.synchronize()
-    g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
-        q_out, s_out = soft_clamp_swiglu_quant_int8(x_buf, 10.0)
-    nx = torch.randn_like(x_buf)
-    x_buf.copy_(nx)
-    g.replay()
-    q_ref, s_ref = soft_clamp_swiglu_quant_int8(nx, 10.0)
-    torch.cuda.synchronize()
-    torch.testing.assert_close(q_out, q_ref, rtol=0, atol=0)
-    torch.testing.assert_close(s_out, s_ref, rtol=0, atol=0)
+    for in_w in (5376, 6144, 10752):
+        x_buf = torch.randn((33, in_w), device="cuda", dtype=torch.bfloat16)
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            q_out, s_out = soft_clamp_swiglu_quant_int8(x_buf, 10.0)
+        nx = torch.randn_like(x_buf)
+        x_buf.copy_(nx)
+        g.replay()
+        q_ref, s_ref = soft_clamp_swiglu_quant_int8(nx, 10.0)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(q_out, q_ref, rtol=0, atol=0)
+        torch.testing.assert_close(s_out, s_ref, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])

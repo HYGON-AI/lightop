@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fused 6144-wide soft-clamp SwiGLU (limit=10.0) + per-token INT8 quant on gfx938.
+"""Fused soft-clamp SwiGLU (limit * tanh(x / limit)) + per-token INT8 quant on gfx938.
+
+Supports 16 common MLP / shared-expert / MoE input widths (768..43008, output
+widths 384..21504) and arbitrary finite positive ``limit``.
 
 Call ``prepare_soft_clamp_swiglu_quant_int8()`` once before CUDA graph capture
 so JIT compilation and library loading happen outside capture.
@@ -8,9 +11,36 @@ so JIT compilation and library loading happen outside capture.
 import ctypes as ct
 import functools
 import hashlib
+import math
 from pathlib import Path
 
 import torch
+
+_FP32_MAX = 3.4028234663852886e38
+
+SUPPORTED_SOFT_CLAMP_SWIGLU_OUTPUT_WIDTHS = frozenset(
+    (
+        384,
+        768,
+        1024,
+        1344,
+        1536,
+        2048,
+        2688,
+        3072,
+        4096,
+        5376,
+        6144,
+        8192,
+        10752,
+        14336,
+        16384,
+        21504,
+    )
+)
+SUPPORTED_SOFT_CLAMP_SWIGLU_INPUT_WIDTHS = frozenset(
+    2 * w for w in SUPPORTED_SOFT_CLAMP_SWIGLU_OUTPUT_WIDTHS
+)
 
 
 @functools.cache
@@ -53,7 +83,16 @@ def _launch_fn():
         is_python_module=False,
     )
     fn = ct.CDLL(binary).launch_soft_clamp_swiglu_quant_int8
-    fn.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_int, ct.c_void_p]
+    fn.argtypes = [
+        ct.c_void_p,
+        ct.c_void_p,
+        ct.c_void_p,
+        ct.c_int,
+        ct.c_int,
+        ct.c_float,
+        ct.c_float,
+        ct.c_void_p,
+    ]
     fn.restype = ct.c_int
     return fn
 
@@ -68,6 +107,18 @@ def prepare_soft_clamp_swiglu_quant_int8() -> None:
     _launch_fn()
 
 
+def _valid_limit(limit: float) -> bool:
+    if isinstance(limit, bool) or not isinstance(limit, (float, int)):
+        return False
+    val = float(limit)
+    return (
+        math.isfinite(val)
+        and 0.0 < val <= _FP32_MAX
+        and math.isfinite(1.0 / val)
+        and (1.0 / val) <= _FP32_MAX
+    )
+
+
 def can_use_soft_clamp_swiglu_quant_int8(
     gate_up: torch.Tensor,
     limit: float = 10.0,
@@ -78,15 +129,13 @@ def can_use_soft_clamp_swiglu_quant_int8(
         and not gate_up.is_nested
         and not gate_up.is_neg()
         and gate_up.ndim == 2
-        and gate_up.shape[1] == 6144
+        and gate_up.shape[1] in SUPPORTED_SOFT_CLAMP_SWIGLU_INPUT_WIDTHS
         and gate_up.is_cuda
         and _is_gfx938_device(gate_up.device.index)
         and gate_up.dtype == torch.bfloat16
         and gate_up.is_contiguous()
         and gate_up.data_ptr() % 16 == 0
-        and isinstance(limit, (float, int))
-        and not isinstance(limit, bool)
-        and float(limit) == 10.0
+        and _valid_limit(limit)
         and not (torch.is_grad_enabled() and gate_up.requires_grad)
     ):
         return False
@@ -97,14 +146,18 @@ def soft_clamp_swiglu_quant_int8(
     gate_up: torch.Tensor,
     limit: float = 10.0,
 ):
-    """Return (x_q [rows, 3072] int8, scales [rows, 1] float32)."""
+    """Return (x_q [rows, width//2] int8, scales [rows, 1] float32)."""
     if not can_use_soft_clamp_swiglu_quant_int8(gate_up, limit):
         raise ValueError(
             "soft_clamp_swiglu_quant_int8 requires a contiguous 16-byte-aligned "
-            "2D bfloat16 tensor on gfx938 with shape [rows, 6144] and limit == 10.0"
+            "2D bfloat16 tensor on gfx938 with a supported input width "
+            f"{sorted(SUPPORTED_SOFT_CLAMP_SWIGLU_INPUT_WIDTHS)} and finite positive limit"
         )
     rows = gate_up.shape[0]
-    x_q = torch.empty((rows, 3072), device=gate_up.device, dtype=torch.int8)
+    out_width = gate_up.shape[1] // 2
+    lim = float(limit)
+    inv_lim = 1.0 / lim
+    x_q = torch.empty((rows, out_width), device=gate_up.device, dtype=torch.int8)
     scales = torch.empty((rows, 1), device=gate_up.device, dtype=torch.float32)
     if rows:
         with torch.cuda.device(gate_up.device):
@@ -115,6 +168,9 @@ def soft_clamp_swiglu_quant_int8(
                 x_q.data_ptr(),
                 scales.data_ptr(),
                 rows,
+                out_width,
+                lim,
+                inv_lim,
                 stream,
             )
             if status != 0:
