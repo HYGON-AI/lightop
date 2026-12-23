@@ -606,6 +606,7 @@ __device__ __forceinline__ void visit_keys(const float *row, int n, Visit visit)
 }
 
 // Unpack each tile before summing. A whole row can overflow either half.
+template <bool Staged>
 __global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
   constexpr unsigned words = 2;
   constexpr unsigned capacity = 5 * kBins;
@@ -688,6 +689,10 @@ __global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
 
   // Rebuild masks in column order. Large tie sets that never fit in
   // LDS keep the full-row bitmap path and the same low-index tie break.
+  // find_cut has synchronized the last histogram reads. The window scan
+  // uses sm.wave, so reuse the 4 KiB histogram to coalesce uncached writes.
+  static_assert(kBins == kK && sizeof(unsigned) == sizeof(int32_t));
+  auto *pending = reinterpret_cast<int32_t *>(sm.hist);
   constexpr int span = words * 32 * kBins;
   unsigned written = 0;
   for (int base = 0; base < n; base += span) {
@@ -711,7 +716,7 @@ __global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
       }
     }
     __syncthreads();
-    publish<true>(sm, out + written, base);
+    publish<true>(sm, (Staged ? pending : out) + written, base);
     __syncthreads();
     written += sm.size;
     if (t == 0)
@@ -720,6 +725,8 @@ __global__ __launch_bounds__(kBins) void csa_pick_long(Args a) {
     if (written == kK)
       break;
   }
+  if constexpr (Staged)
+    out[t] = pending[t];
 }
 
 template <unsigned Words>
@@ -833,7 +840,7 @@ __global__ __launch_bounds__(kBins) void csa_pick_ascending(Args a) {
 
 } // namespace selector
 
-extern "C" int csa_top1024(const Args *a, unsigned *hist, int32_t *out,
+extern "C" int csa_top1024(const Args *a, unsigned *hist, int32_t *out, int staged,
                            hipStream_t stream) {
   const int n = a->columns;
   const int span = n > UINT16_MAX ? kLongSpan : 1024;
@@ -851,8 +858,10 @@ extern "C" int csa_top1024(const Args *a, unsigned *hist, int32_t *out,
   if (status != hipSuccess)
     return status;
   selector::Args pick{a->scores, a->lengths, out, hist, n, n, groups};
-  if (n > UINT16_MAX)
-    selector::csa_pick_long<<<a->rows, 1024, 0, stream>>>(pick);
+  if (n > UINT16_MAX && staged)
+    selector::csa_pick_long<true><<<a->rows, 1024, 0, stream>>>(pick);
+  else if (n > UINT16_MAX)
+    selector::csa_pick_long<false><<<a->rows, 1024, 0, stream>>>(pick);
   else if (n <= 32768)
     selector::csa_pick_ascending<1><<<a->rows, 1024, 0, stream>>>(pick);
   else

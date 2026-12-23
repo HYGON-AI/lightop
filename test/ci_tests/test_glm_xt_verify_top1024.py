@@ -96,11 +96,16 @@ class TestVerifyLongCandidates(unittest.TestCase):
         cache = flat.view(pages, 32, 1, 132)
         rng = torch.Generator().manual_seed(17)
         order = torch.randperm(min(lens), generator=rng)
+        dest = torch.empty((2, 1024), device=device, dtype=torch.int32)
 
         def check(scores):
             flat[:, 4096:].view(torch.float32).copy_(scores.view(pages, 32))
             ids = csa_top1024(q, cache, w, counts, table, width)
             self.assertIsNotNone(ids)
+            dest.fill_(-1)
+            direct = csa_top1024(q, cache, w, counts, table, width, out=dest)
+            self.assertIs(direct, dest)
+            self.assertTrue(torch.equal(direct, ids))
             for row, n in enumerate(lens):
                 ref = torch.argsort(scores[:n], descending=row == 0, stable=True)
                 self.assertTrue(torch.equal(ids[row].cpu(), ref[:1024].sort().values))

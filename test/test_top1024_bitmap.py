@@ -75,6 +75,11 @@ class TestTop1024Bitmap(unittest.TestCase):
         scales.fill_(1)
         scales[-32:].fill_(2)
         actual = csa_top1024(query, cache, weights, counts, table, width)
+        with self.assertRaises(ValueError):
+            alias = cache.view(torch.int32).flatten()[: actual.numel()].view_as(actual)
+            csa_top1024(query, cache, weights, counts, table, width, out=alias)
+        with self.assertRaises(ValueError):
+            csa_top1024(query, cache, weights, counts, table, width, out=actual.t())
         first = torch.arange(1024, device=device, dtype=torch.int32)
         self.assertTrue(torch.equal(actual[:4], first.expand(4, -1)))
         self.assertTrue(torch.equal(actual[4:], (first + width - 1024).expand(4, -1)))
@@ -115,8 +120,10 @@ class TestTop1024Bitmap(unittest.TestCase):
         # Both halves overflow a 16-bit sum. The final 1023 highest scores
         # must be emitted after the first tied winner, even across windows.
         graph = torch.cuda.CUDAGraph()
+        dest = torch.empty_like(actual)
         with torch.cuda.graph(graph):
-            replayed = csa_top1024(query, cache, weights, counts, table, width)
+            replayed = csa_top1024(query, cache, weights, counts, table, width, out=dest)
+        self.assertIs(replayed, dest)
         for n in (width, 65535, 32769, 1025, width - 17):
             scales.fill_(1)
             scales[n - 1023:n] = 2
