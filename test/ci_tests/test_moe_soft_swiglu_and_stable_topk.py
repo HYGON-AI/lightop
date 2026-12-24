@@ -369,10 +369,112 @@ def test_soft_swiglu_quant_round_away_and_custom_luts(out_width: int) -> None:
 
     assert not can_use_soft_clamp_swiglu_quant_int8(x, 10.0, round_mode="invalid")
     assert not can_use_soft_clamp_swiglu_quant_int8(x, 10.0, luts=(gl[:10], ul))
+    assert not can_use_soft_clamp_swiglu_quant_int8(x, 10.0, activation_mode="invalid")
+    assert not can_use_soft_clamp_swiglu_quant_int8(
+        x, 10.0, luts=(gl, ul), activation_mode="w4a8_triton"
+    )
     with pytest.raises(ValueError):
         soft_clamp_swiglu_quant_int8(x, 10.0, round_mode="invalid")
     with pytest.raises(ValueError):
         soft_clamp_swiglu_quant_int8(x, 10.0, luts=(gl.half(), ul))
+    with pytest.raises(ValueError):
+        soft_clamp_swiglu_quant_int8(x, 10.0, activation_mode="invalid")
+    with pytest.raises(ValueError):
+        soft_clamp_swiglu_quant_int8(
+            x, 10.0, luts=(gl, ul), activation_mode="w4a8_triton"
+        )
+
+
+@pytest.mark.parametrize("out_width", [384, 2688, 3072, 5376, 10752])
+@pytest.mark.parametrize("limit", [7.5, 10.0, 20.0])
+def test_soft_swiglu_quant_w4a8_triton_nolut_bit_exact(
+    out_width: int, limit: float
+) -> None:
+    """Verify no-LUT activation_mode='w4a8_triton' matches Triton 2*sigmoid-1 bit-exact."""
+    _require_gfx938()
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _w4a8_lut_k(GateOut, UpOut, lim_val, inv_lim):
+        offs = tl.program_id(0) * 256 + tl.arange(0, 256)
+        raw = offs.to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
+        v = lim_val * (2.0 * tl.sigmoid(2.0 * raw * inv_lim) - 1.0)
+        tl.store(GateOut + offs, v * tl.sigmoid(v))
+        tl.store(UpOut + offs, v)
+
+    gate_lut = torch.empty(65536, device="cuda", dtype=torch.float32)
+    up_lut = torch.empty(65536, device="cuda", dtype=torch.float32)
+    _w4a8_lut_k[(256,)](gate_lut, up_lut, float(limit), 1.0 / float(limit), num_warps=4)
+
+    in_width = 2 * out_width
+    torch.manual_seed(17 + out_width)
+    x = (torch.randn((128, in_width), device="cuda", dtype=torch.float32) * 1.5).bfloat16().contiguous()
+    # Deterministic 32.5 -> 33 / -32.5 -> -33 and mixed-NaN rows
+    x[0].fill_(1.0)
+    x[0, out_width:] = 0.69921875
+    x[0, out_width] = 2.796875
+    x[1].zero_()
+    x[1, 0] = 5.0
+    x[1, out_width] = 5.0
+    x[1, 1] = float("nan")
+    x[1, out_width + 1] = 1.0
+    x[2].zero_()
+
+    swiglu_mod._LUT_CACHE.clear()
+    prepare_soft_clamp_swiglu_quant_int8(limit, activation_mode="w4a8_triton")
+    assert is_soft_clamp_swiglu_quant_int8_prepared(limit, activation_mode="w4a8_triton")
+    assert (torch.cuda.current_device(), float(limit)) not in swiglu_mod._LUT_CACHE
+
+    for round_mode in ("away", "even"):
+        q_lut, s_lut = soft_clamp_swiglu_quant_int8(
+            x, limit, round_mode=round_mode, luts=(gate_lut, up_lut), activation_mode="tanh"
+        )
+        q_alu, s_alu = soft_clamp_swiglu_quant_int8(
+            x, limit, round_mode=round_mode, activation_mode="w4a8_triton"
+        )
+        torch.cuda.synchronize()
+        torch.testing.assert_close(s_alu, s_lut, rtol=0, atol=0)
+        torch.testing.assert_close(q_alu, q_lut, rtol=0, atol=0)
+        assert q_alu[1, :4].tolist() == [127, 0, 0, 0]
+        assert (q_alu[2] == 0).all()
+        if limit == 10.0 and round_mode == "away":
+            assert q_alu[0, :4].tolist() == [127, 33, 33, 33]
+
+    # Exhaustive 65536 BF16 sweep on width=3072 (covers every possible BF16 bit pattern)
+    if out_width == 3072:
+        bits = torch.arange(65536, device="cuda", dtype=torch.int32).to(torch.uint16)
+        # Pad 65536 to 22 * 3072 = 67584
+        pad = torch.zeros(22 * 3072 - 65536, device="cuda", dtype=torch.uint16)
+        all_bf16 = torch.cat([bits, pad]).view(torch.bfloat16).view(22, 3072)
+        x_all = torch.cat([all_bf16, all_bf16.flip(1)], dim=1).contiguous()
+        q_lut, s_lut = soft_clamp_swiglu_quant_int8(
+            x_all, limit, round_mode="away", luts=(gate_lut, up_lut), activation_mode="tanh"
+        )
+        q_alu, s_alu = soft_clamp_swiglu_quant_int8(
+            x_all, limit, round_mode="away", activation_mode="w4a8_triton"
+        )
+        torch.cuda.synchronize()
+        torch.testing.assert_close(s_alu, s_lut, rtol=0, atol=0)
+        torch.testing.assert_close(q_alu, q_lut, rtol=0, atol=0)
+
+        # CUDA graph capture & replay without LUT allocation
+        buf = torch.randn((33, 6144), device="cuda", dtype=torch.bfloat16)
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            qg, sg = soft_clamp_swiglu_quant_int8(
+                buf, limit, round_mode="away", activation_mode="w4a8_triton"
+            )
+        nb = torch.randn_like(buf)
+        buf.copy_(nb)
+        g.replay()
+        qr, sr = soft_clamp_swiglu_quant_int8(
+            nb, limit, round_mode="away", activation_mode="w4a8_triton"
+        )
+        torch.cuda.synchronize()
+        torch.testing.assert_close(qg, qr, rtol=0, atol=0)
+        torch.testing.assert_close(sg, sr, rtol=0, atol=0)
 
 
 def test_stable_sigmoid_topk_renormalize_wide_dynamic_range_tolerance() -> None:

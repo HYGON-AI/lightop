@@ -23,6 +23,7 @@ import torch.nn.functional as F
 
 _FP32_MAX = 3.4028234663852886e38
 _VALID_ROUND_MODES = ("even", "away")
+_VALID_ACTIVATION_MODES = ("tanh", "w4a8_triton")
 _LUT_CACHE: dict[tuple[int, float], tuple[torch.Tensor, torch.Tensor]] = {}
 
 SUPPORTED_SOFT_CLAMP_SWIGLU_OUTPUT_WIDTHS = frozenset(
@@ -133,8 +134,9 @@ def _launch_fn():
         with_cuda=True,
         is_python_module=False,
     )
-    fn = ct.CDLL(binary).launch_soft_clamp_swiglu_quant_int8
-    fn.argtypes = [
+    lib = ct.CDLL(binary)
+    fn_lut = lib.launch_soft_clamp_swiglu_quant_int8
+    fn_lut.argtypes = [
         ct.c_void_p,
         ct.c_void_p,
         ct.c_void_p,
@@ -145,8 +147,22 @@ def _launch_fn():
         ct.c_int,
         ct.c_void_p,
     ]
-    fn.restype = ct.c_int
-    return fn
+    fn_lut.restype = ct.c_int
+
+    fn_w4a8 = lib.launch_soft_clamp_swiglu_quant_int8_w4a8
+    fn_w4a8.argtypes = [
+        ct.c_void_p,
+        ct.c_void_p,
+        ct.c_void_p,
+        ct.c_int,
+        ct.c_int,
+        ct.c_float,
+        ct.c_float,
+        ct.c_int,
+        ct.c_void_p,
+    ]
+    fn_w4a8.restype = ct.c_int
+    return fn_lut, fn_w4a8
 
 
 def _get_luts(device_index: int, lim: float) -> tuple[torch.Tensor, torch.Tensor]:
@@ -175,10 +191,17 @@ def _get_luts(device_index: int, lim: float) -> tuple[torch.Tensor, torch.Tensor
 
 
 def is_soft_clamp_swiglu_quant_int8_prepared(
-    limit: float = 10.0, device=None
+    limit: float = 10.0,
+    device=None,
+    *,
+    activation_mode: str = "tanh",
 ) -> bool:
-    """Return True when both the HIP library and (device, limit) LUT are ready."""
-    if _launch_fn.cache_info().currsize <= 0 or not _valid_limit(limit):
+    """Return True when the HIP library (and LUT if needed) are ready."""
+    if (
+        _launch_fn.cache_info().currsize <= 0
+        or not _valid_limit(limit)
+        or activation_mode not in _VALID_ACTIVATION_MODES
+    ):
         return False
     if not (torch.version.hip and torch.cuda.is_available()):
         return False
@@ -186,17 +209,29 @@ def is_soft_clamp_swiglu_quant_int8_prepared(
         dev_idx = _resolve_device_index(device)
     except ValueError:
         return False
+    if activation_mode == "w4a8_triton":
+        return True
     return (dev_idx, float(limit)) in _LUT_CACHE
 
 
-def prepare_soft_clamp_swiglu_quant_int8(limit: float = 10.0, device=None) -> None:
-    """Compile/load the HIP library and materialize the BF16 LUT before capture."""
+def prepare_soft_clamp_swiglu_quant_int8(
+    limit: float = 10.0,
+    device=None,
+    *,
+    activation_mode: str = "tanh",
+) -> None:
+    """Compile/load the HIP library (and materialize BF16 LUT for 'tanh') before capture."""
     if not _valid_limit(limit):
         raise ValueError(f"limit must be a finite positive float, got {limit!r}")
+    if activation_mode not in _VALID_ACTIVATION_MODES:
+        raise ValueError(
+            f"activation_mode must be in {_VALID_ACTIVATION_MODES}, got {activation_mode!r}"
+        )
     dev_idx = _resolve_device_index(device)
     with torch.cuda.device(dev_idx):
         _launch_fn()
-        _get_luts(dev_idx, float(limit))
+        if activation_mode == "tanh":
+            _get_luts(dev_idx, float(limit))
 
 
 def can_use_soft_clamp_swiglu_quant_int8(
@@ -205,6 +240,7 @@ def can_use_soft_clamp_swiglu_quant_int8(
     *,
     round_mode: str = "even",
     luts: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    activation_mode: str = "tanh",
 ) -> bool:
     if not (
         isinstance(gate_up, torch.Tensor)
@@ -220,7 +256,8 @@ def can_use_soft_clamp_swiglu_quant_int8(
         and gate_up.data_ptr() % 16 == 0
         and _valid_limit(limit)
         and round_mode in _VALID_ROUND_MODES
-        and _valid_luts(luts, gate_up.device)
+        and activation_mode in _VALID_ACTIVATION_MODES
+        and (luts is None if activation_mode == "w4a8_triton" else _valid_luts(luts, gate_up.device))
         and not (torch.is_grad_enabled() and gate_up.requires_grad)
     ):
         return False
@@ -233,16 +270,22 @@ def soft_clamp_swiglu_quant_int8(
     *,
     round_mode: str = "even",
     luts: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    activation_mode: str = "tanh",
 ):
     """Return (x_q [rows, width//2] int8, scales [rows, 1] float32)."""
     if not can_use_soft_clamp_swiglu_quant_int8(
-        gate_up, limit, round_mode=round_mode, luts=luts
+        gate_up,
+        limit,
+        round_mode=round_mode,
+        luts=luts,
+        activation_mode=activation_mode,
     ):
         raise ValueError(
             "soft_clamp_swiglu_quant_int8 requires a contiguous 16-byte-aligned "
             "2D bfloat16 tensor on gfx938 with a supported input width "
             f"{sorted(SUPPORTED_SOFT_CLAMP_SWIGLU_INPUT_WIDTHS)}, finite positive "
-            "limit, round_mode in ('even', 'away'), and optional fp32 [65536] luts"
+            "limit, round_mode in ('even', 'away'), activation_mode in "
+            "('tanh', 'w4a8_triton'), and optional fp32 [65536] luts (tanh only)"
         )
     rows = gate_up.shape[0]
     out_width = gate_up.shape[1] // 2
@@ -252,22 +295,35 @@ def soft_clamp_swiglu_quant_int8(
     scales = torch.empty((rows, 1), device=gate_up.device, dtype=torch.float32)
     if rows:
         with torch.cuda.device(gate_up.device):
-            fn = _launch_fn()
-            gate_lut, up_lut = (
-                luts if luts is not None else _get_luts(gate_up.device.index, lim)
-            )
+            fn_lut, fn_w4a8 = _launch_fn()
             stream = torch.cuda.current_stream(gate_up.device).cuda_stream
-            status = fn(
-                gate_up.data_ptr(),
-                gate_lut.data_ptr(),
-                up_lut.data_ptr(),
-                x_q.data_ptr(),
-                scales.data_ptr(),
-                rows,
-                out_width,
-                round_away,
-                stream,
-            )
+            if activation_mode == "w4a8_triton":
+                status = fn_w4a8(
+                    gate_up.data_ptr(),
+                    x_q.data_ptr(),
+                    scales.data_ptr(),
+                    rows,
+                    out_width,
+                    lim,
+                    1.0 / lim,
+                    round_away,
+                    stream,
+                )
+            else:
+                gate_lut, up_lut = (
+                    luts if luts is not None else _get_luts(gate_up.device.index, lim)
+                )
+                status = fn_lut(
+                    gate_up.data_ptr(),
+                    gate_lut.data_ptr(),
+                    up_lut.data_ptr(),
+                    x_q.data_ptr(),
+                    scales.data_ptr(),
+                    rows,
+                    out_width,
+                    round_away,
+                    stream,
+                )
             if status != 0:
                 raise RuntimeError(
                     f"launch_soft_clamp_swiglu_quant_int8 failed with HIP status {status}"
