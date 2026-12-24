@@ -331,3 +331,68 @@ def test_stable_sigmoid_topk_rejects_invalid_and_graph_replay(
     torch.cuda.synchronize()
     torch.testing.assert_close(i_out, i_ref, rtol=0, atol=0)
     torch.testing.assert_close(w_out, w_ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("out_width", [3072, 5376])
+def test_soft_swiglu_quant_round_away_and_custom_luts(out_width: int) -> None:
+    """Verify round_mode='away' (32.5->33, -32.5->-33) and custom FP32 LUTs."""
+    _require_gfx938()
+    in_width = 2 * out_width
+    x = torch.ones((128, in_width), device="cuda", dtype=torch.bfloat16)
+    x[:, out_width:] = 0.69921875
+    x[:, out_width] = 2.796875
+
+    q_even, s_even = soft_clamp_swiglu_quant_int8(x, 10.0, round_mode="even")
+    q_away, s_away = soft_clamp_swiglu_quant_int8(x, 10.0, round_mode="away")
+    torch.cuda.synchronize()
+    torch.testing.assert_close(s_even, s_away, rtol=0, atol=0)
+    assert q_even[0, :4].tolist() == [127, 32, 32, 32]
+    assert q_away[0, :4].tolist() == [127, 33, 33, 33]
+
+    # Negative tie: -32.5 -> -33 (away) vs -32 (even)
+    x_neg = x.clone()
+    x_neg[:, out_width + 1 :] = -0.69921875
+    q_ne, _ = soft_clamp_swiglu_quant_int8(x_neg, 10.0, round_mode="even")
+    q_na, _ = soft_clamp_swiglu_quant_int8(x_neg, 10.0, round_mode="away")
+    torch.cuda.synchronize()
+    assert q_ne[0, :4].tolist() == [127, -32, -32, -32]
+    assert q_na[0, :4].tolist() == [127, -33, -33, -33]
+
+    # Custom LUT validation & pass-through
+    gl, ul = swiglu_mod._get_luts(torch.cuda.current_device(), 10.0)
+    q_cust, s_cust = soft_clamp_swiglu_quant_int8(
+        x, 10.0, round_mode="away", luts=(gl, ul)
+    )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(q_cust, q_away, rtol=0, atol=0)
+    torch.testing.assert_close(s_cust, s_away, rtol=0, atol=0)
+
+    assert not can_use_soft_clamp_swiglu_quant_int8(x, 10.0, round_mode="invalid")
+    assert not can_use_soft_clamp_swiglu_quant_int8(x, 10.0, luts=(gl[:10], ul))
+    with pytest.raises(ValueError):
+        soft_clamp_swiglu_quant_int8(x, 10.0, round_mode="invalid")
+    with pytest.raises(ValueError):
+        soft_clamp_swiglu_quant_int8(x, 10.0, luts=(gl.half(), ul))
+
+
+def test_stable_sigmoid_topk_renormalize_wide_dynamic_range_tolerance() -> None:
+    """Reviewer P3 single-row wide dynamic-range case: IDs & unnorm bit-exact, renorm within rtol=1e-6, atol=1e-7."""
+    _require_gfx938()
+    x = torch.zeros((2048, 576), dtype=torch.bfloat16, device="cuda")
+    x[:, :8] = torch.tensor(
+        [-3.546875, -5.59375, -1.375, -4.84375, -4.84375, -7.03125, -7.71875, -7.09375],
+        device="cuda",
+    )
+    bias = torch.full((576,), -10.0, device="cuda")
+    bias[:8] = torch.arange(8, 0, -1, device="cuda") * 2.0
+
+    w_raw, ids_raw = stable_sigmoid_topk(x, bias, 8, renormalize=False)
+    w_ren, ids_ren = stable_sigmoid_topk(x, bias, 8, renormalize=True)
+    torch.cuda.synchronize()
+
+    v = x.float().sigmoid().gather(1, ids_ren.long())
+    ref = v / (v.sum(-1, keepdim=True) + 1e-20)
+    assert ids_raw[0].tolist() == [0, 1, 2, 3, 4, 5, 6, 7]
+    torch.testing.assert_close(ids_raw, ids_ren, rtol=0, atol=0)
+    torch.testing.assert_close(w_raw, v, rtol=0, atol=0)
+    torch.testing.assert_close(w_ren, ref, rtol=1e-6, atol=1e-7)

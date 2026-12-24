@@ -6,7 +6,8 @@ descending=True, stable=True)``:
 - Expert IDs and unnormalized weights (``renormalize=False``) are bit-exact
   across BF16/FP16/FP32 inputs, ties, NaN-first ordering, and ``+/-Inf``.
 - With ``renormalize=True``, selected weights are summed sequentially in TopK
-  order (``sel=0..7``), matching ``torch.sum`` within 1 FP32 ULP (<= 2.98e-8).
+  order (``sel=0..7``) rather than ``torch.sum``'s reduction tree, verified
+  within ``rtol=1e-6, atol=1e-7`` against ``torch.sum``.
 
 Call ``prepare_stable_sigmoid_topk()`` once before CUDA graph capture so JIT
 compilation and library loading happen outside capture.

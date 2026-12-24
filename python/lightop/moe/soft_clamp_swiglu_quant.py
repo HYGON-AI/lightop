@@ -2,10 +2,9 @@
 """Bit-exact BF16 LUT soft-clamp SwiGLU (limit * tanh(x / limit)) + per-token INT8 quant on gfx938.
 
 Supports 16 common MLP / shared-expert / MoE input widths (768..43008, output
-widths 384..21504) and arbitrary finite positive ``limit``. Uses precomputed
-65536-entry FP32 lookup tables per ``(device_index, limit)`` so every BF16 bit
-pattern matches ``(F.silu(limit * tanh(g / limit)) * (limit * tanh(u / limit))).bfloat16()``
-and symmetric per-token INT8 quantization bit-for-bit, including NaN -> 0.
+widths 384..21504), arbitrary finite positive ``limit``, optional ``round_mode``
+(``"even"`` ties-to-even default, or ``"away"`` ties-away-from-zero), and
+optional caller-supplied ``luts=(gate_lut, up_lut)`` FP32 ``[65536]`` tables.
 
 Call ``prepare_soft_clamp_swiglu_quant_int8(limit=10.0, device=...)`` once
 before CUDA graph capture so JIT compilation, library loading, and LUT
@@ -17,11 +16,13 @@ import functools
 import hashlib
 import math
 from pathlib import Path
+from typing import Optional, Tuple
 
 import torch
 import torch.nn.functional as F
 
 _FP32_MAX = 3.4028234663852886e38
+_VALID_ROUND_MODES = ("even", "away")
 _LUT_CACHE: dict[tuple[int, float], tuple[torch.Tensor, torch.Tensor]] = {}
 
 SUPPORTED_SOFT_CLAMP_SWIGLU_OUTPUT_WIDTHS = frozenset(
@@ -80,6 +81,27 @@ def _valid_limit(limit: float) -> bool:
     )
 
 
+def _valid_luts(luts, device: torch.device) -> bool:
+    if luts is None:
+        return True
+    if not isinstance(luts, tuple) or len(luts) != 2:
+        return False
+    for t in luts:
+        if not (
+            isinstance(t, torch.Tensor)
+            and t.layout == torch.strided
+            and not t.is_nested
+            and not t.is_neg()
+            and t.shape == (65536,)
+            and t.dtype == torch.float32
+            and t.device == device
+            and t.is_contiguous()
+            and not (torch.is_grad_enabled() and t.requires_grad)
+        ):
+            return False
+    return True
+
+
 @functools.cache
 def _launch_fn():
     source = Path(__file__).with_name("_soft_clamp_swiglu_quant_hip.hip")
@@ -120,6 +142,7 @@ def _launch_fn():
         ct.c_void_p,
         ct.c_int,
         ct.c_int,
+        ct.c_int,
         ct.c_void_p,
     ]
     fn.restype = ct.c_int
@@ -145,7 +168,6 @@ def _get_luts(device_index: int, lim: float) -> tuple[torch.Tensor, torch.Tensor
             raw = bits.view(torch.bfloat16).float()
             up_lut = (lim * torch.tanh(raw / lim)).contiguous()
             gate_lut = F.silu(up_lut).contiguous()
-            # Ensure LUT writes are visible to any subsequent capture stream.
             torch.cuda.current_stream(device_index).synchronize()
     tables = (gate_lut, up_lut)
     _LUT_CACHE[key] = tables
@@ -180,6 +202,9 @@ def prepare_soft_clamp_swiglu_quant_int8(limit: float = 10.0, device=None) -> No
 def can_use_soft_clamp_swiglu_quant_int8(
     gate_up: torch.Tensor,
     limit: float = 10.0,
+    *,
+    round_mode: str = "even",
+    luts: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> bool:
     if not (
         isinstance(gate_up, torch.Tensor)
@@ -194,6 +219,8 @@ def can_use_soft_clamp_swiglu_quant_int8(
         and gate_up.is_contiguous()
         and gate_up.data_ptr() % 16 == 0
         and _valid_limit(limit)
+        and round_mode in _VALID_ROUND_MODES
+        and _valid_luts(luts, gate_up.device)
         and not (torch.is_grad_enabled() and gate_up.requires_grad)
     ):
         return False
@@ -203,23 +230,32 @@ def can_use_soft_clamp_swiglu_quant_int8(
 def soft_clamp_swiglu_quant_int8(
     gate_up: torch.Tensor,
     limit: float = 10.0,
+    *,
+    round_mode: str = "even",
+    luts: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ):
     """Return (x_q [rows, width//2] int8, scales [rows, 1] float32)."""
-    if not can_use_soft_clamp_swiglu_quant_int8(gate_up, limit):
+    if not can_use_soft_clamp_swiglu_quant_int8(
+        gate_up, limit, round_mode=round_mode, luts=luts
+    ):
         raise ValueError(
             "soft_clamp_swiglu_quant_int8 requires a contiguous 16-byte-aligned "
             "2D bfloat16 tensor on gfx938 with a supported input width "
-            f"{sorted(SUPPORTED_SOFT_CLAMP_SWIGLU_INPUT_WIDTHS)} and finite positive limit"
+            f"{sorted(SUPPORTED_SOFT_CLAMP_SWIGLU_INPUT_WIDTHS)}, finite positive "
+            "limit, round_mode in ('even', 'away'), and optional fp32 [65536] luts"
         )
     rows = gate_up.shape[0]
     out_width = gate_up.shape[1] // 2
     lim = float(limit)
+    round_away = 1 if round_mode == "away" else 0
     x_q = torch.empty((rows, out_width), device=gate_up.device, dtype=torch.int8)
     scales = torch.empty((rows, 1), device=gate_up.device, dtype=torch.float32)
     if rows:
         with torch.cuda.device(gate_up.device):
             fn = _launch_fn()
-            gate_lut, up_lut = _get_luts(gate_up.device.index, lim)
+            gate_lut, up_lut = (
+                luts if luts is not None else _get_luts(gate_up.device.index, lim)
+            )
             stream = torch.cuda.current_stream(gate_up.device).cuda_stream
             status = fn(
                 gate_up.data_ptr(),
@@ -229,6 +265,7 @@ def soft_clamp_swiglu_quant_int8(
                 scales.data_ptr(),
                 rows,
                 out_width,
+                round_away,
                 stream,
             )
             if status != 0:

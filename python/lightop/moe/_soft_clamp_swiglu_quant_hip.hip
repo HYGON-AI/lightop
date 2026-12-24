@@ -34,17 +34,24 @@ __device__ __forceinline__ float wave_reduce_max(float mx) {
   return mx;
 }
 
+template <bool RoundAway>
 __device__ __forceinline__ int8_t quant_elem_int8(float v, float inv) {
   if (isnan(v)) {
     return static_cast<int8_t>(0);
   }
-  return static_cast<int8_t>(
-      __float2int_rn(fminf(127.0f, fmaxf(-127.0f, v * inv))));
+  const float scaled = v * inv;
+  if constexpr (RoundAway) {
+    return static_cast<int8_t>(
+        fminf(127.0f, fmaxf(-127.0f, roundf(scaled))));
+  } else {
+    return static_cast<int8_t>(
+        __float2int_rn(fminf(127.0f, fmaxf(-127.0f, scaled))));
+  }
 }
 
 // 1 wave64 per row, 4 rows per block (256 threads, zero LDS / __syncthreads).
 // Used for OutWidth <= 4096 (Packs <= 512, at most 8 items/lane).
-template <int OutWidth>
+template <int OutWidth, bool RoundAway>
 __global__ __launch_bounds__(256) void soft_clamp_swiglu_quant_wave4_kernel(
     const B8 *__restrict__ input,
     const float *__restrict__ gate_lut,
@@ -106,7 +113,7 @@ __global__ __launch_bounds__(256) void soft_clamp_swiglu_quant_wave4_kernel(
     Q8 q;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-      q[j] = quant_elem_int8(a[i][j], inv);
+      q[j] = quant_elem_int8<RoundAway>(a[i][j], inv);
     }
     out[pos + i * 64 + lane] = q;
   }
@@ -115,7 +122,7 @@ __global__ __launch_bounds__(256) void soft_clamp_swiglu_quant_wave4_kernel(
       Q8 q;
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        q[j] = quant_elem_int8(a[FullIters][j], inv);
+        q[j] = quant_elem_int8<RoundAway>(a[FullIters][j], inv);
       }
       out[pos + FullIters * 64 + lane] = q;
     }
@@ -124,7 +131,7 @@ __global__ __launch_bounds__(256) void soft_clamp_swiglu_quant_wave4_kernel(
 
 // Multi-wave block kernel (1 row per block, Waves * 64 threads).
 // Used for OutWidth > 4096 (5376..21504) to keep VGPR usage compact.
-template <int OutWidth, int Waves>
+template <int OutWidth, int Waves, bool RoundAway>
 __global__ __launch_bounds__(Waves * 64) void soft_clamp_swiglu_quant_block_kernel(
     const B8 *__restrict__ input,
     const float *__restrict__ gate_lut,
@@ -199,7 +206,7 @@ __global__ __launch_bounds__(Waves * 64) void soft_clamp_swiglu_quant_block_kern
     Q8 q;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-      q[j] = quant_elem_int8(a[i][j], inv);
+      q[j] = quant_elem_int8<RoundAway>(a[i][j], inv);
     }
     out[pos + i * Threads + tid] = q;
   }
@@ -208,7 +215,7 @@ __global__ __launch_bounds__(Waves * 64) void soft_clamp_swiglu_quant_block_kern
       Q8 q;
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        q[j] = quant_elem_int8(a[FullIters][j], inv);
+        q[j] = quant_elem_int8<RoundAway>(a[FullIters][j], inv);
       }
       out[pos + FullIters * Threads + tid] = q;
     }
@@ -220,26 +227,49 @@ __global__ __launch_bounds__(Waves * 64) void soft_clamp_swiglu_quant_block_kern
 #define DISPATCH_WAVE4(W)                                                      \
   case W: {                                                                    \
     const int blocks = (rows + 3) / 4;                                         \
-    soft_clamp_swiglu_quant_wave4_kernel<W><<<blocks, 256, 0, stream>>>(       \
-        static_cast<const B8 *>(input),                                        \
-        static_cast<const float *>(gate_lut),                                  \
-        static_cast<const float *>(up_lut),                                    \
-        static_cast<Q8 *>(out),                                                \
-        static_cast<float *>(scales),                                          \
-        rows);                                                                 \
+    if (round_away) {                                                          \
+      soft_clamp_swiglu_quant_wave4_kernel<W, true>                            \
+          <<<blocks, 256, 0, stream>>>(                                        \
+              static_cast<const B8 *>(input),                                  \
+              static_cast<const float *>(gate_lut),                            \
+              static_cast<const float *>(up_lut),                              \
+              static_cast<Q8 *>(out),                                          \
+              static_cast<float *>(scales),                                    \
+              rows);                                                           \
+    } else {                                                                   \
+      soft_clamp_swiglu_quant_wave4_kernel<W, false>                           \
+          <<<blocks, 256, 0, stream>>>(                                        \
+              static_cast<const B8 *>(input),                                  \
+              static_cast<const float *>(gate_lut),                            \
+              static_cast<const float *>(up_lut),                              \
+              static_cast<Q8 *>(out),                                          \
+              static_cast<float *>(scales),                                    \
+              rows);                                                           \
+    }                                                                          \
     break;                                                                     \
   }
 
 #define DISPATCH_BLOCK(W, WAVES)                                               \
   case W: {                                                                    \
-    soft_clamp_swiglu_quant_block_kernel<W, WAVES>                             \
-        <<<rows, (WAVES) * 64, 0, stream>>>(                                   \
-            static_cast<const B8 *>(input),                                    \
-            static_cast<const float *>(gate_lut),                              \
-            static_cast<const float *>(up_lut),                                \
-            static_cast<Q8 *>(out),                                            \
-            static_cast<float *>(scales),                                      \
-            rows);                                                             \
+    if (round_away) {                                                          \
+      soft_clamp_swiglu_quant_block_kernel<W, WAVES, true>                     \
+          <<<rows, (WAVES) * 64, 0, stream>>>(                                 \
+              static_cast<const B8 *>(input),                                  \
+              static_cast<const float *>(gate_lut),                            \
+              static_cast<const float *>(up_lut),                              \
+              static_cast<Q8 *>(out),                                          \
+              static_cast<float *>(scales),                                    \
+              rows);                                                           \
+    } else {                                                                   \
+      soft_clamp_swiglu_quant_block_kernel<W, WAVES, false>                    \
+          <<<rows, (WAVES) * 64, 0, stream>>>(                                 \
+              static_cast<const B8 *>(input),                                  \
+              static_cast<const float *>(gate_lut),                            \
+              static_cast<const float *>(up_lut),                              \
+              static_cast<Q8 *>(out),                                          \
+              static_cast<float *>(scales),                                    \
+              rows);                                                           \
+    }                                                                          \
     break;                                                                     \
   }
 
@@ -251,6 +281,7 @@ extern "C" int launch_soft_clamp_swiglu_quant_int8(
     void *scales,
     int rows,
     int out_width,
+    int round_away,
     hipStream_t stream) {
   if (rows <= 0) {
     return 0;
