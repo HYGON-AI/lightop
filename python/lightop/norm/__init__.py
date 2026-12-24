@@ -63,6 +63,12 @@ from .rms_norm_gated_quant import (
     prepare_rms_norm_gated_sigmoid_quant_int8,
     rms_norm_gated_sigmoid_quant_int8,
 )
+from .rms_norm_no_weight_hip import (
+    can_use_rms_norm_no_weight_hip,
+    is_rms_norm_no_weight_hip_prepared,
+    prepare_rms_norm_no_weight_hip,
+    rms_norm_no_weight_hip,
+)
 from .glm_xt_ihc import (
     glm_xt_ihc_pre,
     glm_xt_ihc_post,
@@ -93,6 +99,10 @@ __all__ = [
     "can_use_rms_norm_gated_sigmoid_quant_int8",
     "prepare_rms_norm_gated_sigmoid_quant_int8",
     "rms_norm_gated_sigmoid_quant_int8",
+    "can_use_rms_norm_no_weight_hip",
+    "is_rms_norm_no_weight_hip_prepared",
+    "prepare_rms_norm_no_weight_hip",
+    "rms_norm_no_weight_hip",
     "add_rms_norm_dynamic_quant",
     "addrmsnormdynamicquant",
     "rms_norm_dynamic_per_token_quant_sglang",
