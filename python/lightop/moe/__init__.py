@@ -165,6 +165,12 @@ from .minimax31_shared_w8a8 import minimax31_shared_gate_up_w8a8
 
 __all__.append("minimax31_shared_gate_up_w8a8")
 
+from .eplb_postprocess import (
+    can_use_eplb_dynamic_postprocess,
+    eplb_dynamic_postprocess,
+    is_eplb_dynamic_postprocess_prepared,
+    prepare_eplb_dynamic_postprocess,
+)
 from .soft_clamp_swiglu_quant import (
     can_use_soft_clamp_swiglu_quant_int8,
     is_soft_clamp_swiglu_quant_int8_prepared,
@@ -180,6 +186,10 @@ from .stable_routing import (
 
 __all__.extend(
     [
+        "can_use_eplb_dynamic_postprocess",
+        "eplb_dynamic_postprocess",
+        "is_eplb_dynamic_postprocess_prepared",
+        "prepare_eplb_dynamic_postprocess",
         "can_use_soft_clamp_swiglu_quant_int8",
         "is_soft_clamp_swiglu_quant_int8_prepared",
         "prepare_soft_clamp_swiglu_quant_int8",

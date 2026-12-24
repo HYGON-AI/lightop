@@ -776,6 +776,7 @@ setup(
             "norm/_ihc_finish_rms_quant_hip.hip",
             "norm/_ihc_post_reduce_hip.hip",
             "norm/_rms_norm_gated_quant_hip.hip",
+            "moe/_eplb_dynamic_postprocess_hip.hip",
             "moe/_soft_clamp_swiglu_quant_hip.hip",
             "moe/_stable_sigmoid_topk_hip.hip",
             "verify/csrc/*.cuh",
