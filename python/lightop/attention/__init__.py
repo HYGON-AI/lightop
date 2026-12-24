@@ -4,6 +4,18 @@
 """Attention APIs."""
 
 from .glm_xt_csa import glm_xt_csa_compress, glm_xt_csa_prefix_cache_
+from .csa_gather_compress import (
+    can_use_csa_gather_compress_fp8,
+    csa_gather_compress_fp8,
+    is_csa_gather_compress_fp8_prepared,
+    prepare_csa_gather_compress_fp8,
+)
+from .exact_logical_topk import (
+    can_use_exact_logical_topk,
+    exact_logical_topk,
+    is_exact_logical_topk_prepared,
+    prepare_exact_logical_topk,
+)
 from .glm_xt_csa_chain import (
     CsaChainIndex,
     CsaChainQueries,
@@ -117,6 +129,14 @@ from .rope import (
 __all__ = [
     "glm_xt_csa_compress",
     "glm_xt_csa_prefix_cache_",
+    "can_use_csa_gather_compress_fp8",
+    "csa_gather_compress_fp8",
+    "is_csa_gather_compress_fp8_prepared",
+    "prepare_csa_gather_compress_fp8",
+    "can_use_exact_logical_topk",
+    "exact_logical_topk",
+    "is_exact_logical_topk_prepared",
+    "prepare_exact_logical_topk",
     "CsaChainIndex",
     "CsaChainQueries",
     "UnsupportedCsaChainError",
