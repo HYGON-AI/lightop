@@ -46,6 +46,12 @@ from .existing import (
 
 _NATIVE_APIS = {"lm_faster_rmsquant"}
 
+from .ihc_reduce import (
+    can_use_ihc_post_reduce,
+    ihc_post_reduce,
+    is_ihc_post_reduce_prepared,
+    prepare_ihc_post_reduce,
+)
 from .rms_norm_gated_quant import (
     can_use_rms_norm_gated_sigmoid_quant_int8,
     prepare_rms_norm_gated_sigmoid_quant_int8,
@@ -70,6 +76,10 @@ __all__ = [
     "glm_xt_ihc_pre",
     "glm_xt_ihc_post",
     "prepare_glm_xt_ihc_weight",
+    "can_use_ihc_post_reduce",
+    "ihc_post_reduce",
+    "is_ihc_post_reduce_prepared",
+    "prepare_ihc_post_reduce",
     "can_use_rms_norm_gated_sigmoid_quant_int8",
     "prepare_rms_norm_gated_sigmoid_quant_int8",
     "rms_norm_gated_sigmoid_quant_int8",
