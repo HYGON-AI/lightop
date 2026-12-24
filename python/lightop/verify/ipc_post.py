@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """TP4 ReduceScatter from the registered O projection buffer, followed by iHC."""
 
-from functools import cache
+from functools import cache, partial
 
 import torch
 
@@ -11,10 +11,12 @@ from ._jit import INT, PTR, bind, gfx938, launch, tensor
 
 @cache
 def _module():
-    return bind(ipc_library("ipc_post.hip"), "lightop_ihc_ipc_post", [PTR] * 8 + [INT])
+    return bind(
+        ipc_library("ipc_post.hip"), "lightop_ihc_ipc_post_rows", [PTR] * 8 + [INT, INT]
+    )
 
 
-def ipc_post(comm_ptr, hidden, residual, post, weight):
+def ipc_post(comm_ptr, hidden, residual, post, weight, *, wide=False):
     """Collectively consume a registered [TP * M,7168] BF16 buffer on all four ranks.
 
     comm_ptr must be a live AITER IPC communicator. All ranks must use the
@@ -41,7 +43,7 @@ def ipc_post(comm_ptr, hidden, residual, post, weight):
         partial = post.new_empty((rows, 28, 8))
         squares = post.new_empty((rows, 28))
         args = hidden, residual, post, weight, updated, partial, squares
-        launch(_module(), comm_ptr, *(t.data_ptr() for t in args), rows)
+        launch(_module(), comm_ptr, *(t.data_ptr() for t in args), rows, int(wide))
     return updated, partial, squares
 
 
@@ -51,3 +53,10 @@ def prepare():
 
 
 ipc_post.supports_variable_rows = True
+
+
+# Up to nine row lanes, each with seven stripes. An integration must
+# establish that every peer has room for this polling grid before use.
+ipc_post.wide_grid = partial(ipc_post, wide=True)
+ipc_post.wide_grid.supports_variable_rows = True
+ipc_post.wide_grid.required_cus = 63
