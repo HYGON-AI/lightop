@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fused soft-clamp SwiGLU (limit * tanh(x / limit)) + per-token INT8 quant on gfx938.
+"""Bit-exact BF16 LUT soft-clamp SwiGLU (limit * tanh(x / limit)) + per-token INT8 quant on gfx938.
 
 Supports 16 common MLP / shared-expert / MoE input widths (768..43008, output
-widths 384..21504) and arbitrary finite positive ``limit``.
+widths 384..21504) and arbitrary finite positive ``limit``. Uses precomputed
+65536-entry FP32 lookup tables per ``(device_index, limit)`` so every BF16 bit
+pattern matches ``(F.silu(limit * tanh(g / limit)) * (limit * tanh(u / limit))).bfloat16()``
+and symmetric per-token INT8 quantization bit-for-bit, including NaN -> 0.
 
-Call ``prepare_soft_clamp_swiglu_quant_int8()`` once before CUDA graph capture
-so JIT compilation and library loading happen outside capture.
+Call ``prepare_soft_clamp_swiglu_quant_int8(limit=10.0, device=...)`` once
+before CUDA graph capture so JIT compilation, library loading, and LUT
+materialization happen outside capture.
 """
 
 import ctypes as ct
@@ -15,8 +19,10 @@ import math
 from pathlib import Path
 
 import torch
+import torch.nn.functional as F
 
 _FP32_MAX = 3.4028234663852886e38
+_LUT_CACHE: dict[tuple[int, float], tuple[torch.Tensor, torch.Tensor]] = {}
 
 SUPPORTED_SOFT_CLAMP_SWIGLU_OUTPUT_WIDTHS = frozenset(
     (
@@ -49,6 +55,29 @@ def _is_gfx938_device(device_index: int) -> bool:
         return False
     props = torch.cuda.get_device_properties(device_index)
     return getattr(props, "gcnArchName", "").split(":")[0] == "gfx938"
+
+
+def _resolve_device_index(device=None) -> int:
+    if device is None:
+        return torch.cuda.current_device()
+    if isinstance(device, int):
+        return device
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        raise ValueError(f"Expected a CUDA/HIP device, got {device!r}")
+    return torch.cuda.current_device() if dev.index is None else dev.index
+
+
+def _valid_limit(limit: float) -> bool:
+    if isinstance(limit, bool) or not isinstance(limit, (float, int)):
+        return False
+    val = float(limit)
+    return (
+        math.isfinite(val)
+        and 0.0 < val <= _FP32_MAX
+        and math.isfinite(1.0 / val)
+        and (1.0 / val) <= _FP32_MAX
+    )
 
 
 @functools.cache
@@ -87,36 +116,65 @@ def _launch_fn():
         ct.c_void_p,
         ct.c_void_p,
         ct.c_void_p,
+        ct.c_void_p,
+        ct.c_void_p,
         ct.c_int,
         ct.c_int,
-        ct.c_float,
-        ct.c_float,
         ct.c_void_p,
     ]
     fn.restype = ct.c_int
     return fn
 
 
-def is_soft_clamp_swiglu_quant_int8_prepared() -> bool:
-    """Return True when the HIP library is already compiled and loaded."""
-    return _launch_fn.cache_info().currsize > 0
+def _get_luts(device_index: int, lim: float) -> tuple[torch.Tensor, torch.Tensor]:
+    key = (device_index, lim)
+    tables = _LUT_CACHE.get(key)
+    if tables is not None:
+        return tables
+    with torch.cuda.device(device_index):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f"Warm up soft_clamp_swiglu_quant_int8 LUT for limit={lim} on "
+                f"cuda:{device_index} via prepare_soft_clamp_swiglu_quant_int8("
+                f"limit={lim}, device=...) before CUDA graph capture"
+            )
+        with torch.no_grad():
+            bits = torch.arange(
+                65536, device=f"cuda:{device_index}", dtype=torch.int32
+            ).to(torch.uint16)
+            raw = bits.view(torch.bfloat16).float()
+            up_lut = (lim * torch.tanh(raw / lim)).contiguous()
+            gate_lut = F.silu(up_lut).contiguous()
+            # Ensure LUT writes are visible to any subsequent capture stream.
+            torch.cuda.current_stream(device_index).synchronize()
+    tables = (gate_lut, up_lut)
+    _LUT_CACHE[key] = tables
+    return tables
 
 
-def prepare_soft_clamp_swiglu_quant_int8() -> None:
-    """Compile and load the soft-clamp SwiGLU+INT8 HIP library before graph capture."""
-    _launch_fn()
-
-
-def _valid_limit(limit: float) -> bool:
-    if isinstance(limit, bool) or not isinstance(limit, (float, int)):
+def is_soft_clamp_swiglu_quant_int8_prepared(
+    limit: float = 10.0, device=None
+) -> bool:
+    """Return True when both the HIP library and (device, limit) LUT are ready."""
+    if _launch_fn.cache_info().currsize <= 0 or not _valid_limit(limit):
         return False
-    val = float(limit)
-    return (
-        math.isfinite(val)
-        and 0.0 < val <= _FP32_MAX
-        and math.isfinite(1.0 / val)
-        and (1.0 / val) <= _FP32_MAX
-    )
+    if not (torch.version.hip and torch.cuda.is_available()):
+        return False
+    try:
+        dev_idx = _resolve_device_index(device)
+    except ValueError:
+        return False
+    return (dev_idx, float(limit)) in _LUT_CACHE
+
+
+def prepare_soft_clamp_swiglu_quant_int8(limit: float = 10.0, device=None) -> None:
+    """Compile/load the HIP library and materialize the BF16 LUT before capture."""
+    if not _valid_limit(limit):
+        raise ValueError(f"limit must be a finite positive float, got {limit!r}")
+    dev_idx = _resolve_device_index(device)
+    with torch.cuda.device(dev_idx):
+        _launch_fn()
+        _get_luts(dev_idx, float(limit))
 
 
 def can_use_soft_clamp_swiglu_quant_int8(
@@ -156,21 +214,21 @@ def soft_clamp_swiglu_quant_int8(
     rows = gate_up.shape[0]
     out_width = gate_up.shape[1] // 2
     lim = float(limit)
-    inv_lim = 1.0 / lim
     x_q = torch.empty((rows, out_width), device=gate_up.device, dtype=torch.int8)
     scales = torch.empty((rows, 1), device=gate_up.device, dtype=torch.float32)
     if rows:
         with torch.cuda.device(gate_up.device):
             fn = _launch_fn()
+            gate_lut, up_lut = _get_luts(gate_up.device.index, lim)
             stream = torch.cuda.current_stream(gate_up.device).cuda_stream
             status = fn(
                 gate_up.data_ptr(),
+                gate_lut.data_ptr(),
+                up_lut.data_ptr(),
                 x_q.data_ptr(),
                 scales.data_ptr(),
                 rows,
                 out_width,
-                lim,
-                inv_lim,
                 stream,
             )
             if status != 0:

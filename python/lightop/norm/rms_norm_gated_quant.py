@@ -160,22 +160,23 @@ def rms_norm_gated_sigmoid_quant_int8(
     x_q = torch.empty((rows, width), device=x.device, dtype=torch.int8)
     scales = torch.empty((rows, 1), device=x.device, dtype=torch.float32)
     if rows:
-        fn = _launch_fn()
-        stream = torch.cuda.current_stream(x.device).cuda_stream
-        status = fn(
-            x.data_ptr(),
-            gate.data_ptr(),
-            weight.data_ptr(),
-            x_q.data_ptr(),
-            scales.data_ptr(),
-            rows,
-            heads,
-            mode,
-            float(eps),
-            stream,
-        )
-        if status != 0:
-            raise RuntimeError(
-                f"launch_rms_norm_gated_sigmoid_quant_int8 failed with HIP status {status}"
+        with torch.cuda.device(x.device):
+            fn = _launch_fn()
+            stream = torch.cuda.current_stream(x.device).cuda_stream
+            status = fn(
+                x.data_ptr(),
+                gate.data_ptr(),
+                weight.data_ptr(),
+                x_q.data_ptr(),
+                scales.data_ptr(),
+                rows,
+                heads,
+                mode,
+                float(eps),
+                stream,
             )
+            if status != 0:
+                raise RuntimeError(
+                    f"launch_rms_norm_gated_sigmoid_quant_int8 failed with HIP status {status}"
+                )
     return x_q, scales

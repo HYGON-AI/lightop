@@ -29,6 +29,22 @@ def _require_gfx938() -> None:
         pytest.skip("gfx938 GPU required")
 
 
+def _ref_soft_swiglu_quant(x: torch.Tensor, limit: float):
+    from lightop.quant import per_token_quant_int8
+
+    out_width = x.shape[1] // 2
+    gate = limit * torch.tanh(x[:, :out_width].float() / limit)
+    up = limit * torch.tanh(x[:, out_width:].float() / limit)
+    y_bf16 = (torch.nn.functional.silu(gate) * up).to(torch.bfloat16)
+    # Independent two-step LightOp per_token_quant_int8 reference (same IEEE mx/127.0f)
+    q_lo, s_lo = per_token_quant_int8(y_bf16)
+    y = y_bf16.float()
+    y_fin = torch.where(torch.isnan(y), torch.zeros_like(y), y)
+    mx = y_fin.abs().amax(dim=-1, keepdim=True).clamp(min=1e-10)
+    s_torch = mx / 127.0
+    return q_lo, s_lo, s_torch
+
+
 def test_public_exports() -> None:
     for name in (
         "can_use_soft_clamp_swiglu_quant_int8",
@@ -60,11 +76,12 @@ def test_soft_swiglu_quant_all_supported_widths(out_width: int) -> None:
     x[3].fill_(-50.0)
     x[4, 0] = 5.0
     x[4, out_width] = 5.0
-    # NaN mixed row: finite elements must still determine row scale
+    # NaN mixed row: finite positions drive scale, NaN position must quantize to 0
     x[5].zero_()
     x[5, 0] = 5.0
     x[5, out_width] = 5.0
-    x[5, 8] = float("nan")
+    x[5, 1] = float("nan")
+    x[5, out_width + 1] = 1.0
 
     assert can_use_soft_clamp_swiglu_quant_int8(x, 10.0)
     q, scales = soft_clamp_swiglu_quant_int8(x, 10.0)
@@ -72,34 +89,66 @@ def test_soft_swiglu_quant_all_supported_widths(out_width: int) -> None:
     assert q.shape == (rows, out_width) and q.dtype == torch.int8
     assert scales.shape == (rows, 1) and scales.dtype == torch.float32
 
-    gate = 10.0 * torch.tanh(x[:, :out_width].float() / 10.0)
-    up = 10.0 * torch.tanh(x[:, out_width:].float() / 10.0)
-    y = (torch.nn.functional.silu(gate) * up).to(torch.bfloat16).float()
-    y_fin = torch.where(torch.isnan(y), torch.zeros_like(y), y)
-    mx = y_fin.abs().amax(dim=-1, keepdim=True).clamp(min=1e-10)
-    s_ref = mx / 127.0
-    q_ref = torch.round(y_fin * (127.0 / mx)).clamp(-127, 127).to(torch.int8)
-
+    q_ref, s_ref, s_torch = _ref_soft_swiglu_quant(x, 10.0)
     assert torch.isfinite(scales).all()
     assert (q[0] == 0).all()
-    # Row 5 finite positions must match reference scale & quant
-    s5_rel = ((scales[5] - s_ref[5]).abs() / s_ref[5].abs().clamp_min(1e-12)).item()
-    assert s5_rel <= 1e-3
-    assert abs(int(q[5, 0].item()) - int(q_ref[5, 0].item())) <= 1
-
-    # Compare all non-NaN rows
-    non_nan_rows = [r for r in range(rows) if r != 5]
-    s_rel = (
-        (scales[non_nan_rows] - s_ref[non_nan_rows]).abs()
-        / s_ref[non_nan_rows].abs().clamp_min(1e-12)
-    ).max().item()
-    q_diff = (q[non_nan_rows].int() - q_ref[non_nan_rows].int()).abs()
-    assert s_rel <= 1e-3, f"out_width={out_width} s_rel={s_rel}"
-    assert q_diff.max().item() <= 1, f"out_width={out_width} q_max={q_diff.max().item()}"
-    assert (q_diff == 0).float().mean().item() >= 0.999
+    assert q[5, :4].tolist() == [127, 0, 0, 0]
+    torch.testing.assert_close(scales, s_ref, rtol=0, atol=0)
+    torch.testing.assert_close(scales, s_torch, rtol=1e-6, atol=1e-7)
+    torch.testing.assert_close(q, q_ref, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("rows,out_width,limit", [(0, 3072, 10.0), (0, 2688, 10.0), (256, 2688, 7.5), (256, 3072, 20.0), (2048, 2688, 10.0)])
+@pytest.mark.parametrize("out_width", [3072, 5376])
+def test_soft_swiglu_quant_bf16_midpoint_and_nan_regressions(out_width: int) -> None:
+    """Cover reviewer P1 midpoint repros and P2 NaN->0 on both wave4 and block paths."""
+    _require_gfx938()
+    in_width = 2 * out_width
+
+    # 1. Reviewer seed=5 stress test (covers rows 941 & 3142 BF16 midpoints at width 6144)
+    torch.manual_seed(5)
+    x_rand = (
+        torch.randn((4096 if out_width == 3072 else 256, in_width), device="cuda", dtype=torch.float32)
+        * 0.55
+    ).bfloat16()
+    q_ref, s_ref, s_torch = _ref_soft_swiglu_quant(x_rand, 10.0)
+    q, s = soft_clamp_swiglu_quant_int8(x_rand, 10.0)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(s, s_ref, rtol=0, atol=0)
+    torch.testing.assert_close(s, s_torch, rtol=1e-6, atol=1e-7)
+    torch.testing.assert_close(q, q_ref, rtol=0, atol=0)
+
+    # 2. Reviewer deterministic midpoint boundary: (3.8125, 1.75) peak vs (1.0, 0.5)
+    x_det = torch.empty((128, in_width), device="cuda", dtype=torch.bfloat16)
+    x_det[:, :out_width] = 1.0
+    x_det[:, out_width:] = 0.5
+    x_det[:, 0] = 3.8125
+    x_det[:, out_width] = 1.75
+    q_ref, s_ref, s_torch = _ref_soft_swiglu_quant(x_det, 10.0)
+    q, s = soft_clamp_swiglu_quant_int8(x_det, 10.0)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(s, s_ref, rtol=0, atol=0)
+    torch.testing.assert_close(s, s_torch, rtol=1e-6, atol=1e-7)
+    torch.testing.assert_close(q, q_ref, rtol=0, atol=0)
+
+    # 3. Reviewer P2 NaN mixed row: NaN column must quantize to 0, not -127
+    x_nan = torch.zeros((128, in_width), device="cuda", dtype=torch.bfloat16)
+    x_nan[:, 0] = 5.0
+    x_nan[:, out_width] = 5.0
+    x_nan[:, 1] = float("nan")
+    x_nan[:, out_width + 1] = 1.0
+    q_ref, s_ref, s_torch = _ref_soft_swiglu_quant(x_nan, 10.0)
+    q, s = soft_clamp_swiglu_quant_int8(x_nan, 10.0)
+    torch.cuda.synchronize()
+    assert q[0, :4].tolist() == [127, 0, 0, 0]
+    torch.testing.assert_close(s, s_ref, rtol=0, atol=0)
+    torch.testing.assert_close(s, s_torch, rtol=1e-6, atol=1e-7)
+    torch.testing.assert_close(q, q_ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "rows,out_width,limit",
+    [(0, 3072, 10.0), (0, 2688, 10.0), (256, 2688, 7.5), (256, 3072, 20.0), (2048, 2688, 10.0)],
+)
 def test_soft_swiglu_quant_edges_and_custom_limits(
     rows: int, out_width: int, limit: float
 ) -> None:
@@ -114,18 +163,10 @@ def test_soft_swiglu_quant_edges_and_custom_limits(
     if rows == 0:
         return
 
-    gate = limit * torch.tanh(x[:, :out_width].float() / limit)
-    up = limit * torch.tanh(x[:, out_width:].float() / limit)
-    y = (torch.nn.functional.silu(gate) * up).to(torch.bfloat16).float()
-    mx = y.abs().amax(dim=-1, keepdim=True).clamp(min=1e-10)
-    s_ref = mx / 127.0
-    q_ref = torch.round(y * (127.0 / mx)).clamp(-127, 127).to(torch.int8)
-
-    s_rel = ((scales - s_ref).abs() / s_ref.abs().clamp_min(1e-12)).max().item()
-    q_diff = (q.int() - q_ref.int()).abs()
-    assert s_rel <= 1e-3
-    assert q_diff.max().item() <= 1
-    assert (q_diff == 0).float().mean().item() >= 0.999
+    q_ref, s_ref, s_torch = _ref_soft_swiglu_quant(x, limit)
+    torch.testing.assert_close(scales, s_ref, rtol=0, atol=0)
+    torch.testing.assert_close(scales, s_torch, rtol=1e-6, atol=1e-7)
+    torch.testing.assert_close(q, q_ref, rtol=0, atol=0)
 
 
 def test_soft_swiglu_quant_rejects_invalid_and_graph_replay(
@@ -140,7 +181,7 @@ def test_soft_swiglu_quant_rejects_invalid_and_graph_replay(
         (valid.cpu(), 10.0),
         (valid.half(), 10.0),
         (valid.float(), 10.0),
-        (valid[:, :3000].contiguous(), 10.0),  # unsupported width
+        (valid[:, :3000].contiguous(), 10.0),
         (valid.t(), 10.0),
         (valid.view(2, 4, 6144), 10.0),
         (unaligned, 10.0),
@@ -155,14 +196,23 @@ def test_soft_swiglu_quant_rejects_invalid_and_graph_replay(
             soft_clamp_swiglu_quant_int8(bad, lim)
 
     swiglu_mod._launch_fn.cache_clear()
+    swiglu_mod._LUT_CACHE.clear()
     assert not is_soft_clamp_swiglu_quant_int8_prepared()
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     with pytest.raises(RuntimeError, match="prepare_soft_clamp_swiglu_quant_int8"):
         swiglu_mod._launch_fn()
     monkeypatch.undo()
 
-    prepare_soft_clamp_swiglu_quant_int8()
-    assert is_soft_clamp_swiglu_quant_int8_prepared()
+    # Compiled library ready, but unmaterialized LUT must also reject capture
+    swiglu_mod._launch_fn()
+    assert not is_soft_clamp_swiglu_quant_int8_prepared(12.5)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(RuntimeError, match="prepare_soft_clamp_swiglu_quant_int8"):
+        swiglu_mod._get_luts(torch.cuda.current_device(), 12.5)
+    monkeypatch.undo()
+
+    prepare_soft_clamp_swiglu_quant_int8(10.0)
+    assert is_soft_clamp_swiglu_quant_int8_prepared(10.0)
     for in_w in (5376, 6144, 10752):
         x_buf = torch.randn((33, in_w), device="cuda", dtype=torch.bfloat16)
         torch.cuda.synchronize()
@@ -215,7 +265,9 @@ def test_stable_sigmoid_topk_bit_exact_ties_and_nan(
 
     for name, logits, bias in [("tie", logits_tie, bias_tie), ("mix", logits_mix, bias_mix)]:
         scores = logits.float().sigmoid()
-        _, sorted_ids = torch.sort(scores + bias.view(1, -1), dim=-1, descending=True, stable=True)
+        _, sorted_ids = torch.sort(
+            scores + bias.view(1, -1), dim=-1, descending=True, stable=True
+        )
         ref_ids = sorted_ids[:, :K]
         ref_w = scores.gather(1, ref_ids)
         if renormalize:

@@ -190,3 +190,57 @@ def test_kda_rms_norm_gated_quant_cuda_graph_replay(mode: int) -> None:
 
     torch.testing.assert_close(q_out, q_eager, rtol=0, atol=0)
     torch.testing.assert_close(s_out, s_eager, rtol=0, atol=0)
+
+
+def test_kda_gated_quant_uses_input_device_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """KDA launch must enter with torch.cuda.device(x.device) when current_device differs."""
+    _require_gfx938()
+    import lightop.norm.rms_norm_gated_quant as kda_mod
+
+    seen_devs = []
+    active_dev = [1]
+
+    class _SpyDevice:
+        def __init__(self, d):
+            self._d = d
+            self._prev = None
+
+        def __enter__(self):
+            self._prev = active_dev[0]
+            active_dev[0] = torch.device(self._d).index
+            return self
+
+        def __exit__(self, *exc):
+            active_dev[0] = self._prev
+            return False
+
+    x = torch.randn((1, 16, 12, 128), device="cuda:0", dtype=torch.bfloat16)
+    g = torch.randn_like(x)
+    w = torch.randn((128,), device="cuda:0", dtype=torch.bfloat16)
+
+    def _spy_launch():
+        seen_devs.append(active_dev[0])
+        return lambda *args: 0
+
+    monkeypatch.setattr(torch.cuda, "device", _SpyDevice)
+    monkeypatch.setattr(kda_mod, "_launch_fn", _spy_launch)
+    kda_mod.rms_norm_gated_sigmoid_quant_int8(x, g, w, 1e-6, mode=1)
+    assert seen_devs == [0]
+    monkeypatch.undo()
+
+    if torch.cuda.device_count() >= 2:
+        props1 = torch.cuda.get_device_properties(1)
+        if getattr(props1, "gcnArchName", "").split(":")[0] == "gfx938":
+            with torch.cuda.device(1):
+                x1 = torch.randn((1, 16, 12, 128), device="cuda:1", dtype=torch.bfloat16)
+                g1 = torch.randn_like(x1)
+                w1 = torch.randn((128,), device="cuda:1", dtype=torch.bfloat16)
+                q_ref, s_ref = kda_mod.rms_norm_gated_sigmoid_quant_int8(x1, g1, w1, 1e-6, mode=1)
+                torch.cuda.synchronize(1)
+            with torch.cuda.device(0):
+                q_cross, s_cross = kda_mod.rms_norm_gated_sigmoid_quant_int8(x1, g1, w1, 1e-6, mode=1)
+            torch.cuda.synchronize(1)
+            torch.testing.assert_close(q_cross, q_ref, rtol=0, atol=0)
+            torch.testing.assert_close(s_cross, s_ref, rtol=0, atol=0)

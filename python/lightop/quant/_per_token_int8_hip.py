@@ -126,18 +126,19 @@ def per_token_quant_int8_wide_hip(x: torch.Tensor):
     x_q = torch.empty_like(x, dtype=torch.int8)
     scales = torch.empty(x.shape[:-1] + (1,), device=x.device, dtype=torch.float32)
     if rows:
-        fn = _launch_fn()
-        stream = torch.cuda.current_stream(x.device).cuda_stream
-        status = fn(
-            x.data_ptr(),
-            x_q.data_ptr(),
-            scales.data_ptr(),
-            rows,
-            width,
-            stream,
-        )
-        if status != 0:
-            raise RuntimeError(
-                f"launch_per_token_quant_int8_bf16_wide failed with HIP status {status}"
+        with torch.cuda.device(x.device):
+            fn = _launch_fn()
+            stream = torch.cuda.current_stream(x.device).cuda_stream
+            status = fn(
+                x.data_ptr(),
+                x_q.data_ptr(),
+                scales.data_ptr(),
+                rows,
+                width,
+                stream,
             )
+            if status != 0:
+                raise RuntimeError(
+                    f"launch_per_token_quant_int8_bf16_wide failed with HIP status {status}"
+                )
     return x_q, scales

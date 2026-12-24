@@ -1,5 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bit-exact FP32 sigmoid + bias + stable TopK (E=576, K=8) + optional renormalize on gfx938.
+"""FP32 sigmoid + bias + stable TopK (E=576, K=8) + optional renormalize on gfx938.
+
+Parity guarantees against ``torch.sort(logits.float().sigmoid() + bias, dim=-1,
+descending=True, stable=True)``:
+- Expert IDs and unnormalized weights (``renormalize=False``) are bit-exact
+  across BF16/FP16/FP32 inputs, ties, NaN-first ordering, and ``+/-Inf``.
+- With ``renormalize=True``, selected weights are summed sequentially in TopK
+  order (``sel=0..7``), matching ``torch.sum`` within 1 FP32 ULP (<= 2.98e-8).
 
 Call ``prepare_stable_sigmoid_topk()`` once before CUDA graph capture so JIT
 compilation and library loading happen outside capture.

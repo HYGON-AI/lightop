@@ -3,6 +3,7 @@
 
 """INT8 quantization APIs."""
 
+from contextlib import nullcontext
 import os
 
 import torch
@@ -58,59 +59,61 @@ def per_token_quant_int8(x, *, use_native: bool = False):
     request the native BF16 operator directly, including its supported
     wide rows on gfx936.
     """
-    if use_native or (
-        x.ndim >= 1
-        and x.is_cuda
-        and torch.version.hip is not None
-        and x.dtype == torch.bfloat16
-        and x.is_contiguous()
-        and x.shape[-1] == 128
-        and x.numel() // 128 == 262144
-    ):
-        x_q = torch.empty_like(x, device=x.device, dtype=torch.int8)
-        scales = torch.empty(
-            x.shape[:-1] + (1,), device=x.device, dtype=torch.float32
-        )
-        lightop_native.per_token_quant_int8_out(x_q, x, scales)
-        return x_q, scales
-    if (
-        _wide_int8_enabled
-        and _int8_method in ("auto", "hip")
-        and _can_use_wide_hip_int8(x)
-        and not (
-            _int8_method == "auto"
-            and torch.cuda.is_current_stream_capturing()
-            and not _is_wide_hip_int8_prepared()
-        )
-    ):
-        return _per_token_quant_int8_wide_hip(x)
-    if (
-        _wide_int8_enabled and _int8_method in ("auto", "segments")
-        and x.ndim >= 2 and x.is_cuda and torch.version.hip is not None
-        and x.dtype == torch.bfloat16 and x.is_contiguous()
-        and x.shape[-1] in (3072, 6144, 12288)
-    ):
-        rows, width = x.numel() // x.shape[-1], x.shape[-1]
-        x_q = torch.empty_like(x, dtype=torch.int8)
-        scales = torch.empty(x.shape[:-1] + (1,), device=x.device, dtype=torch.float32)
-        if rows:
-            warps = (2 if rows >= 512 else 8) if width == 3072 else (4 if width == 6144 else 8)
-            _segments_int8[(rows,)](x, x_q, scales, D=width, B=width // 3,
-                                   num_warps=warps, num_stages=1)
-        return x_q, scales
-    if (
-        _wide_int8_enabled and _int8_method == "native" and _wide_int8 is not None
-        and x.ndim >= 2 and x.is_cuda and torch.version.hip is not None
-        and x.dtype == torch.bfloat16 and x.is_contiguous()
-        and x.shape[-1] in (3072, 6144)
-        and x.numel() // x.shape[-1] >= 1024
-        and x.data_ptr() % 16 == 0
-    ):
-        x_q = torch.empty_like(x, dtype=torch.int8)
-        scales = torch.empty(x.shape[:-1] + (1,), device=x.device, dtype=torch.float32)
-        _wide_int8(x_q, x, scales, 64)
-        return x_q, scales
-    return _per_token_quant_int8_triton(x)
+    ctx = torch.cuda.device(x.device) if x.is_cuda else nullcontext()
+    with ctx:
+        if use_native or (
+            x.ndim >= 1
+            and x.is_cuda
+            and torch.version.hip is not None
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and x.shape[-1] == 128
+            and x.numel() // 128 == 262144
+        ):
+            x_q = torch.empty_like(x, device=x.device, dtype=torch.int8)
+            scales = torch.empty(
+                x.shape[:-1] + (1,), device=x.device, dtype=torch.float32
+            )
+            lightop_native.per_token_quant_int8_out(x_q, x, scales)
+            return x_q, scales
+        if (
+            _wide_int8_enabled
+            and _int8_method in ("auto", "hip")
+            and _can_use_wide_hip_int8(x)
+            and not (
+                _int8_method == "auto"
+                and torch.cuda.is_current_stream_capturing()
+                and not _is_wide_hip_int8_prepared()
+            )
+        ):
+            return _per_token_quant_int8_wide_hip(x)
+        if (
+            _wide_int8_enabled and _int8_method in ("auto", "segments")
+            and x.ndim >= 2 and x.is_cuda and torch.version.hip is not None
+            and x.dtype == torch.bfloat16 and x.is_contiguous()
+            and x.shape[-1] in (3072, 6144, 12288)
+        ):
+            rows, width = x.numel() // x.shape[-1], x.shape[-1]
+            x_q = torch.empty_like(x, dtype=torch.int8)
+            scales = torch.empty(x.shape[:-1] + (1,), device=x.device, dtype=torch.float32)
+            if rows:
+                warps = (2 if rows >= 512 else 8) if width == 3072 else (4 if width == 6144 else 8)
+                _segments_int8[(rows,)](x, x_q, scales, D=width, B=width // 3,
+                                       num_warps=warps, num_stages=1)
+            return x_q, scales
+        if (
+            _wide_int8_enabled and _int8_method == "native" and _wide_int8 is not None
+            and x.ndim >= 2 and x.is_cuda and torch.version.hip is not None
+            and x.dtype == torch.bfloat16 and x.is_contiguous()
+            and x.shape[-1] in (3072, 6144)
+            and x.numel() // x.shape[-1] >= 1024
+            and x.data_ptr() % 16 == 0
+        ):
+            x_q = torch.empty_like(x, dtype=torch.int8)
+            scales = torch.empty(x.shape[:-1] + (1,), device=x.device, dtype=torch.float32)
+            _wide_int8(x_q, x, scales, 64)
+            return x_q, scales
+        return _per_token_quant_int8_triton(x)
 
 
 def per_token_dynamic_quant_int8(

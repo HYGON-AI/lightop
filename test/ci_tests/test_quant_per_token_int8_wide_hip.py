@@ -281,3 +281,96 @@ def test_wide_hip_nan_mixed_row_all_widths(width: int) -> None:
     assert s_hip[0, 0].item() == 2.0 and q_hip[0, 0].item() == 127
     fin = torch.isfinite(x) & torch.isfinite(s_ref)
     torch.testing.assert_close(q_hip[fin], q_ref[fin], rtol=0, atol=0)
+
+
+def test_wide_hip_uses_input_device_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When current_device != x.device, capture check and launch must use x.device."""
+    _require_gfx938()
+    import lightop.quant._per_token_int8_hip as hip_mod
+    import lightop.quant.int8 as int8_mod
+
+    # 1. Always-run unit test via device context spy (works on 1 or more GPUs)
+    seen_capture_devs = []
+    seen_launch_devs = []
+    orig_device = torch.cuda.device
+    active_dev = [0]
+
+    class _SpyDevice:
+        def __init__(self, d):
+            self._d = d
+            self._prev = None
+
+        def __enter__(self):
+            self._prev = active_dev[0]
+            active_dev[0] = torch.device(self._d).index
+            return self
+
+        def __exit__(self, *exc):
+            active_dev[0] = self._prev
+            return False
+
+    x = torch.randn((16, 7168), device="cuda:0", dtype=torch.bfloat16)
+    hip_mod._launch_fn.cache_clear()
+    monkeypatch.setattr(int8_mod, "_int8_method", "auto")
+    monkeypatch.setattr(int8_mod, "_wide_int8_enabled", True)
+    monkeypatch.setattr(torch.cuda, "device", _SpyDevice)
+    monkeypatch.setattr(
+        torch.cuda,
+        "is_current_stream_capturing",
+        lambda: (seen_capture_devs.append(active_dev[0]) or True),
+    )
+    active_dev[0] = 1  # Simulate mismatched current device != x.device (0)
+    q, sc = int8_mod.per_token_quant_int8(x)
+    assert seen_capture_devs == [0]
+    assert q.shape == (16, 7168)
+    monkeypatch.undo()
+
+    # Verify per_token_quant_int8_wide_hip enters x.device before _launch_fn
+    def _spy_launch():
+        seen_launch_devs.append(active_dev[0])
+        return lambda *args: 0
+
+    monkeypatch.setattr(torch.cuda, "device", _SpyDevice)
+    monkeypatch.setattr(hip_mod, "_launch_fn", _spy_launch)
+    active_dev[0] = 1
+    hip_mod.per_token_quant_int8_wide_hip(x)
+    assert seen_launch_devs == [0]
+    monkeypatch.undo()
+
+    # 2. Real 2-GPU test when >= 2 gfx938 devices are visible
+    if torch.cuda.device_count() >= 2:
+        props1 = torch.cuda.get_device_properties(1)
+        if getattr(props1, "gcnArchName", "").split(":")[0] == "gfx938":
+            with orig_device(1):
+                x1 = torch.randn((9, 7168), device="cuda:1", dtype=torch.bfloat16)
+                # Warm up fallback Triton path on device 1
+                hip_mod._launch_fn.cache_clear()
+                monkeypatch.setattr(int8_mod, "_int8_method", "triton")
+                q_ref, s_ref = int8_mod.per_token_quant_int8(x1)
+                torch.cuda.synchronize(1)
+
+                monkeypatch.setattr(int8_mod, "_int8_method", "auto")
+                s1 = torch.cuda.Stream(device=1)
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.stream(s1):
+                    with torch.cuda.graph(g, stream=s1):
+                        # Switch thread current_device to 0 while capturing on device 1
+                        with orig_device(0):
+                            q_cap, s_cap = int8_mod.per_token_quant_int8(x1)
+                assert not hip_mod.is_wide_hip_int8_prepared()
+                with torch.cuda.stream(s1):
+                    g.replay()
+                s1.synchronize()
+                torch.testing.assert_close(q_cap, q_ref, rtol=0, atol=0)
+                torch.testing.assert_close(s_cap, s_ref, rtol=0, atol=0)
+
+            # Warm up Wide HIP and run on cuda:1 while current_device is cuda:0
+            with orig_device(1):
+                hip_mod.prepare_per_token_quant_int8_wide_hip()
+            with orig_device(0):
+                q_warm, s_warm = int8_mod.per_token_quant_int8(x1)
+            torch.cuda.synchronize(1)
+            torch.testing.assert_close(q_warm, q_ref, rtol=0, atol=0)
+            torch.testing.assert_close(s_warm, s_ref, rtol=0, atol=0)
+            del g, s1
+            torch.cuda.set_device(0)
