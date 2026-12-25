@@ -38,25 +38,13 @@ __device__ __forceinline__ float subwarp_sum_shfl_down(float val) {
 }
 
 template <int HiddenSize>
-__global__ __launch_bounds__(256) void rms_norm_no_weight_small_kernel(
-    const B8 *__restrict__ x,
-    B8 *__restrict__ out,
-    int64_t rows,
-    float eps) {
+__device__ __forceinline__ B8 rms_norm_no_weight_compute(B8 v, float eps) {
   constexpr int kVec = 8;
   constexpr int kThreadsPerRow = HiddenSize / kVec;
-  constexpr int kRowsPerBlock = 256 / kThreadsPerRow;
   static_assert(HiddenSize == kThreadsPerRow * kVec);
   static_assert(kThreadsPerRow <= 64 && (64 % kThreadsPerRow) == 0);
 
   const int lane = threadIdx.x & (kThreadsPerRow - 1);
-  const int row_in_blk = threadIdx.x / kThreadsPerRow;
-  const int64_t row =
-      static_cast<int64_t>(blockIdx.x) * kRowsPerBlock + row_in_blk;
-  if (row >= rows) return;
-
-  const int64_t idx = row * kThreadsPerRow + lane;
-  const B8 v = x[idx];
   float f[kVec];
   float sq = 0.0f;
 #pragma unroll
@@ -79,7 +67,62 @@ __global__ __launch_bounds__(256) void rms_norm_no_weight_small_kernel(
     res[j] = p[0];
     res[j + 1] = p[1];
   }
-  out[idx] = res;
+  return res;
+}
+
+template <int HiddenSize>
+__global__ __launch_bounds__(256) void rms_norm_no_weight_small_kernel(
+    const B8 *__restrict__ x,
+    B8 *__restrict__ out,
+    int64_t rows,
+    float eps) {
+  constexpr int kThreadsPerRow = HiddenSize / 8;
+  constexpr int kRowsPerBlock = 256 / kThreadsPerRow;
+  const int lane = threadIdx.x & (kThreadsPerRow - 1);
+  const int row_in_blk = threadIdx.x / kThreadsPerRow;
+  const int64_t row =
+      static_cast<int64_t>(blockIdx.x) * kRowsPerBlock + row_in_blk;
+  if (row >= rows) return;
+
+  const int64_t idx = row * kThreadsPerRow + lane;
+  out[idx] = rms_norm_no_weight_compute<HiddenSize>(x[idx], eps);
+}
+
+// Single-pointer specialization for exact in-place execution (out == x) so no
+// __restrict__ aliasing assumption is ever violated.
+template <int HiddenSize>
+__global__ __launch_bounds__(256) void rms_norm_no_weight_small_inplace_kernel(
+    B8 *__restrict__ inout,
+    int64_t rows,
+    float eps) {
+  constexpr int kThreadsPerRow = HiddenSize / 8;
+  constexpr int kRowsPerBlock = 256 / kThreadsPerRow;
+  const int lane = threadIdx.x & (kThreadsPerRow - 1);
+  const int row_in_blk = threadIdx.x / kThreadsPerRow;
+  const int64_t row =
+      static_cast<int64_t>(blockIdx.x) * kRowsPerBlock + row_in_blk;
+  if (row >= rows) return;
+
+  const int64_t idx = row * kThreadsPerRow + lane;
+  inout[idx] = rms_norm_no_weight_compute<HiddenSize>(inout[idx], eps);
+}
+
+template <int HiddenSize>
+int dispatch_rms_norm_no_weight(const void *x, void *out, int64_t rows,
+                                float eps, hipStream_t stream) {
+  constexpr int kRowsPerBlock = 256 / (HiddenSize / 8);
+  const int64_t blocks = (rows + kRowsPerBlock - 1) / kRowsPerBlock;
+  if (blocks > 0x7fffffffLL) return static_cast<int>(hipErrorInvalidValue);
+  const dim3 grid(static_cast<unsigned int>(blocks));
+  const dim3 block(256);
+  if (x == out) {
+    rms_norm_no_weight_small_inplace_kernel<HiddenSize>
+        <<<grid, block, 0, stream>>>(static_cast<B8 *>(out), rows, eps);
+  } else {
+    rms_norm_no_weight_small_kernel<HiddenSize><<<grid, block, 0, stream>>>(
+        static_cast<const B8 *>(x), static_cast<B8 *>(out), rows, eps);
+  }
+  return static_cast<int>(hipGetLastError());
 }
 
 }  // namespace
@@ -92,27 +135,14 @@ extern "C" int launch_rms_norm_no_weight_small(
     float eps,
     hipStream_t stream) {
   if (rows <= 0) return 0;
-  const dim3 block(256);
   if (hidden_size == 512) {
-    const int64_t blocks = (rows + 3) / 4;
-    if (blocks > 0x7fffffffLL) return static_cast<int>(hipErrorInvalidValue);
-    rms_norm_no_weight_small_kernel<512>
-        <<<dim3(static_cast<unsigned int>(blocks)), block, 0, stream>>>(
-            static_cast<const B8 *>(x), static_cast<B8 *>(out), rows, eps);
-  } else if (hidden_size == 256) {
-    const int64_t blocks = (rows + 7) / 8;
-    if (blocks > 0x7fffffffLL) return static_cast<int>(hipErrorInvalidValue);
-    rms_norm_no_weight_small_kernel<256>
-        <<<dim3(static_cast<unsigned int>(blocks)), block, 0, stream>>>(
-            static_cast<const B8 *>(x), static_cast<B8 *>(out), rows, eps);
-  } else if (hidden_size == 128) {
-    const int64_t blocks = (rows + 15) / 16;
-    if (blocks > 0x7fffffffLL) return static_cast<int>(hipErrorInvalidValue);
-    rms_norm_no_weight_small_kernel<128>
-        <<<dim3(static_cast<unsigned int>(blocks)), block, 0, stream>>>(
-            static_cast<const B8 *>(x), static_cast<B8 *>(out), rows, eps);
-  } else {
-    return static_cast<int>(hipErrorInvalidValue);
+    return dispatch_rms_norm_no_weight<512>(x, out, rows, eps, stream);
   }
-  return static_cast<int>(hipGetLastError());
+  if (hidden_size == 256) {
+    return dispatch_rms_norm_no_weight<256>(x, out, rows, eps, stream);
+  }
+  if (hidden_size == 128) {
+    return dispatch_rms_norm_no_weight<128>(x, out, rows, eps, stream);
+  }
+  return static_cast<int>(hipErrorInvalidValue);
 }

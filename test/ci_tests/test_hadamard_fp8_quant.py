@@ -174,3 +174,16 @@ def test_hadamard_fp8_quant_cuda_graph_capture_and_replay() -> None:
     g.replay()
     torch.cuda.synchronize()
     _assert_fp8_and_scales_bit_exact(q_g, s_g, q_ref2, s_ref2)
+
+
+def test_hadamard_fp8_quant_model_default_score_scale() -> None:
+    """Cover realistic attention indexer score_scale = 1 / sqrt(128 * 64)."""
+    _require_gfx938()
+    torch.manual_seed(2026)
+    x = torch.randn((32, 64, 128), device="cuda", dtype=torch.bfloat16) * 2.0
+    w = torch.randn((32, 64), device="cuda", dtype=torch.bfloat16)
+    score_scale = 1.0 / math.sqrt(128 * 64)
+    q, s = hadamard_fp8_quant(x, weights=w, score_scale=score_scale)
+    q_ref, s_ref = _ref_hadamard_fp8_quant(x, weights=w, score_scale=score_scale)
+    torch.cuda.synchronize()
+    _assert_fp8_and_scales_bit_exact(q, s, q_ref, s_ref)
