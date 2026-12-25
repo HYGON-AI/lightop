@@ -46,6 +46,29 @@ from .existing import (
 
 _NATIVE_APIS = {"lm_faster_rmsquant"}
 
+from .ihc_finish_rms_quant import (
+    can_use_ihc_finish_rms_quant_int8,
+    ihc_finish_rms_quant_int8,
+    is_ihc_finish_rms_quant_int8_prepared,
+    prepare_ihc_finish_rms_quant_int8,
+)
+from .ihc_reduce import (
+    can_use_ihc_post_reduce,
+    ihc_post_reduce,
+    is_ihc_post_reduce_prepared,
+    prepare_ihc_post_reduce,
+)
+from .rms_norm_gated_quant import (
+    can_use_rms_norm_gated_sigmoid_quant_int8,
+    prepare_rms_norm_gated_sigmoid_quant_int8,
+    rms_norm_gated_sigmoid_quant_int8,
+)
+from .rms_norm_no_weight_hip import (
+    can_use_rms_norm_no_weight_hip,
+    is_rms_norm_no_weight_hip_prepared,
+    prepare_rms_norm_no_weight_hip,
+    rms_norm_no_weight_hip,
+)
 from .glm_xt_ihc import (
     glm_xt_ihc_pre,
     glm_xt_ihc_post,
@@ -65,6 +88,21 @@ __all__ = [
     "glm_xt_ihc_pre",
     "glm_xt_ihc_post",
     "prepare_glm_xt_ihc_weight",
+    "can_use_ihc_finish_rms_quant_int8",
+    "ihc_finish_rms_quant_int8",
+    "is_ihc_finish_rms_quant_int8_prepared",
+    "prepare_ihc_finish_rms_quant_int8",
+    "can_use_ihc_post_reduce",
+    "ihc_post_reduce",
+    "is_ihc_post_reduce_prepared",
+    "prepare_ihc_post_reduce",
+    "can_use_rms_norm_gated_sigmoid_quant_int8",
+    "prepare_rms_norm_gated_sigmoid_quant_int8",
+    "rms_norm_gated_sigmoid_quant_int8",
+    "can_use_rms_norm_no_weight_hip",
+    "is_rms_norm_no_weight_hip_prepared",
+    "prepare_rms_norm_no_weight_hip",
+    "rms_norm_no_weight_hip",
     "add_rms_norm_dynamic_quant",
     "addrmsnormdynamicquant",
     "rms_norm_dynamic_per_token_quant_sglang",

@@ -762,6 +762,8 @@ setup(
     package_data={
         'lightop': [
             "attention/glm_xt_csa_chain.hip",
+            "attention/_csa_gather_compress_hip.hip",
+            "attention/_exact_logical_topk_hip.hip",
             "licenses/*",
             "lib/*",
             "librarygemmbiasf/*",
@@ -772,6 +774,15 @@ setup(
             "hsa/*/*/*/*",
             "attention/kda_conv_fg.hip",
             "verify/csrc/*.hip",
+            "quant/_hadamard_fp8_quant_hip.hip",
+            "quant/_per_token_int8_hip.hip",
+            "norm/_ihc_finish_rms_quant_hip.hip",
+            "norm/_ihc_post_reduce_hip.hip",
+            "norm/_rms_norm_gated_quant_hip.hip",
+            "norm/_rms_norm_no_weight_hip.hip",
+            "moe/_eplb_dynamic_postprocess_hip.hip",
+            "moe/_soft_clamp_swiglu_quant_hip.hip",
+            "moe/_stable_sigmoid_topk_hip.hip",
             "verify/csrc/*.cuh",
             "configs/*"
         ]
