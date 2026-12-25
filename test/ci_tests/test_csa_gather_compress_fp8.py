@@ -184,36 +184,140 @@ def test_csa_gather_compress_fp8_accuracy_and_edges(
         assert diff_rate <= 1e-3, f"D=128 FP8 diff rate too high: {diff_rate}"
 
 
-def test_csa_gather_compress_fp8_validation_and_graph() -> None:
+@pytest.mark.parametrize("head_dim", [512, 128])
+@pytest.mark.parametrize("idx_dtype", [torch.int32, torch.int64])
+def test_csa_gather_compress_fp8_oob_dest_and_batch_safe(
+    head_dim: int, idx_dtype: torch.dtype
+) -> None:
+    """Out-of-range dest_rows (-1, >= cache_rows) and batch indices skip safely."""
+    _require_gfx938()
+    torch.manual_seed(7150 + head_dim)
+    nseq, ninput, nslot = 3, 64, 4
+    width = 4 * head_dim
+    inputs = torch.randn((ninput, width), device="cuda", dtype=torch.bfloat16)
+    ring = torch.randn((nslot, 3, width), device="cuda", dtype=torch.bfloat16)
+    in_start = torch.tensor([0, 20, 40], device="cuda", dtype=idx_dtype)
+    pos_start = torch.tensor([0, 10, 20], device="cuda", dtype=idx_dtype)
+    slots = torch.tensor([1, 2, 3], device="cuda", dtype=idx_dtype)
+    ape = torch.randn((4, head_dim), device="cuda", dtype=torch.float32) * 0.1
+    weight = torch.ones((head_dim,), device="cuda", dtype=torch.float32)
+
+    canary = 0xA5
+    if head_dim == 512:
+        # Place live cache between prefix and suffix canary rows
+        backing = torch.full((12, 512), canary, device="cuda", dtype=torch.uint8)
+        cache = backing[2:10].view(torch.float8_e4m3fn)
+        cache_rows = 8
+    else:
+        page_sz = 32
+        backing = torch.full((3, page_sz * 132), canary, device="cuda", dtype=torch.uint8)
+        cache = backing[1:2]  # 1 page = 32 rows, with prefix/suffix canary pages
+        cache_rows = page_sz
+
+    # Mix valid blocks (indices 0, 5) with invalid dest_rows (-1, -7, cache_rows, cache_rows+99)
+    # and invalid block_batch_rows (-nseq-1, nseq, nseq+5)
+    block_last = torch.tensor([5, 5, 5, 5, 5, 15, 5, 5, 5], device="cuda", dtype=idx_dtype)
+    block_batch = torch.tensor([0, 0, 0, 0, 0, 1, -nseq - 1, nseq, nseq + 5], device="cuda", dtype=idx_dtype)
+    dest_rows = torch.tensor([2, -1, -7, cache_rows, cache_rows + 99, 5, 0, 1, 3], device="cuda", dtype=idx_dtype)
+
+    csa_gather_compress_fp8(
+        block_last, block_batch, pos_start, in_start, slots,
+        inputs, ring, ape, weight, 1e-6, cache, dest_rows,
+        head_dim=head_dim, compress_ratio=2,
+    )
+    torch.cuda.synchronize()
+
+    # Prefix & suffix canary regions outside cache must remain 100% intact
+    if head_dim == 512:
+        assert bool((backing[:2] == canary).all())
+        assert bool((backing[10:] == canary).all())
+        for r in range(cache_rows):
+            if r not in (2, 5):
+                assert bool((backing[2 + r] == canary).all())
+        ref_fp8, _ = _ref_gather_compress_fp8(
+            block_last[[0, 5]], block_batch[[0, 5]], pos_start, in_start, slots,
+            inputs, ring, ape, weight, 1e-6, head_dim,
+        )
+        got = cache[[2, 5]].cpu()
+        diff_rate = (got.view(torch.uint8) != ref_fp8.view(torch.uint8)).float().mean().item()
+        assert diff_rate <= 1e-3
+    else:
+        assert bool((backing[0] == canary).all())
+        assert bool((backing[2] == canary).all())
+        c_cpu = cache.cpu()[0]
+        for sl in range(cache_rows):
+            if sl not in (2, 5):
+                assert bool((c_cpu[sl * 128 : (sl + 1) * 128] == canary).all())
+                assert bool((c_cpu[cache_rows * 128 + sl * 4 : cache_rows * 128 + (sl + 1) * 4] == canary).all())
+        ref_fp8, ref_s = _ref_gather_compress_fp8(
+            block_last[[0, 5]], block_batch[[0, 5]], pos_start, in_start, slots,
+            inputs, ring, ape, weight, 1e-6, head_dim,
+        )
+        for out_i, sl in enumerate((2, 5)):
+            got_k = c_cpu[sl * 128 : (sl + 1) * 128].view(torch.float8_e4m3fn)
+            got_s = c_cpu[cache_rows * 128 + sl * 4 : cache_rows * 128 + (sl + 1) * 4].view(torch.float32)
+            torch.testing.assert_close(got_s, ref_s[out_i : out_i + 1], rtol=1e-5, atol=1e-6)
+            diff_rate = (got_k.view(torch.uint8) != ref_fp8[out_i].view(torch.uint8)).float().mean().item()
+            assert diff_rate <= 1e-3
+
+
+@pytest.mark.parametrize("head_dim", [512, 128])
+def test_csa_gather_compress_fp8_validation_and_graph(head_dim: int) -> None:
     _require_gfx938()
     prepare_csa_gather_compress_fp8()
     assert is_csa_gather_compress_fp8_prepared()
 
     nblk = 64
-    inputs = torch.randn((256, 2048), device="cuda", dtype=torch.bfloat16)
-    ring = torch.randn((4, 3, 2048), device="cuda", dtype=torch.bfloat16)
+    width = 4 * head_dim
+    inputs = torch.randn((256, width), device="cuda", dtype=torch.bfloat16)
+    ring_base = torch.randn((8, 4, width), device="cuda", dtype=torch.bfloat16)
+    ring = ring_base[:, :3, :]
     bl = torch.arange(nblk, device="cuda", dtype=torch.int64) * 2 + 1
     bb = torch.zeros((nblk,), device="cuda", dtype=torch.int64)
     ps = torch.zeros((1,), device="cuda", dtype=torch.int64)
     ins = torch.zeros((1,), device="cuda", dtype=torch.int64)
     sl = torch.ones((1,), device="cuda", dtype=torch.int64)
-    ape = torch.zeros((4, 512), device="cuda", dtype=torch.float32)
-    w = torch.ones((512,), device="cuda", dtype=torch.float32)
-    cache = torch.empty((nblk, 512), device="cuda", dtype=torch.float8_e4m3fn)
+    ape = torch.zeros((4, head_dim), device="cuda", dtype=torch.float32)
+    w = torch.ones((head_dim,), device="cuda", dtype=torch.float32)
+    if head_dim == 512:
+        cache = torch.empty((nblk, 512), device="cuda", dtype=torch.float8_e4m3fn)
+    else:
+        cache = torch.empty((1, 64 * 132), device="cuda", dtype=torch.uint8)
     dr = torch.arange(nblk, device="cuda", dtype=torch.int64)
 
-    assert can_use_csa_gather_compress_fp8(bl, bb, ps, ins, sl, inputs, ring, ape, w, 1e-6, cache, dr, head_dim=512)
-    # Invalid ratio, dim, eps, overlap, requires_grad
-    assert not can_use_csa_gather_compress_fp8(bl, bb, ps, ins, sl, inputs, ring, ape, w, 1e-6, cache, dr, head_dim=512, compress_ratio=4)
-    assert not can_use_csa_gather_compress_fp8(bl, bb, ps, ins, sl, inputs, ring, ape, w, 0.0, cache, dr, head_dim=512)
-    assert not can_use_csa_gather_compress_fp8(bl, bb, ps, ins, sl, inputs.clone().requires_grad_(True), ring, ape, w, 1e-6, cache, dr, head_dim=512)
+    assert can_use_csa_gather_compress_fp8(bl, bb, ps, ins, sl, inputs, ring, ape, w, 1e-6, cache, dr, head_dim=head_dim)
+    # Invalid ratio, dim, eps, requires_grad
+    assert not can_use_csa_gather_compress_fp8(bl, bb, ps, ins, sl, inputs, ring, ape, w, 1e-6, cache, dr, head_dim=head_dim, compress_ratio=4)
+    assert not can_use_csa_gather_compress_fp8(bl, bb, ps, ins, sl, inputs, ring, ape, w, 0.0, cache, dr, head_dim=head_dim)
+    assert not can_use_csa_gather_compress_fp8(bl, bb, ps, ins, sl, inputs.clone().requires_grad_(True), ring, ape, w, 1e-6, cache, dr, head_dim=head_dim)
 
-    # CUDA Graph capture & replay
-    ref = csa_gather_compress_fp8(bl, bb, ps, ins, sl, inputs, ring, ape, w, 1e-6, cache.clone(), dr, head_dim=512)
-    g_cache = torch.empty_like(cache)
+    # Strided overlap detection: place cache inside ring's physical span AFTER ring.numel() * 2
+    # ring_base is (8, 4, width), ring = ring_base[:, :3, :] has numel = 24 * width,
+    # while physical span covers [0, 31 * width). Slot ring_base[6, 3, :] starts at 27 * width!
+    if head_dim == 512:
+        overlap_cache = ring_base[6, 3, :].view(torch.uint8).reshape(8, 512).view(torch.float8_e4m3fn)
+    else:
+        overlap_cache = ring_base[6:, :, :].reshape(-1).view(torch.uint8)[: 32 * 132].reshape(1, 32 * 132)
+    assert not can_use_csa_gather_compress_fp8(bl, bb, ps, ins, sl, inputs, ring, ape, w, 1e-6, overlap_cache, dr, head_dim=head_dim)
+
+    # CUDA Graph capture, replay #1, then in-place mutate inputs + metadata and replay #2
+    ref1 = csa_gather_compress_fp8(bl, bb, ps, ins, sl, inputs, ring, ape, w, 1e-6, cache.clone(), dr, head_dim=head_dim)
+    g_cache = torch.zeros_like(cache)
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
-        csa_gather_compress_fp8(bl, bb, ps, ins, sl, inputs, ring, ape, w, 1e-6, g_cache, dr, head_dim=512)
+        csa_gather_compress_fp8(bl, bb, ps, ins, sl, inputs, ring, ape, w, 1e-6, g_cache, dr, head_dim=head_dim)
     g.replay()
     torch.cuda.synchronize()
-    torch.testing.assert_close(g_cache.view(torch.uint8), ref.view(torch.uint8), rtol=0, atol=0)
+    torch.testing.assert_close(g_cache.view(torch.uint8), ref1.view(torch.uint8), rtol=0, atol=0)
+
+    # Mutate inputs, ring, block_last, and permute dest_rows in place
+    inputs.copy_(torch.randn_like(inputs) * 1.5)
+    ring.copy_(torch.randn_like(ring) * 1.5)
+    bl.copy_(torch.arange(nblk, device="cuda", dtype=torch.int64) * 2 + 5)
+    dr.copy_(torch.arange(nblk - 1, -1, -1, device="cuda", dtype=torch.int64))
+    g_cache.zero_()
+    g.replay()
+    ref2 = csa_gather_compress_fp8(bl, bb, ps, ins, sl, inputs, ring, ape, w, 1e-6, torch.zeros_like(cache), dr, head_dim=head_dim)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(g_cache.view(torch.uint8), ref2.view(torch.uint8), rtol=0, atol=0)
+    assert not torch.equal(ref1.view(torch.uint8), ref2.view(torch.uint8))

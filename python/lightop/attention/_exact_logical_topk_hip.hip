@@ -90,9 +90,8 @@ __device__ __forceinline__ U32 propose(const U32 *p, int n, int k, Shared &s) {
   constexpr int kGroup = 8;
   const int tid = threadIdx.x;
   const int group = tid / kGroup;
-  const int pos =
-      static_cast<int>(int64_t(group) * (n - 4 * kGroup) / (kThreads / kGroup)) &
-      ~3;
+  const int64_t pos =
+      (int64_t(group) * (int64_t(n) - 4 * kGroup) / (kThreads / kGroup)) & ~int64_t(3);
   const Quad pack = reinterpret_cast<const Quad *>(p + pos)[tid % kGroup];
   U32 values[4];
 #pragma unroll
@@ -136,13 +135,13 @@ __device__ __forceinline__ void finish(const U32 *p, int n, int k, int *out,
     const U32 prefix = s.cut;
     const U32 mask = (shift == 24) ? 0u : (~(0xffffffffu >> (24 - shift)));
     if constexpr (Cached) {
-      for (unsigned i = tid; i < unsigned(n); i += kThreads) {
+      for (int64_t i = tid; i < n; i += kThreads) {
         const U32 x = s.keys[i];
         if ((x & mask) == prefix) atomicAdd(s.hist + ((x >> shift) & 255u), 1u);
       }
     } else if (aligned) {
-      const int n4 = n >> 2;
-      for (int i = tid; i < n4; i += kThreads) {
+      const int64_t n4 = static_cast<int64_t>(n) >> 2;
+      for (int64_t i = tid; i < n4; i += kThreads) {
         const Quad q = reinterpret_cast<const Quad *>(p)[i];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -156,7 +155,7 @@ __device__ __forceinline__ void finish(const U32 *p, int n, int k, int *out,
         if ((x & mask) == prefix) atomicAdd(s.hist + ((x >> shift) & 255u), 1u);
       }
     } else {
-      for (unsigned i = tid; i < unsigned(n); i += kThreads) {
+      for (int64_t i = tid; i < n; i += kThreads) {
         const U32 x = ordered(p[i]);
         if ((x & mask) == prefix) atomicAdd(s.hist + ((x >> shift) & 255u), 1u);
       }
@@ -173,32 +172,32 @@ __device__ __forceinline__ void finish(const U32 *p, int n, int k, int *out,
       const U32 prefix = s.cut;
       const U32 mask = (shift == 24) ? 0u : (~(0xffffffffu >> (24 - shift)));
       if constexpr (Cached) {
-        for (unsigned i = tid; i < unsigned(n); i += kThreads) {
+        for (int64_t i = tid; i < n; i += kThreads) {
           const U32 x = ~s.ids[i];
           if (s.keys[i] == boundary && (x & mask) == prefix)
             atomicAdd(s.hist + ((x >> shift) & 255u), 1u);
         }
       } else if (aligned) {
-        const int n4 = n >> 2;
-        for (int i = tid; i < n4; i += kThreads) {
+        const int64_t n4 = static_cast<int64_t>(n) >> 2;
+        for (int64_t i = tid; i < n4; i += kThreads) {
           const Quad q = reinterpret_cast<const Quad *>(p)[i];
 #pragma unroll
           for (int j = 0; j < 4; ++j) {
-            const U32 col = U32((i << 2) + j);
+            const U32 col = static_cast<U32>((i << 2) + j);
             const U32 x = ~col;
             if (ordered(q[j]) == boundary && (x & mask) == prefix)
               atomicAdd(s.hist + ((x >> shift) & 255u), 1u);
           }
         }
         if (tid < (n & 3)) {
-          const U32 col = U32((n4 << 2) + tid);
+          const U32 col = static_cast<U32>((n4 << 2) + tid);
           const U32 x = ~col;
           if (ordered(p[col]) == boundary && (x & mask) == prefix)
             atomicAdd(s.hist + ((x >> shift) & 255u), 1u);
         }
       } else {
-        for (unsigned i = tid; i < unsigned(n); i += kThreads) {
-          const U32 x = ~U32(i);
+        for (int64_t i = tid; i < n; i += kThreads) {
+          const U32 x = ~static_cast<U32>(i);
           if (ordered(p[i]) == boundary && (x & mask) == prefix)
             atomicAdd(s.hist + ((x >> shift) & 255u), 1u);
         }
@@ -208,7 +207,7 @@ __device__ __forceinline__ void finish(const U32 *p, int n, int k, int *out,
     min_inv_id = s.cut;
   }
   if constexpr (Cached) {
-    for (unsigned i = tid; i < unsigned(n); i += kThreads) {
+    for (int64_t i = tid; i < n; i += kThreads) {
       const U32 x = s.keys[i];
       const U32 col = s.ids[i];
       if (x > boundary || (x == boundary && ~col >= min_inv_id)) {
@@ -216,29 +215,29 @@ __device__ __forceinline__ void finish(const U32 *p, int n, int k, int *out,
       }
     }
   } else if (aligned) {
-    const int n4 = n >> 2;
-    for (int i = tid; i < n4; i += kThreads) {
+    const int64_t n4 = static_cast<int64_t>(n) >> 2;
+    for (int64_t i = tid; i < n4; i += kThreads) {
       const Quad q = reinterpret_cast<const Quad *>(p)[i];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const U32 x = ordered(q[j]);
-        const U32 col = U32((i << 2) + j);
+        const U32 col = static_cast<U32>((i << 2) + j);
         if (x > boundary || (x == boundary && ~col >= min_inv_id)) {
           out[atomicAdd(&s.count, 1)] = static_cast<int>(col);
         }
       }
     }
     if (tid < (n & 3)) {
-      const U32 col = U32((n4 << 2) + tid);
+      const U32 col = static_cast<U32>((n4 << 2) + tid);
       const U32 x = ordered(p[col]);
       if (x > boundary || (x == boundary && ~col >= min_inv_id)) {
         out[atomicAdd(&s.count, 1)] = static_cast<int>(col);
       }
     }
   } else {
-    for (unsigned i = tid; i < unsigned(n); i += kThreads) {
+    for (int64_t i = tid; i < n; i += kThreads) {
       const U32 x = ordered(p[i]);
-      const U32 col = U32(i);
+      const U32 col = static_cast<U32>(i);
       if (x > boundary || (x == boundary && ~col >= min_inv_id)) {
         out[atomicAdd(&s.count, 1)] = static_cast<int>(col);
       }
@@ -259,8 +258,8 @@ __global__ __launch_bounds__(kThreads) void exact_logical_topk_kernel(
   const int n = min(max(0, ends[row]), width);
   int *out = dest + int64_t(row) * k;
   if (n <= k) {
-    for (unsigned i = tid; i < unsigned(k); i += kThreads) {
-      out[i] = int(i) < n ? int(i) : -1;
+    for (int64_t i = tid; i < k; i += kThreads) {
+      out[i] = i < n ? static_cast<int>(i) : -1;
     }
     return;
   }
@@ -298,13 +297,13 @@ __global__ __launch_bounds__(kThreads) void exact_logical_topk_kernel(
         ++local_eq;
       }
     };
-    const int n4 = n >> 2;
-    for (int i = tid; i < n4; i += kThreads) {
+    const int64_t n4 = static_cast<int64_t>(n) >> 2;
+    for (int64_t i = tid; i < n4; i += kThreads) {
       const Quad q = reinterpret_cast<const Quad *>(p)[i];
 #pragma unroll
-      for (int j = 0; j < 4; ++j) put(q[j], (i << 2) + j);
+      for (int j = 0; j < 4; ++j) put(q[j], static_cast<int>((i << 2) + j));
     }
-    if (tid < (n & 3)) put(p[(n4 << 2) + tid], (n4 << 2) + tid);
+    if (tid < (n & 3)) put(p[(n4 << 2) + tid], static_cast<int>((n4 << 2) + tid));
 
     local_eq += __shfl_xor(local_eq, 32, 64);
     local_eq += __shfl_xor(local_eq, 16, 64);
@@ -331,22 +330,27 @@ __global__ __launch_bounds__(kThreads) void exact_logical_topk_kernel(
       }
       int need = k - gt;
       int out_pos = gt;
-      constexpr int kChunk = 4 * kThreads;
-      for (int base = 0; base < n && need > 0; base += kChunk) {
+      constexpr int64_t kChunk = 4 * kThreads;
+      for (int64_t base = 0; base < n && need > 0; base += kChunk) {
         int cnt = 0;
         int matched[4];
-        const int qbase = base >> 2;
+        const int64_t qbase = base >> 2;
         if (base + kChunk <= n) {
           const Quad q = reinterpret_cast<const Quad *>(p)[qbase + tid];
 #pragma unroll
           for (int j = 0; j < 4; ++j) {
-            if (ordered(q[j]) == pivot) matched[cnt++] = base + (tid << 2) + j;
+            if (ordered(q[j]) == pivot) {
+              matched[cnt++] =
+                  static_cast<int>(base + (static_cast<int64_t>(tid) << 2) + j);
+            }
           }
         } else {
 #pragma unroll
           for (int j = 0; j < 4; ++j) {
-            const int col = base + (tid << 2) + j;
-            if (col < n && ordered(p[col]) == pivot) matched[cnt++] = col;
+            const int64_t col = base + (static_cast<int64_t>(tid) << 2) + j;
+            if (col < n && ordered(p[col]) == pivot) {
+              matched[cnt++] = static_cast<int>(col);
+            }
           }
         }
         int w_scan = cnt;

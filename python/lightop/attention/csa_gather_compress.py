@@ -68,14 +68,28 @@ def _valid_contig_tensor(t, dev: torch.device, dtypes, align: int = 1) -> bool:
     )
 
 
+def _tensor_byte_span(t: torch.Tensor):
+    if t.numel() == 0:
+        return None
+    elem = t.element_size()
+    base = t.data_ptr()
+    min_off = 0
+    max_off = 0
+    for size, stride in zip(t.shape, t.stride()):
+        span = (size - 1) * stride
+        if span < 0:
+            min_off += span
+        else:
+            max_off += span
+    return base + min_off * elem, base + (max_off + 1) * elem
+
+
 def _byte_ranges_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
-    a_bytes = a.numel() * a.element_size()
-    b_bytes = b.numel() * b.element_size()
-    if a_bytes == 0 or b_bytes == 0:
+    span_a = _tensor_byte_span(a)
+    span_b = _tensor_byte_span(b)
+    if span_a is None or span_b is None:
         return False
-    a0 = a.data_ptr()
-    b0 = b.data_ptr()
-    return a0 < b0 + b_bytes and b0 < a0 + a_bytes
+    return span_a[0] < span_b[1] and span_b[0] < span_a[1]
 
 
 @functools.cache
@@ -128,6 +142,7 @@ def _launch_fn():
         ct.c_int,
         ct.c_int,
         ct.c_int,
+        ct.c_int64,
         ct.c_int64,
         ct.c_int64,
         ct.c_int,
@@ -289,7 +304,14 @@ def csa_gather_compress_fp8(
     head_dim: int,
     compress_ratio: int = 2,
 ) -> torch.Tensor:
-    """Gather, softmax-pool, RMSNorm and store FP8 blocks directly into ``cache``."""
+    """Gather, softmax-pool, RMSNorm and store FP8 blocks directly into ``cache``.
+
+    Blocks with ``dest_rows[blk] < 0`` or ``dest_rows[blk] >= cache_rows``
+    (where ``cache_rows`` is ``cache.shape[0]`` for ``head_dim == 512`` or
+    ``cache.shape[0] * page_size`` for ``head_dim == 128``), or with
+    out-of-range normalized ``block_batch_rows[blk]``, are safely skipped in
+    the device kernel without host synchronization.
+    """
     if not can_use_csa_gather_compress_fp8(
         block_last_positions,
         block_batch_rows,
@@ -316,6 +338,9 @@ def csa_gather_compress_fp8(
     num_blocks = block_last_positions.numel()
     if num_blocks:
         page_size = (cache.shape[1] // 132) if head_dim == 128 else 0
+        cache_rows = (
+            cache.shape[0] * page_size if head_dim == 128 else cache.shape[0]
+        )
         weight_is_bf16 = 1 if norm_weight.dtype == torch.bfloat16 else 0
         i64_mask = (
             (int(block_last_positions.dtype == torch.int64) << 0)
@@ -345,6 +370,7 @@ def csa_gather_compress_fp8(
                 position_start.numel(),
                 inputs.shape[0],
                 ring.shape[0],
+                cache_rows,
                 ring.stride(0),
                 ring.stride(1),
                 page_size,

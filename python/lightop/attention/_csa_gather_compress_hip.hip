@@ -89,6 +89,7 @@ __global__ __launch_bounds__(256) void csa_gather_compress_d512_fp8_kernel(
     int nseq,
     int ninput,
     int nslot,
+    int64_t cache_rows,
     int64_t r0,
     int64_t r1,
     float eps,
@@ -98,13 +99,17 @@ __global__ __launch_bounds__(256) void csa_gather_compress_d512_fp8_kernel(
   const int blk = blockIdx.x * 4 + wave;
   if (blk >= num_blocks) return;
 
-  const int64_t blast = read_idx(block_last_pos, (i64_mask >> 0) & 1, blk);
+  const int64_t dest = read_idx(dest_rows, (i64_mask >> 5) & 1, blk);
+  if (dest < 0 || dest >= cache_rows) return;
   int64_t batch = read_idx(block_batch_rows, (i64_mask >> 1) & 1, blk);
   if (batch < 0) batch += nseq;
+  if (batch < 0 || batch >= nseq) return;
+  const int64_t blast = read_idx(block_last_pos, (i64_mask >> 0) & 1, blk);
   const int64_t start = read_idx(pos_starts, (i64_mask >> 2) & 1, batch);
   const int64_t istart = read_idx(input_starts, (i64_mask >> 3) & 1, batch);
   int64_t slot = read_idx(req_slots, (i64_mask >> 4) & 1, batch);
   if (slot < 0) slot = 0;
+  if (slot > nslot) slot = nslot;
 
   B8 rv[4], rs[4];
   bool vld[4];
@@ -187,7 +192,6 @@ __global__ __launch_bounds__(256) void csa_gather_compress_d512_fp8_kernel(
       q[j] = f32_to_fp8_e4m3fn_sat(bf16_to_f32(f32_to_bf16_bits(n)));
     }
   }
-  const int64_t dest = read_idx(dest_rows, (i64_mask >> 5) & 1, blk);
   reinterpret_cast<U8_8 *>(out_fp8 + dest * 512)[lane] = q;
 }
 
@@ -211,6 +215,7 @@ __global__ __launch_bounds__(256) void csa_gather_compress_d128_fp8_kernel(
     int nseq,
     int ninput,
     int nslot,
+    int64_t cache_rows,
     int64_t r0,
     int64_t r1,
     int page_size,
@@ -221,13 +226,17 @@ __global__ __launch_bounds__(256) void csa_gather_compress_d128_fp8_kernel(
   const int blk = blockIdx.x * 16 + blk_in_wg;
   if (blk >= num_blocks) return;
 
-  const int64_t blast = read_idx(block_last_pos, (i64_mask >> 0) & 1, blk);
+  const int64_t dest = read_idx(dest_rows, (i64_mask >> 5) & 1, blk);
+  if (dest < 0 || dest >= cache_rows) return;
   int64_t batch = read_idx(block_batch_rows, (i64_mask >> 1) & 1, blk);
   if (batch < 0) batch += nseq;
+  if (batch < 0 || batch >= nseq) return;
+  const int64_t blast = read_idx(block_last_pos, (i64_mask >> 0) & 1, blk);
   const int64_t start = read_idx(pos_starts, (i64_mask >> 2) & 1, batch);
   const int64_t istart = read_idx(input_starts, (i64_mask >> 3) & 1, batch);
   int64_t slot = read_idx(req_slots, (i64_mask >> 4) & 1, batch);
   if (slot < 0) slot = 0;
+  if (slot > nslot) slot = nslot;
 
   B8 rv[4], rs[4];
   bool vld[4];
@@ -399,7 +408,6 @@ __global__ __launch_bounds__(256) void csa_gather_compress_d128_fp8_kernel(
     q[i] = f32_to_fp8_e4m3fn_sat(v[i] * inv_s);
   }
 
-  const int64_t dest = read_idx(dest_rows, (i64_mask >> 5) & 1, blk);
   const int64_t page = dest / page_size;
   const int64_t pslot = dest % page_size;
   uint8_t *key_dst =
@@ -433,6 +441,7 @@ extern "C" int launch_csa_gather_compress_fp8(
     int nseq,
     int ninput,
     int nslot,
+    int64_t cache_rows,
     int64_t r0,
     int64_t r1,
     int page_size,
@@ -441,6 +450,9 @@ extern "C" int launch_csa_gather_compress_fp8(
     int i64_mask,
     hipStream_t stream) {
   if (num_blocks <= 0) return 0;
+  if (cache_rows <= 0 || nseq <= 0 || ninput <= 0 || nslot <= 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
   if (head_dim == 512) {
     const int blocks = (num_blocks + 3) / 4;
     if (weight_is_bf16) {
@@ -449,18 +461,21 @@ extern "C" int launch_csa_gather_compress_fp8(
           static_cast<const uint16_t *>(inputs),
           static_cast<const uint16_t *>(ring), static_cast<const float *>(ape),
           weight, static_cast<uint8_t *>(cache), dest_rows, num_blocks, nseq,
-          ninput, nslot, r0, r1, eps, i64_mask);
+          ninput, nslot, cache_rows, r0, r1, eps, i64_mask);
     } else {
       csa_gather_compress_d512_fp8_kernel<false><<<blocks, 256, 0, stream>>>(
           block_last_pos, block_batch_rows, pos_starts, input_starts, req_slots,
           static_cast<const uint16_t *>(inputs),
           static_cast<const uint16_t *>(ring), static_cast<const float *>(ape),
           weight, static_cast<uint8_t *>(cache), dest_rows, num_blocks, nseq,
-          ninput, nslot, r0, r1, eps, i64_mask);
+          ninput, nslot, cache_rows, r0, r1, eps, i64_mask);
     }
     return static_cast<int>(hipGetLastError());
   }
   if (head_dim == 128) {
+    if (page_size != 32 && page_size != 64) {
+      return static_cast<int>(hipErrorInvalidValue);
+    }
     const int blocks = (num_blocks + 15) / 16;
     if (weight_is_bf16) {
       csa_gather_compress_d128_fp8_kernel<true><<<blocks, 256, 0, stream>>>(
@@ -468,14 +483,14 @@ extern "C" int launch_csa_gather_compress_fp8(
           static_cast<const uint16_t *>(inputs),
           static_cast<const uint16_t *>(ring), static_cast<const float *>(ape),
           weight, static_cast<uint8_t *>(cache), dest_rows, num_blocks, nseq,
-          ninput, nslot, r0, r1, page_size, eps, i64_mask);
+          ninput, nslot, cache_rows, r0, r1, page_size, eps, i64_mask);
     } else {
       csa_gather_compress_d128_fp8_kernel<false><<<blocks, 256, 0, stream>>>(
           block_last_pos, block_batch_rows, pos_starts, input_starts, req_slots,
           static_cast<const uint16_t *>(inputs),
           static_cast<const uint16_t *>(ring), static_cast<const float *>(ape),
           weight, static_cast<uint8_t *>(cache), dest_rows, num_blocks, nseq,
-          ninput, nslot, r0, r1, page_size, eps, i64_mask);
+          ninput, nslot, cache_rows, r0, r1, page_size, eps, i64_mask);
     }
     return static_cast<int>(hipGetLastError());
   }
