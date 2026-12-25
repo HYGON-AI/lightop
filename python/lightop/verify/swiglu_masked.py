@@ -11,13 +11,38 @@ from ._jit import INT, PTR, SRC, bind, gfx938, launch, library, tensor
 @cache
 def _module():
     lib = library(SRC / "swiglu_masked.hip", (SRC / "swiglu.cuh",))
-    return bind(lib, "lightop_swiglu_masked", [PTR] * 4 + [INT] * 4)
+    params = [PTR] * 4 + [INT] * 4
+    return (
+        bind(lib, "lightop_swiglu_masked", params),
+        bind(lib, "lightop_init_masked_gate", [PTR]),
+        bind(lib, "lightop_swiglu_masked_lut", [*params, PTR]),
+    )
+
+
+_tables = {}
+
+
+def _gate_values(device):
+    device = torch.device(device)
+    if device.index is None:
+        device = torch.device(device.type, torch.cuda.current_device())
+    if device in _tables:
+        return _tables[device]
+    # Keep the address stable across graph replays. A cold capture on a
+    # different device must not allocate or wait inside the graph.
+    with torch.cuda.device(device):
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        values = torch.empty(1 << 16, dtype=torch.float32, device=device)
+        launch(_module()[1], values.data_ptr())
+        torch.cuda.current_stream().synchronize()
+        return _tables.setdefault(device, values)
 
 
 @cache
-def _grid_size(device):
-    # One block per expert for scale padding, two blocks per CU for live rows.
-    return max(64, 2 * torch.cuda.get_device_properties(device).multi_processor_count)
+def _grid_size(device, lookup=True):
+    cu = torch.cuda.get_device_properties(device).multi_processor_count
+    return max(64, (4 if lookup else 2) * cu)
 
 
 def prepare():
@@ -46,8 +71,10 @@ def swiglu_quant_masked(x, counts, *, nan_column):
     with torch.cuda.device(x.device):
         q = x.new_empty((e, capacity, 3072), dtype=torch.int8)
         scale = x.new_empty((e, capacity, 1), dtype=torch.float32)
+        gate = _gate_values(x.device)
+        direct, _, lookup = _module()
         launch(
-            _module(),
+            direct if gate is None else lookup,
             x.data_ptr(),
             q.data_ptr(),
             scale.data_ptr(),
@@ -55,6 +82,7 @@ def swiglu_quant_masked(x, counts, *, nan_column):
             e,
             capacity,
             nan_column,
-            _grid_size(x.device),
+            _grid_size(x.device, gate is not None),
+            *(() if gate is None else (gate.data_ptr(),)),
         )
     return q, scale

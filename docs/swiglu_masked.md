@@ -13,6 +13,17 @@ if result is not None:
 
 Only rows below each expert count are valid in INT8 Q [E,C,3072]. FP32 scales [E,C,1] are additionally padded with ones through the next multiple of 16, capped at C. Never consume uninitialized padding outside these ranges.
 
-The launch uses two blocks per compute unit (128 on 64 CUs and 144 on 72 CUs), with a minimum of 64 blocks for scale padding. The CU count is cached per device. A grid-stride loop processes additional rows without reading live counts on the host. The 64-expert limit comes from the wave width, not the number of CUs.
+On the first eager call on each device, this operator evaluates the gate
+function for every BF16 bit pattern using the original FP32 device instructions.
+It caches the 256 KiB FP32 table on that device after a one-time stream sync.
+Table reads for magnitudes at or below 2^-26 and at or above 256 share
+the exact FP32 endpoint values. NaN encodings keep their own slots.
+Warm up once before graph capture to use the table. If capture starts first,
+the graph retains the direct calculation. The up branch always evaluates the
+original expression. Counts, scales and activations are never cached.
+
+The table kernel uses four blocks per CU and the direct kernel uses two.
+Both launch at least 64 blocks for scale padding and process additional live
+rows with a grid-stride loop. The 64-expert limit comes from the wave width.
 
 Unsupported tensor metadata returns `None` before launch. See [JIT setup](verify_jit.md).

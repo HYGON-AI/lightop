@@ -17,7 +17,7 @@ class TestMaskedGrid(unittest.TestCase):
         if props.gcnArchName.split(":")[0] != "gfx938":
             self.skipTest("requires gfx938")
         blocks = op._grid_size(device)
-        self.assertEqual(blocks, max(64, 2 * props.multi_processor_count))
+        self.assertEqual(blocks, max(64, 4 * props.multi_processor_count))
         for experts in (1, 18, 36, 64):
             capacity = (2 * blocks + 1 + experts - 1) // experts + 3
             x = torch.randn(experts, capacity, 6144, device=device, dtype=torch.bfloat16)
