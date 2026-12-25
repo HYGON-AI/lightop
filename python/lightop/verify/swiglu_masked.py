@@ -23,6 +23,9 @@ _tables = {}
 
 
 def _gate_values(device):
+    device = torch.device(device)
+    if device.index is None:
+        device = torch.device(device.type, torch.cuda.current_device())
     if device in _tables:
         return _tables[device]
     # Keep the address stable across graph replays. A cold capture on a

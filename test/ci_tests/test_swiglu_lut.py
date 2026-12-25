@@ -8,6 +8,16 @@ import torch
 from lightop.verify import swiglu_masked as op
 
 
+class TestGateCache(unittest.TestCase):
+    def test_implicit_device_uses_current_index(self):
+        values = {torch.device("cuda", i): object() for i in (0, 1)}
+        with patch.object(op, "_tables", values):
+            for device, table in values.items():
+                with patch.object(torch.cuda, "current_device", return_value=device.index):
+                    self.assertIs(op._gate_values(torch.device("cuda")), table)
+                    self.assertIs(op._gate_values(device), table)
+
+
 @unittest.skipUnless(torch.version.hip and torch.cuda.is_available(), "HIP only")
 class TestGateTable(unittest.TestCase):
     def setUp(self):
@@ -60,20 +70,35 @@ class TestGateTable(unittest.TestCase):
             d = self.device
             x = torch.randn(19, 37, 6144, dtype=torch.bfloat16, device=d)
             counts = torch.zeros(19, dtype=torch.int32, device=d)
+
             def call():
                 return op.swiglu_quant_masked(x, counts, nan_column=7)
 
             with patch.object(op, "_gate_values", return_value=None):
                 call()
-            cold = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(cold, stream=self.stream):
-                q0, s0 = call()
+            cu = torch.cuda.get_device_properties(d).multi_processor_count
+            direct, _, lookup = op._module()
+
+            def capture(expected, blocks):
+                graph = torch.cuda.CUDAGraph()
+                with patch.object(op, "launch", wraps=op.launch) as launch:
+                    with torch.cuda.graph(graph, stream=self.stream):
+                        q, s = call()
+                launch.assert_called_once()
+                args = launch.call_args.args
+                self.assertIs(args[0], expected)
+                self.assertEqual(args[8], max(64, blocks * cu))
+                if expected is lookup:
+                    self.assertEqual(args[9], op._tables[d].data_ptr())
+                return graph, q, s
+
+            cold, q0, s0 = capture(direct, 2)
             self.assertNotIn(d, op._tables)
             call()
             ptr = op._gate_values(d).data_ptr()
-            warm = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(warm, stream=self.stream):
-                q, s = call()
+            self.assertIs(op._gate_values(torch.device("cuda")), op._tables[d])
+            self.assertEqual(list(op._tables), [d])
+            warm, q, s = capture(lookup, 4)
             rows = torch.arange(37, device=d)
             for j in range(30):
                 x.view(torch.int16).random_(-32768, 32768)
