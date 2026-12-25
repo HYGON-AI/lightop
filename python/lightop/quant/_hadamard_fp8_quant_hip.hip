@@ -42,7 +42,7 @@ __device__ __forceinline__ float dpp_b32(float v) {
 }
 
 // Branchless exact IEEE-754 float32 -> OCP float8_e4m3fn RTNE with saturation
-// to [-448.0, 448.0] (matching clamp(-448, 448) before cast) and NaN -> 0x7f.
+// to [-448.0, 448.0] (matching clamp(-448, 448) before cast) and NaN -> sign | 0x7f.
 __device__ __forceinline__ uint8_t f32_to_fp8_e4m3fn_sat(float x) {
   const uint32_t u = __float_as_uint(x);
   const uint32_t sign = (u >> 24) & 0x80u;

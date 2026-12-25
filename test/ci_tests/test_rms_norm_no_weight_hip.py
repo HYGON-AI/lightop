@@ -57,7 +57,8 @@ def test_rms_norm_no_weight_hip_bit_exact_vs_rms_norm_opt(
         both_nan = torch.isnan(out) & torch.isnan(ref)
         diff = (out.view(torch.uint16) != ref.view(torch.uint16)) & ~both_nan
         assert int(diff.sum().item()) == 0
-        diff_ip = (out_ip.view(torch.uint16) != ref.view(torch.uint16)) & ~both_nan
+        both_nan_ip = torch.isnan(out_ip) & torch.isnan(ref)
+        diff_ip = (out_ip.view(torch.uint16) != ref.view(torch.uint16)) & ~both_nan_ip
         assert int(diff_ip.sum().item()) == 0
 
 
