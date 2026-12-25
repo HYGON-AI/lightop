@@ -393,6 +393,9 @@ extern "C" int launch_exact_logical_topk(
     int k,
     hipStream_t stream) {
   if (rows <= 0) return 0;
+  if (width <= 0 || stride < width || k <= 0) {
+    return static_cast<int>(hipErrorInvalidValue);
+  }
   exact_logical_topk_kernel<<<rows, kThreads, 0, stream>>>(
       static_cast<const U32 *>(input),
       stride,

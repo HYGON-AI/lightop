@@ -55,7 +55,7 @@ def _valid_positive_eps(value) -> bool:
 
 
 def _valid_contig_tensor(t, dev: torch.device, dtypes, align: int = 1) -> bool:
-    return (
+    if not (
         isinstance(t, torch.Tensor)
         and t.layout == torch.strided
         and not t.is_nested
@@ -64,8 +64,10 @@ def _valid_contig_tensor(t, dev: torch.device, dtypes, align: int = 1) -> bool:
         and t.device == dev
         and t.dtype in dtypes
         and t.is_contiguous()
-        and (align <= 1 or t.data_ptr() % align == 0)
-    )
+    ):
+        return False
+    req_align = max(align, t.element_size())
+    return req_align <= 1 or t.data_ptr() % req_align == 0
 
 
 def _tensor_byte_span(t: torch.Tensor):
@@ -205,7 +207,7 @@ def can_use_csa_gather_compress_fp8(
         and block_batch_rows.shape == block_last_positions.shape
         and _valid_contig_tensor(position_start, dev, idx_dtypes, 4)
         and position_start.ndim == 1
-        and position_start.numel() > 0
+        and 0 < position_start.numel() <= _MAX_BLOCKS
         and _valid_contig_tensor(input_start, dev, idx_dtypes, 4)
         and input_start.shape == position_start.shape
         and _valid_contig_tensor(request_slots, dev, idx_dtypes, 4)
@@ -218,7 +220,7 @@ def can_use_csa_gather_compress_fp8(
     if not (
         _valid_contig_tensor(inputs, dev, (torch.bfloat16,), 16)
         and inputs.ndim == 2
-        and inputs.shape[0] > 0
+        and 0 < inputs.shape[0] <= _MAX_BLOCKS
         and inputs.shape[1] == width
         and isinstance(ring, torch.Tensor)
         and ring.layout == torch.strided
@@ -228,7 +230,7 @@ def can_use_csa_gather_compress_fp8(
         and ring.device == dev
         and ring.dtype == torch.bfloat16
         and ring.ndim == 3
-        and ring.shape[0] > 0
+        and 0 < ring.shape[0] <= _MAX_BLOCKS
         and ring.shape[1] == 3
         and ring.shape[2] == width
         and ring.stride(2) == 1

@@ -96,7 +96,7 @@ __global__ __launch_bounds__(256) void csa_gather_compress_d512_fp8_kernel(
     int i64_mask) {
   const int lane = threadIdx.x & 63;
   const int wave = threadIdx.x >> 6;
-  const int blk = blockIdx.x * 4 + wave;
+  const int64_t blk = static_cast<int64_t>(blockIdx.x) * 4 + wave;
   if (blk >= num_blocks) return;
 
   const int64_t dest = read_idx(dest_rows, (i64_mask >> 5) & 1, blk);
@@ -223,7 +223,7 @@ __global__ __launch_bounds__(256) void csa_gather_compress_d128_fp8_kernel(
     int i64_mask) {
   const int lane16 = threadIdx.x & 15;
   const int blk_in_wg = threadIdx.x >> 4;
-  const int blk = blockIdx.x * 16 + blk_in_wg;
+  const int64_t blk = static_cast<int64_t>(blockIdx.x) * 16 + blk_in_wg;
   if (blk >= num_blocks) return;
 
   const int64_t dest = read_idx(dest_rows, (i64_mask >> 5) & 1, blk);
@@ -454,7 +454,8 @@ extern "C" int launch_csa_gather_compress_fp8(
     return static_cast<int>(hipErrorInvalidValue);
   }
   if (head_dim == 512) {
-    const int blocks = (num_blocks + 3) / 4;
+    const unsigned blocks =
+        static_cast<unsigned>((static_cast<int64_t>(num_blocks) + 3) / 4);
     if (weight_is_bf16) {
       csa_gather_compress_d512_fp8_kernel<true><<<blocks, 256, 0, stream>>>(
           block_last_pos, block_batch_rows, pos_starts, input_starts, req_slots,
@@ -476,7 +477,8 @@ extern "C" int launch_csa_gather_compress_fp8(
     if (page_size != 32 && page_size != 64) {
       return static_cast<int>(hipErrorInvalidValue);
     }
-    const int blocks = (num_blocks + 15) / 16;
+    const unsigned blocks =
+        static_cast<unsigned>((static_cast<int64_t>(num_blocks) + 15) / 16);
     if (weight_is_bf16) {
       csa_gather_compress_d128_fp8_kernel<true><<<blocks, 256, 0, stream>>>(
           block_last_pos, block_batch_rows, pos_starts, input_starts, req_slots,
