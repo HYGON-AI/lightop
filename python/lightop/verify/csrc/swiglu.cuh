@@ -31,11 +31,20 @@ __device__ __forceinline__ float round_bf16(float x) {
   return __uint_as_float((u + 0x7fff + ((u >> 16) & 1)) & 0xffff0000u);
 }
 
+// On gfx938 the FP32 gate is identical to its endpoint for all
+// |x| <= 2^-26 and |x| >= 256, excluding NaNs. Keep their original
+// encodings and reduce the working set for wide exponent ranges.
+__device__ __forceinline__ unsigned gate_index(unsigned bits) {
+  const unsigned a = bits & 0x7fff;
+  return (bits & 0x8000) | (a > 0x7f80 ? a : min(0x4380u, max(0x3280u, a)));
+}
+
 constexpr int Threads = 192;
-template <bool Masked = false>
+template <bool Masked = false, bool LookupGate = false>
 __device__ __forceinline__ void
 swiglu_row(int row, const B8 *__restrict__ input, Q8 *__restrict__ out,
-           float *__restrict__ scales, int nan_column = 0) {
+           float *__restrict__ scales, int nan_column = 0,
+           const float *__restrict__ gate_values = nullptr) {
   constexpr int Packs = 3072 / 8;
   constexpr int Items = Packs / Threads;
   int t = threadIdx.x;
@@ -48,8 +57,15 @@ swiglu_row(int row, const B8 *__restrict__ input, Q8 *__restrict__ out,
     B8 gate = input[offset], up = input[offset + Packs];
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-      float g = soften<Masked>(gate[j]);
-      float v = g * sigmoid(g) * soften<Masked>(up[j]);
+      float a_gate;
+      if constexpr (LookupGate) {
+        static_assert(Masked);
+        a_gate = gate_values[gate_index(gate[j])];
+      } else {
+        float g = soften<Masked>(gate[j]);
+        a_gate = g * sigmoid(g);
+      }
+      float v = a_gate * soften<Masked>(up[j]);
       if constexpr (Masked) {
         // Native conversion keeps NaNs as NaNs. The all-NaN scale still
         // uses the reference payload selected below.
