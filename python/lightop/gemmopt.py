@@ -1121,7 +1121,11 @@ def paged_mqa_logits(
     if (fused_kv_cache.dtype == torch.uint8
         and q.dtype == torch.float8_e4m3fn):
         arch = torch.cuda.get_device_properties(q.device).gcnArchName.split(":")[0]
-        if "gfx936" in arch:
+        # Only gfx938 implements the native FP8 MMAC; on other architectures
+        # (gfx936/gfx92a/gfx928) the FP8-Q kernel's MMAC builtins compile to
+        # no-ops and silently produce all-zero logits, so convert to BF16 and
+        # use the verified BF16-Q/FP8-KV path instead.
+        if arch != "gfx938":
             q = q.to(torch.bfloat16)
     logits = op.paged_mqa_logits(
         q,

@@ -263,6 +263,53 @@ def test_paged_mqa_logits(use_fp8, use_mixed, use_int8, csv_writer=None):
                     })
 
 
+def test_paged_mqa_logits_fp8_query_nonzero_all_arch():
+    """Regression: FP8-Q must not silently return all zeros on non-gfx938.
+
+    Only gfx938 implements the native FP8 MMAC builtins used by the FP8-Q
+    kernel; on gfx92a (and gfx936/gfx928) they compiled to no-ops and the
+    kernel returned all-zero logits. The wrapper must fall back to the
+    BF16-Q/FP8-KV path instead of passing FP8 Q straight to the native op.
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("A CUDA/ROCm device is required")
+    torch.manual_seed(20261223)
+    batch, heads, head_dim, block_size = 2, 32, 128, 64
+    pages_per_row, context_len = 4, 256
+    num_blocks = batch * pages_per_row
+    max_context_len = context_len
+
+    q = torch.randn((batch, 1, heads, head_dim), device='cuda', dtype=torch.bfloat16)
+    kv = torch.randn((num_blocks, block_size, 1, head_dim), device='cuda', dtype=torch.bfloat16)
+    weights = torch.randn((batch, heads), device='cuda', dtype=torch.float32)
+    context_lens = torch.full((batch,), context_len, device='cuda', dtype=torch.int32)
+    block_tables = torch.arange(num_blocks, device='cuda', dtype=torch.int32).view(batch, pages_per_row)
+
+    q_fp8 = q.to(torch.float8_e4m3fn)
+    kv_fp8 = kv_cache_cast_to_fp8(kv)
+
+    logits_fp8 = paged_mqa_logits(
+        q_fp8, kv_fp8, weights, context_lens, block_tables, None, max_context_len, clean_logits=True
+    )
+    torch.cuda.synchronize()
+    assert torch.isfinite(logits_fp8).all(), 'FP8-Q paged_mqa_logits returned non-finite logits'
+    assert logits_fp8.abs().max().item() > 0.0, 'FP8-Q paged_mqa_logits returned all-zero logits'
+
+    # Same numeric Query as BF16: wrapper converts FP8->BF16 on non-gfx938, so
+    # the result must match the BF16-Q call (and gfx938's native path closely).
+    logits_bf16 = paged_mqa_logits(
+        q_fp8.to(torch.bfloat16), kv_fp8, weights, context_lens, block_tables, None, max_context_len,
+        clean_logits=True
+    )
+    diff = calc_diff(logits_fp8, logits_bf16)
+    assert diff < 1e-3, f'FP8-Q logits diverge from BF16-Q logits: {diff=}'
+
+    ref_logits = ref_paged_mqa_logits(q_fp8.to(torch.bfloat16), kv, weights, context_lens, block_tables,
+                                      max_context_len)
+    diff_ref = calc_diff(logits_fp8, ref_logits)
+    assert diff_ref < 1.1e-3, f'FP8-Q logits diverge from reference: {diff_ref=}'
+
+
 def pack_int8_fused_cache(kv: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
     num_blocks, block_kv, num_kv_heads, head_dim = kv.shape
     assert num_kv_heads == 1 and head_dim == 128
