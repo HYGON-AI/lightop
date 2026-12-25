@@ -10,6 +10,8 @@ namespace {
 constexpr int kPostTiles = Splits / 4;
 constexpr int kPostBlocks = 6 * kPostTiles;
 constexpr int kWideBlocks = 9 * kPostTiles;
+constexpr int kSignalBlocks =
+    kWideBlocks <= aiter::kMaxBlocks ? kWideBlocks : kPostBlocks;
 static_assert(kPostTiles == 7 && kPostBlocks <= aiter::kMaxBlocks);
 
 __global__ __launch_bounds__(1024) void ipc_post_reduce_rows(
@@ -25,20 +27,26 @@ __global__ __launch_bounds__(1024) void ipc_post_reduce_rows(
   int lane = blockIdx.x / kPostTiles, tile = blockIdx.x % kPostTiles;
   int split = tile + group * kPostTiles, off = split * 256 + t;
 
-  // Use the same two epochs and signal arrays as AITER start_sync and
-  // end_sync<4, true>. Only this CTA advances its block's local counter.
-  const uint32_t start = local->_flag[blockIdx.x] + 1, done = start + 1;
-  if (threadIdx.x < 4)
-    __scoped_atomic_store_n(
-        &signals.signals[threadIdx.x]->start[blockIdx.x][rank], start,
-        __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+  // Signal the same logical slots on all peers even if a caller selects a
+  // different physical grid. For M > 6 a narrow block can own a second
+  // slot (42..62). Both sets of stores precede any wait. Each slot has
+  // its own epoch since the communicator is shared with other collectives.
+  const int peer = threadIdx.x & 3;
+  const int signal_slot = blockIdx.x + (threadIdx.x / 4) * gridDim.x;
+  const bool signal = signal_slot < rows * kPostTiles && signal_slot < kSignalBlocks;
+  uint32_t start = 0;
+  if (signal) {
+    start = local->_flag[signal_slot] + 1;
+    __scoped_atomic_store_n(&signals.signals[peer]->start[signal_slot][rank], start,
+                            __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+  }
   const P *inputs[4];
 #pragma unroll
   for (int i = 0; i < 4; ++i)
     inputs[i] = reinterpret_cast<const P *>(peers->ptrs[(rank + i) & 3]);
-  if (threadIdx.x < 4) {
+  if (signal) {
     while (int32_t(
-               __scoped_atomic_load_n(&local->start[blockIdx.x][threadIdx.x],
+               __scoped_atomic_load_n(&local->start[signal_slot][peer],
                                       __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) -
                start) < 0) {
     }
@@ -100,21 +108,22 @@ __global__ __launch_bounds__(1024) void ipc_post_reduce_rows(
       __syncthreads();
     }
   }
-  if (threadIdx.x < 4)
-    __scoped_atomic_store_n(
-        &signals.signals[threadIdx.x]->end[blockIdx.x][rank], done,
-        __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-  if (threadIdx.x < 4) {
-    while (int32_t(__scoped_atomic_load_n(&local->end[blockIdx.x][threadIdx.x],
+  if (signal) {
+    const uint32_t done = start + 1;
+    __scoped_atomic_store_n(&signals.signals[peer]->end[signal_slot][rank], done,
+                            __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+    while (int32_t(__scoped_atomic_load_n(&local->end[signal_slot][peer],
                                           __ATOMIC_RELAXED,
                                           __MEMORY_SCOPE_DEVICE) -
                    done) < 0) {
     }
-    if (threadIdx.x == 0)
-      local->_flag[blockIdx.x] = done;
+    if (peer == 0)
+      local->_flag[signal_slot] = done;
   }
 }
 } // namespace
+
+extern "C" int lightop_ihc_ipc_post_max_blocks() { return aiter::kMaxBlocks; }
 
 extern "C" int lightop_ihc_ipc_post_rows(
     aiter::CustomAllreduce *comm, void *pool, const B4 *residual,
@@ -125,7 +134,7 @@ extern "C" int lightop_ihc_ipc_post_rows(
       !post || !weight || !updated || !partial || !squares)
     return hipErrorInvalidValue;
   // The larger grid is enabled only by agreement of all IPC peers.
-  const int limit = wide && kWideBlocks <= aiter::kMaxBlocks ? kWideBlocks : kPostBlocks;
+  const int limit = wide ? kSignalBlocks : kPostBlocks;
   const int blocks = rows * kPostTiles < limit ? rows * kPostTiles : limit;
   ipc_post_reduce_rows<<<blocks, 1024, 0, stream>>>(
       comm->get_buffer_RD(stream, pool), comm->sg_, comm->self_sg_, comm->rank_,
