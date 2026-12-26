@@ -10,6 +10,7 @@ import functools
 import hashlib
 import math
 from pathlib import Path
+from typing import Optional
 
 import torch
 
@@ -25,7 +26,7 @@ def _is_gfx938_device(device_index: int) -> bool:
 
 
 @functools.cache
-def _launch_fn():
+def _load_lib():
     source = Path(__file__).with_name("_rms_norm_gated_quant_hip.hip")
     if not torch.version.hip or not torch.cuda.is_available():
         raise RuntimeError(
@@ -57,7 +58,17 @@ def _launch_fn():
         with_cuda=True,
         is_python_module=False,
     )
-    lib = ct.CDLL(binary)
+    return ct.CDLL(binary)
+
+
+@functools.cache
+def _launch_fn():
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "Warm up _rms_norm_gated_quant_hip.hip via "
+            "prepare_rms_norm_gated_sigmoid_quant_int8() before CUDA graph capture"
+        )
+    lib = _load_lib()
     fn = lib.launch_rms_norm_gated_sigmoid_quant_int8
     fn.argtypes = [
         ct.c_void_p,
@@ -75,9 +86,57 @@ def _launch_fn():
     return fn
 
 
+@functools.cache
+def _launch_cp_rank_major_fn():
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "Warm up _rms_norm_gated_quant_hip.hip via "
+            "prepare_rms_norm_gated_sigmoid_quant_int8() before CUDA graph capture"
+        )
+    lib = _load_lib()
+    fn = lib.launch_rms_norm_gated_sigmoid_quant_int8_cp_rank_major
+    fn.argtypes = [
+        ct.c_void_p,
+        ct.c_void_p,
+        ct.c_void_p,
+        ct.c_void_p,
+        ct.c_void_p,
+        ct.c_int,
+        ct.c_int,
+        ct.c_int,
+        ct.c_int,
+        ct.c_int,
+        ct.c_float,
+        ct.c_void_p,
+    ]
+    fn.restype = ct.c_int
+    return fn
+
+
 def prepare_rms_norm_gated_sigmoid_quant_int8() -> None:
     """Compile and load the KDA fused RMSNorm+sigmoid+INT8 HIP library before graph capture."""
     _launch_fn()
+    _launch_cp_rank_major_fn()
+
+
+def _resolve_cp_padded_rows(
+    rows: int, cp_size: int, padded_rows: Optional[int]
+) -> Optional[int]:
+    if not (isinstance(cp_size, int) and not isinstance(cp_size, bool) and cp_size >= 1):
+        return None
+    if padded_rows is None:
+        if cp_size == 1:
+            return rows
+        return ((rows + cp_size - 1) // cp_size) * cp_size
+    if not (
+        isinstance(padded_rows, int)
+        and not isinstance(padded_rows, bool)
+        and padded_rows >= rows
+        and padded_rows % cp_size == 0
+        and 0 <= padded_rows <= 2**31 - 1
+    ):
+        return None
+    return padded_rows
 
 
 def can_use_rms_norm_gated_sigmoid_quant_int8(
@@ -87,6 +146,8 @@ def can_use_rms_norm_gated_sigmoid_quant_int8(
     eps: float,
     *,
     mode: int = 1,
+    cp_size: int = 1,
+    padded_rows: Optional[int] = None,
 ) -> bool:
     if not (
         isinstance(x, torch.Tensor)
@@ -134,7 +195,10 @@ def can_use_rms_norm_gated_sigmoid_quant_int8(
     ):
         return False
     rows = x.numel() // (x.shape[-2] * 128)
-    return 0 <= rows <= 2**31 - 1
+    if not (0 <= rows <= 2**31 - 1):
+        return False
+    resolved = _resolve_cp_padded_rows(rows, cp_size, padded_rows)
+    return resolved is not None and 0 <= resolved <= 2**31 - 1
 
 
 def rms_norm_gated_sigmoid_quant_int8(
@@ -144,37 +208,73 @@ def rms_norm_gated_sigmoid_quant_int8(
     eps: float = 1e-6,
     *,
     mode: int = 1,
+    cp_size: int = 1,
+    padded_rows: Optional[int] = None,
 ):
-    """Return (x_q [rows, heads*128] int8, scales [rows, 1] float32)."""
-    if not can_use_rms_norm_gated_sigmoid_quant_int8(x, gate, weight, eps, mode=mode):
+    """Return (x_q [out_rows, heads*128] int8, scales [out_rows, 1] float32).
+
+    When ``cp_size > 1`` (or ``padded_rows > rows``), rows are written directly
+    in interleave-CP rank-major order ``dst = (s % cp_size) * (padded_rows // cp_size) + (s // cp_size)``
+    with padding rows ``s in [rows, padded_rows)`` zeroed in both ``x_q`` and ``scales``.
+    """
+    if not can_use_rms_norm_gated_sigmoid_quant_int8(
+        x,
+        gate,
+        weight,
+        eps,
+        mode=mode,
+        cp_size=cp_size,
+        padded_rows=padded_rows,
+    ):
         raise ValueError(
             "rms_norm_gated_sigmoid_quant_int8 requires contiguous 16-byte-aligned "
             "bfloat16 tensors on one gfx938 device with x.ndim in (3, 4), "
             f"x.shape[-2] in {sorted(SUPPORTED_KDA_HEADS)}, x.shape[-1] == 128, "
             "matching gate shape/numel, weight.shape == (128,), finite eps > 0, "
-            "and mode in (0, 1) (or 2, 4 when heads == 12)"
+            "mode in (0, 1) (or 2, 4 when heads == 12), cp_size >= 1, and "
+            "padded_rows >= rows divisible by cp_size"
         )
     heads = x.shape[-2]
     width = heads * 128
     rows = x.numel() // width
-    x_q = torch.empty((rows, width), device=x.device, dtype=torch.int8)
-    scales = torch.empty((rows, 1), device=x.device, dtype=torch.float32)
-    if rows:
+    out_rows = _resolve_cp_padded_rows(rows, cp_size, padded_rows)
+    assert out_rows is not None
+    use_cp_rank_major = cp_size > 1 or out_rows != rows
+    x_q = torch.empty((out_rows, width), device=x.device, dtype=torch.int8)
+    scales = torch.empty((out_rows, 1), device=x.device, dtype=torch.float32)
+    if out_rows:
         with torch.cuda.device(x.device):
-            fn = _launch_fn()
             stream = torch.cuda.current_stream(x.device).cuda_stream
-            status = fn(
-                x.data_ptr(),
-                gate.data_ptr(),
-                weight.data_ptr(),
-                x_q.data_ptr(),
-                scales.data_ptr(),
-                rows,
-                heads,
-                mode,
-                float(eps),
-                stream,
-            )
+            if use_cp_rank_major:
+                fn = _launch_cp_rank_major_fn()
+                status = fn(
+                    x.data_ptr(),
+                    gate.data_ptr(),
+                    weight.data_ptr(),
+                    x_q.data_ptr(),
+                    scales.data_ptr(),
+                    rows,
+                    out_rows,
+                    cp_size,
+                    heads,
+                    mode,
+                    float(eps),
+                    stream,
+                )
+            else:
+                fn = _launch_fn()
+                status = fn(
+                    x.data_ptr(),
+                    gate.data_ptr(),
+                    weight.data_ptr(),
+                    x_q.data_ptr(),
+                    scales.data_ptr(),
+                    rows,
+                    heads,
+                    mode,
+                    float(eps),
+                    stream,
+                )
             if status != 0:
                 raise RuntimeError(
                     f"launch_rms_norm_gated_sigmoid_quant_int8 failed with HIP status {status}"

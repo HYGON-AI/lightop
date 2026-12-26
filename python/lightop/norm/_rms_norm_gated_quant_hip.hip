@@ -48,7 +48,7 @@ __device__ __forceinline__ int wave64_max(int peak) {
 }
 
 // Multi-wave independent-row kernel for H=12 (1 wave64 per row, 0 syncthreads, 0 LDS).
-template <int RowsPerBlock>
+template <int RowsPerBlock, bool RankMajor>
 __global__ __launch_bounds__(RowsPerBlock * 64) void rms_norm_gated_h12_wave_kernel(
     const B8 *__restrict__ x,
     const B8 *__restrict__ gate,
@@ -56,14 +56,38 @@ __global__ __launch_bounds__(RowsPerBlock * 64) void rms_norm_gated_h12_wave_ker
     Q8 *__restrict__ q,
     float *__restrict__ scale,
     int rows,
+    int padded_rows,
+    int cp_size,
+    int rows_per_rank,
     float eps) {
   const int lane = threadIdx.x & 63;
   const int wave = threadIdx.x >> 6;
   const int64_t row = static_cast<int64_t>(blockIdx.x) * RowsPerBlock + wave;
-  if (row >= rows) {
+  const int limit_rows = RankMajor ? padded_rows : rows;
+  if (row >= limit_rows) {
     return;
   }
   constexpr int VecCols = 12 * 16;  // 192 B8s = 3 * 64
+  const int64_t dst_row =
+      RankMajor ? (static_cast<int64_t>(static_cast<int>(row) % cp_size) *
+                       rows_per_rank +
+                   (static_cast<int>(row) / cp_size))
+                : row;
+  const int64_t dst_off = dst_row * VecCols + lane;
+
+  if constexpr (RankMajor) {
+    if (row >= rows) {
+      if (lane == 0) {
+        scale[dst_row] = 0.0f;
+      }
+      const Q8 zero = {0, 0, 0, 0, 0, 0, 0, 0};
+      q[dst_off] = zero;
+      q[dst_off + 64] = zero;
+      q[dst_off + 128] = zero;
+      return;
+    }
+  }
+
   const int64_t row_off = row * VecCols + lane;
 
   const B8 w = weight[lane & 15];
@@ -112,7 +136,7 @@ __global__ __launch_bounds__(RowsPerBlock * 64) void rms_norm_gated_h12_wave_ker
   const float mx = fmaxf(bf16_to_f32(static_cast<uint16_t>(peak)), 1.0e-10f);
   const float fac = 127.0f / mx;
   if (lane == 0) {
-    scale[row] = mx / 127.0f;
+    scale[dst_row] = mx / 127.0f;
   }
 
 #pragma unroll
@@ -122,17 +146,20 @@ __global__ __launch_bounds__(RowsPerBlock * 64) void rms_norm_gated_h12_wave_ker
     for (int j = 0; j < 8; ++j) {
       bytes[j] = static_cast<int8_t>(nearbyintf(bf16_to_f32(y[i][j]) * fac));
     }
-    q[row_off + i * 64] = bytes;
+    q[dst_off + i * 64] = bytes;
   }
 }
 
-template <int Heads, int Threads>
+template <int Heads, int Threads, bool RankMajor>
 __global__ __launch_bounds__(Threads) void rms_norm_gated_sigmoid_quant_int8_kernel(
     const B8 *__restrict__ x,
     const B8 *__restrict__ gate,
     const B8 *__restrict__ weight,
     Q8 *__restrict__ q,
     float *__restrict__ scale,
+    int rows,
+    int cp_size,
+    int rows_per_rank,
     float eps) {
   static_assert((Heads * 16) % Threads == 0, "Heads * 16 must divide Threads");
   static_assert(Threads % 64 == 0, "Threads must be a multiple of 64");
@@ -142,6 +169,27 @@ __global__ __launch_bounds__(Threads) void rms_norm_gated_sigmoid_quant_int8_ker
 
   const int t = threadIdx.x;
   const int64_t row = blockIdx.x;
+  const int64_t dst_row =
+      RankMajor ? (static_cast<int64_t>(static_cast<int>(row) % cp_size) *
+                       rows_per_rank +
+                   (static_cast<int>(row) / cp_size))
+                : row;
+  const int64_t dst_off = dst_row * VecCols + t;
+
+  if constexpr (RankMajor) {
+    if (row >= rows) {
+      if (t == 0) {
+        scale[dst_row] = 0.0f;
+      }
+      const Q8 zero = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+      for (int i = 0; i < Chunks; ++i) {
+        q[dst_off + static_cast<int64_t>(i) * Threads] = zero;
+      }
+      return;
+    }
+  }
+
   const int64_t row_off = row * VecCols + t;
 
   const B8 w = weight[t & 15];
@@ -194,7 +242,7 @@ __global__ __launch_bounds__(Threads) void rms_norm_gated_sigmoid_quant_int8_ker
   const float mx = fmaxf(bf16_to_f32(static_cast<uint16_t>(peak)), 1.0e-10f);
   const float fac = 127.0f / mx;
   if (t == 0) {
-    scale[row] = mx / 127.0f;
+    scale[dst_row] = mx / 127.0f;
   }
 
 #pragma unroll
@@ -204,8 +252,78 @@ __global__ __launch_bounds__(Threads) void rms_norm_gated_sigmoid_quant_int8_ker
     for (int j = 0; j < 8; ++j) {
       bytes[j] = static_cast<int8_t>(nearbyintf(bf16_to_f32(y[i][j]) * fac));
     }
-    q[row_off + static_cast<int64_t>(i) * Threads] = bytes;
+    q[dst_off + static_cast<int64_t>(i) * Threads] = bytes;
   }
+}
+
+template <bool RankMajor>
+int dispatch_rms_norm_gated_sigmoid_quant_int8(
+    const void *x,
+    const void *gate,
+    const void *weight,
+    void *q,
+    void *scale,
+    int rows,
+    int padded_rows,
+    int cp_size,
+    int heads,
+    int mode,
+    float eps,
+    hipStream_t stream) {
+  const int total_rows = RankMajor ? padded_rows : rows;
+  if (total_rows <= 0) {
+    return 0;
+  }
+  if constexpr (RankMajor) {
+    if (rows < 0 || padded_rows < rows || cp_size <= 0 ||
+        (padded_rows % cp_size) != 0) {
+      return -1;
+    }
+  }
+  const int rows_per_rank = RankMajor ? (padded_rows / cp_size) : rows;
+  const auto *xp = static_cast<const B8 *>(x);
+  const auto *gp = static_cast<const B8 *>(gate);
+  const auto *wp = static_cast<const B8 *>(weight);
+  auto *qp = static_cast<Q8 *>(q);
+  auto *sp = static_cast<float *>(scale);
+  switch (heads) {
+    case 12:
+      if (mode == 1) {
+        rms_norm_gated_h12_wave_kernel<1, RankMajor><<<total_rows, 64, 0, stream>>>(
+            xp, gp, wp, qp, sp, rows, padded_rows, cp_size, rows_per_rank, eps);
+      } else if (mode == 2) {
+        rms_norm_gated_h12_wave_kernel<2, RankMajor>
+            <<<(total_rows + 1) / 2, 128, 0, stream>>>(
+                xp, gp, wp, qp, sp, rows, padded_rows, cp_size, rows_per_rank, eps);
+      } else if (mode == 4) {
+        rms_norm_gated_h12_wave_kernel<4, RankMajor>
+            <<<(total_rows + 3) / 4, 256, 0, stream>>>(
+                xp, gp, wp, qp, sp, rows, padded_rows, cp_size, rows_per_rank, eps);
+      } else {
+        rms_norm_gated_sigmoid_quant_int8_kernel<12, 192, RankMajor>
+            <<<total_rows, 192, 0, stream>>>(
+                xp, gp, wp, qp, sp, rows, cp_size, rows_per_rank, eps);
+      }
+      break;
+    case 24:
+      rms_norm_gated_sigmoid_quant_int8_kernel<24, 192, RankMajor>
+          <<<total_rows, 192, 0, stream>>>(
+              xp, gp, wp, qp, sp, rows, cp_size, rows_per_rank, eps);
+      break;
+    case 48:
+      rms_norm_gated_sigmoid_quant_int8_kernel<48, 384, RankMajor>
+          <<<total_rows, 384, 0, stream>>>(
+              xp, gp, wp, qp, sp, rows, cp_size, rows_per_rank, eps);
+      break;
+    case 96:
+      rms_norm_gated_sigmoid_quant_int8_kernel<96, 768, RankMajor>
+          <<<total_rows, 768, 0, stream>>>(
+              xp, gp, wp, qp, sp, rows, cp_size, rows_per_rank, eps);
+      break;
+    default:
+      return -1;
+  }
+  return static_cast<int>(hipGetLastError());
 }
 
 }  // namespace
@@ -221,44 +339,24 @@ extern "C" int launch_rms_norm_gated_sigmoid_quant_int8(
     int mode,
     float eps,
     hipStream_t stream) {
-  if (rows <= 0) {
-    return 0;
-  }
-  const auto *xp = static_cast<const B8 *>(x);
-  const auto *gp = static_cast<const B8 *>(gate);
-  const auto *wp = static_cast<const B8 *>(weight);
-  auto *qp = static_cast<Q8 *>(q);
-  auto *sp = static_cast<float *>(scale);
-  switch (heads) {
-    case 12:
-      if (mode == 1) {
-        rms_norm_gated_h12_wave_kernel<1><<<rows, 64, 0, stream>>>(
-            xp, gp, wp, qp, sp, rows, eps);
-      } else if (mode == 2) {
-        rms_norm_gated_h12_wave_kernel<2><<<(rows + 1) / 2, 128, 0, stream>>>(
-            xp, gp, wp, qp, sp, rows, eps);
-      } else if (mode == 4) {
-        rms_norm_gated_h12_wave_kernel<4><<<(rows + 3) / 4, 256, 0, stream>>>(
-            xp, gp, wp, qp, sp, rows, eps);
-      } else {
-        rms_norm_gated_sigmoid_quant_int8_kernel<12, 192><<<rows, 192, 0, stream>>>(
-            xp, gp, wp, qp, sp, eps);
-      }
-      break;
-    case 24:
-      rms_norm_gated_sigmoid_quant_int8_kernel<24, 192><<<rows, 192, 0, stream>>>(
-          xp, gp, wp, qp, sp, eps);
-      break;
-    case 48:
-      rms_norm_gated_sigmoid_quant_int8_kernel<48, 384><<<rows, 384, 0, stream>>>(
-          xp, gp, wp, qp, sp, eps);
-      break;
-    case 96:
-      rms_norm_gated_sigmoid_quant_int8_kernel<96, 768><<<rows, 768, 0, stream>>>(
-          xp, gp, wp, qp, sp, eps);
-      break;
-    default:
-      return -1;
-  }
-  return static_cast<int>(hipGetLastError());
+  return dispatch_rms_norm_gated_sigmoid_quant_int8<false>(
+      x, gate, weight, q, scale, rows, rows, 1, heads, mode, eps, stream);
+}
+
+extern "C" int launch_rms_norm_gated_sigmoid_quant_int8_cp_rank_major(
+    const void *x,
+    const void *gate,
+    const void *weight,
+    void *q,
+    void *scale,
+    int rows,
+    int padded_rows,
+    int cp_size,
+    int heads,
+    int mode,
+    float eps,
+    hipStream_t stream) {
+  return dispatch_rms_norm_gated_sigmoid_quant_int8<true>(
+      x, gate, weight, q, scale, rows, padded_rows, cp_size, heads, mode, eps,
+      stream);
 }

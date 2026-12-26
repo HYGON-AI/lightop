@@ -244,3 +244,102 @@ def test_kda_gated_quant_uses_input_device_context(
             torch.cuda.synchronize(1)
             torch.testing.assert_close(q_cross, q_ref, rtol=0, atol=0)
             torch.testing.assert_close(s_cross, s_ref, rtol=0, atol=0)
+
+
+def _ref_rank_major(t: torch.Tensor, padded_rows: int, cp_size: int) -> torch.Tensor:
+    out = t.new_zeros((padded_rows, *t.shape[1:]))
+    if t.shape[0]:
+        out[: t.shape[0]] = t
+    return out.reshape(padded_rows // cp_size, cp_size, *t.shape[1:]).transpose(0, 1).reshape(padded_rows, *t.shape[1:]).contiguous()
+
+
+@pytest.mark.parametrize(
+    "heads,mode",
+    [(12, 0), (12, 1), (12, 2), (12, 4), (24, 1), (48, 1), (96, 1)],
+)
+def test_kda_rms_norm_gated_quant_cp_rank_major_zero_bit(heads: int, mode: int) -> None:
+    _require_gfx938()
+    torch.manual_seed(2026 + heads * 10 + mode)
+    weight = torch.randn((128,), device="cuda", dtype=torch.bfloat16)
+
+    cases = (
+        (64, 8, 64),
+        (61, 8, 64),
+        (1, 8, 8),
+        (0, 8, 8),
+        (13, 4, 20),
+        (19, 8, None),
+    )
+    for rows, cp_size, padded_rows in cases:
+        x = torch.randn((1, rows, heads, 128), device="cuda", dtype=torch.bfloat16)
+        gate = torch.randn((1, rows, heads, 128), device="cuda", dtype=torch.bfloat16)
+        assert can_use_rms_norm_gated_sigmoid_quant_int8(
+            x, gate, weight, 1e-6, mode=mode, cp_size=cp_size, padded_rows=padded_rows
+        )
+        q_rm, s_rm = rms_norm_gated_sigmoid_quant_int8(
+            x, gate, weight, 1e-6, mode=mode, cp_size=cp_size, padded_rows=padded_rows
+        )
+        q_seq, s_seq = rms_norm_gated_sigmoid_quant_int8(
+            x, gate, weight, 1e-6, mode=mode
+        )
+        exp_padded = (
+            ((rows + cp_size - 1) // cp_size) * cp_size
+            if padded_rows is None
+            else padded_rows
+        )
+        q_exp = _ref_rank_major(q_seq, exp_padded, cp_size)
+        s_exp = _ref_rank_major(s_seq, exp_padded, cp_size)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(q_rm, q_exp, rtol=0, atol=0)
+        torch.testing.assert_close(s_rm, s_exp, rtol=0, atol=0)
+
+
+def test_kda_rms_norm_gated_quant_cp_rank_major_rejects_invalid() -> None:
+    _require_gfx938()
+    x = torch.randn((1, 13, 12, 128), device="cuda", dtype=torch.bfloat16)
+    g = torch.randn_like(x)
+    w = torch.randn((128,), device="cuda", dtype=torch.bfloat16)
+
+    for cp_size, padded_rows in (
+        (0, None),
+        (-2, None),
+        (True, None),
+        (8, 8),
+        (8, 13),
+        (8, 18),
+        (8, True),
+    ):
+        assert not can_use_rms_norm_gated_sigmoid_quant_int8(
+            x, g, w, 1e-6, cp_size=cp_size, padded_rows=padded_rows
+        )
+        with pytest.raises(ValueError):
+            rms_norm_gated_sigmoid_quant_int8(
+                x, g, w, 1e-6, cp_size=cp_size, padded_rows=padded_rows
+            )
+
+
+def test_kda_rms_norm_gated_quant_cp_rank_major_cuda_graph() -> None:
+    _require_gfx938()
+    prepare_rms_norm_gated_sigmoid_quant_int8()
+    x_buf = torch.randn((1, 65, 12, 128), device="cuda", dtype=torch.bfloat16)
+    g_buf = torch.randn((1, 65, 12, 128), device="cuda", dtype=torch.bfloat16)
+    w_buf = torch.randn((128,), device="cuda", dtype=torch.bfloat16)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        q_out, s_out = rms_norm_gated_sigmoid_quant_int8(
+            x_buf, g_buf, w_buf, 1e-6, mode=1, cp_size=8, padded_rows=72
+        )
+
+    nx = torch.randn_like(x_buf)
+    ng = torch.randn_like(g_buf)
+    x_buf.copy_(nx)
+    g_buf.copy_(ng)
+    graph.replay()
+    q_eager, s_eager = rms_norm_gated_sigmoid_quant_int8(
+        nx, ng, w_buf, 1e-6, mode=1, cp_size=8, padded_rows=72
+    )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(q_out, q_eager, rtol=0, atol=0)
+    torch.testing.assert_close(s_out, s_eager, rtol=0, atol=0)
