@@ -30,15 +30,211 @@
   #include <cub/cub.cuh>
   #define WARP_SIZE 32
 #else
-  #include <hip/hip_runtime.h>
-  #include <hip/hip_fp16.h>
-  #include <hipcub/hipcub.hpp>
-  #include "adaptive_topk.h"
-  #define WARP_SIZE 64
+#include "adaptive_topk.h"
+#include "topk2048.h"
+#include <algorithm>
+#include <c10/cuda/CUDAException.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+#include <hipcub/hipcub.hpp>
+#include <iterator>
+#define WARP_SIZE 64
 #endif
 
 namespace at {
 namespace native {
+#ifdef USE_ROCM
+int64_t topk2048_workspace_size(int64_t rows, int64_t width) {
+  TORCH_CHECK(rows >= 0 && rows <= INT_MAX && width >= 0 && width <= INT_MAX,
+              "TopK dimensions must fit signed int32");
+  // Candidate pairs double as bitmap storage. Counts follow at an aligned
+  // offset, so independent graphs only have to reserve one buffer each.
+  int64_t pairs = std::max<int64_t>(lightop::topk2048::CAP, (width + 63) / 64);
+  using namespace lightop::topk2048;
+  // A large graph may replay smaller batches on the segmented path.
+  const auto peak_rows =
+      width >= LONG_WIDTH ? rows : std::min<int64_t>(rows, MID_ROWS);
+  auto bytes = rows * (pairs * 8 + 4);
+  if (segmented(peak_rows, width))
+    bytes = std::max<int64_t>(
+        bytes, peak_rows * (pairs * 8 + 4 + 2 * sizeof(RadixState)));
+  return (bytes + 127) & ~int64_t{127};
+}
+
+void topk_transform_v2_interface(
+    const Tensor &scores, const Tensor &lengths, const Tensor &out,
+    std::optional<Tensor> starts, std::optional<Tensor> offsets,
+    std::optional<Tensor> pages, int64_t page_size,
+    std::optional<Tensor> requests, std::optional<Tensor> cu,
+    std::optional<Tensor> raw, std::optional<Tensor> workspace,
+    std::optional<Tensor> counts, bool ordered) {
+  using namespace lightop::topk2048;
+  TORCH_CHECK(scores.is_cuda() && scores.scalar_type() == kFloat &&
+                  scores.dim() == 2 && scores.stride(1) == 1 &&
+                  scores.stride(0) >= scores.size(1),
+              "TopK scores must be row-contiguous FP32 on a HIP device");
+  const auto rows = scores.size(0), width = scores.size(1);
+  const auto bytes = topk2048_workspace_size(rows, width);
+  auto check_int = [&](const Tensor &t) {
+    TORCH_CHECK(t.device() == scores.device() && t.scalar_type() == kInt,
+                "TopK metadata/output must be int32 on the score device");
+  };
+  auto vector = [&](const Tensor &t, int64_t n) {
+    check_int(t);
+    TORCH_CHECK(t.dim() == 1 && t.numel() == n && t.is_contiguous(),
+                "TopK metadata must be contiguous with ", n, " entries");
+  };
+  vector(lengths, rows);
+  if (starts)
+    vector(*starts, rows);
+  if (offsets)
+    vector(*offsets, rows);
+  if (requests)
+    vector(*requests, rows);
+  if (counts)
+    vector(*counts, rows);
+  check_int(out);
+  TORCH_CHECK(out.dim() == 2 && out.size(0) == rows && out.is_contiguous(),
+              "TopK output must be contiguous [rows, k]");
+  const auto k = out.size(1);
+  TORCH_CHECK(k == 512 || k == 1024 || k == 2048,
+              "TopK requires k=512, 1024 or 2048");
+  if (raw) {
+    check_int(*raw);
+    TORCH_CHECK(raw->is_contiguous() && raw->sizes() == out.sizes(),
+                "TopK raw output must match the mapped output");
+  }
+  TORCH_CHECK(page_size > 0 && page_size <= INT_MAX &&
+                  !(page_size & (page_size - 1)),
+              "TopK page size must be a positive int32 power of two");
+  TORCH_CHECK(!(pages && offsets) && !(cu && requests) &&
+                  (pages || (!requests && !cu && page_size == 1)),
+              "Incompatible TopK index mappings");
+  if (pages) {
+    check_int(*pages);
+    TORCH_CHECK(pages->dim() == 2 && pages->stride(1) == 1 &&
+                    pages->size(0) <= INT_MAX && pages->size(1) <= INT_MAX &&
+                    (requests || cu || pages->size(0) == rows),
+                "TopK requires row-contiguous [requests, pages] page tables");
+    if (cu)
+      vector(*cu, pages->size(0) + 1);
+  }
+  if (workspace) {
+    TORCH_CHECK(workspace->device() == scores.device() &&
+                    workspace->scalar_type() == kByte &&
+                    workspace->dim() == 1 && workspace->is_contiguous() &&
+                    workspace->numel() >= bytes &&
+                    !(reinterpret_cast<uintptr_t>(workspace->data_ptr()) & 7),
+                "TopK workspace requires ", bytes,
+                " aligned contiguous uint8 bytes on score device");
+  }
+
+  // Check address ranges, including row padding and views with storage offsets.
+  // Read-only metadata may overlap, e.g. lengths and offsets in a shared slab.
+  struct Span {
+    uintptr_t lo, hi;
+  };
+  auto span = [](const Tensor &t) -> Span {
+    if (!t.numel())
+      return {0, 0};
+    auto lo = reinterpret_cast<uintptr_t>(t.data_ptr());
+    auto size =
+        t.dim() == 2 ? (t.size(0) - 1) * t.stride(0) + t.size(1) : t.numel();
+    return {lo, lo + size * t.element_size()};
+  };
+  auto opt_span = [&](const std::optional<Tensor> &t) {
+    return t ? span(*t) : Span{0, 0};
+  };
+  const Span spans[] = {
+      span(out),          opt_span(raw),     opt_span(workspace),
+      opt_span(counts),   span(scores),      span(lengths),
+      opt_span(starts),   opt_span(offsets), opt_span(pages),
+      opt_span(requests), opt_span(cu)};
+  for (size_t i = 0; i < 4; ++i) {
+    for (size_t j = i + 1; j < std::size(spans); ++j) {
+      TORCH_CHECK(spans[i].hi <= spans[j].lo || spans[j].hi <= spans[i].lo,
+                  "TopK workspace, counts and outputs must not overlap any "
+                  "other buffer");
+    }
+  }
+
+  if (!rows)
+    return;
+  const c10::cuda::CUDAGuard guard(scores.device());
+  const auto *props = at::cuda::getCurrentDeviceProperties();
+  TORCH_CHECK(props->warpSize == 64, "TopK requires a wave64 HIP device");
+  const auto stream = at::cuda::getCurrentCUDAStream().stream();
+  auto ptr = [](const std::optional<Tensor> &t) {
+    return t ? t->data_ptr<int>() : nullptr;
+  };
+  // hipify can rewrite std::max to a signed overload in host code.
+  const u32 bitmap_pairs = (u32(width) + 63) / 64;
+  Rows p{scores.data_ptr<float>(),
+         lengths.data_ptr<int>(),
+         ptr(starts),
+         ptr(offsets),
+         ptr(requests),
+         ptr(pages),
+         ptr(cu),
+         out.data_ptr<int>(),
+         ptr(raw),
+         reinterpret_cast<u32 *>(ptr(counts)),
+         nullptr,
+         scores.stride(0),
+         pages ? pages->stride(0) : 0,
+         u32(width),
+         pages ? u32(pages->size(0)) : 0,
+         pages ? u32(pages->size(1)) : 0,
+         pages ? u32(__builtin_ctzll(page_size)) : UINT_MAX,
+         u32(k),
+         1,
+         (bitmap_pairs > CAP ? bitmap_pairs : CAP) * 2,
+         ordered,
+         nullptr};
+  bool direct = width <= CAP || k != 2048;
+  if (!direct && !workspace) {
+    hipStreamCaptureStatus status;
+    C10_CUDA_CHECK(hipStreamIsCapturing(stream, &status));
+    // Callers may omit scratch. During capture use a separate
+    // exact, workspace-free kernel. Never resize or substitute supplied space.
+    direct = status != hipStreamCaptureStatusNone;
+    if (!direct)
+      workspace = at::empty({bytes}, scores.options().dtype(kByte));
+  }
+  if (direct) {
+    topk2048_collect<true><<<rows, 512, 0, stream>>>(p);
+  } else {
+    p.scratch = reinterpret_cast<u32 *>(workspace->data_ptr());
+    if (!p.count)
+      p.count = p.scratch + rows * p.pitch;
+    while (rows * p.split < props->multiProcessorCount &&
+           width / p.split >= 32768)
+      p.split *= 2;
+    if (p.split > 1)
+      C10_CUDA_CHECK(hipMemsetAsync(p.count, 0, rows * sizeof(u32), stream));
+    if (segmented(rows, width)) {
+      p.states =
+          reinterpret_cast<RadixState *>(p.scratch + rows * (p.pitch + 1));
+    }
+    const auto shared_bytes = p.states && p.split > 1 ? CAP * sizeof(u32) : 0;
+    topk2048_filter<<<rows * p.split, 256, shared_bytes, stream>>>(p);
+    C10_CUDA_CHECK(hipGetLastError());
+    if (p.states) {
+      const u32 target = (2 * props->multiProcessorCount + rows - 1) / rows;
+      const u32 minimum = (width + HIST_TILE - 1) / HIST_TILE;
+      const u32 parts =
+          std::min<u32>(RADIX_PARTS, std::max<u32>(target, minimum));
+      for (u32 pass = 0; pass <= 5; ++pass) {
+        topk2048_radix<<<rows * parts, 256, 0, stream>>>(p, parts, pass);
+        C10_CUDA_CHECK(hipGetLastError());
+      }
+    }
+    topk2048_collect<false><<<rows, 512, 0, stream>>>(p);
+  }
+  C10_CUDA_CHECK(hipGetLastError());
+}
+#endif
+
 namespace {
 
 constexpr int kThreadsPerBlock = 1024;

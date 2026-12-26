@@ -5,6 +5,127 @@ from typing import Optional
 from lightop import op
 import torch
 
+
+def topk2048_workspace_size(rows: int, width: int) -> int:
+    """Bytes to reserve in one contiguous uint8 tensor per concurrent graph."""
+    return op.topk2048_workspace_size(rows, width)
+
+
+def topk_transform_2048(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    *,
+    out_indices: torch.Tensor,
+    workspace: torch.Tensor,
+    row_starts: Optional[torch.Tensor] = None,
+    out_offsets: Optional[torch.Tensor] = None,
+    page_tables: Optional[torch.Tensor] = None,
+    page_size: int = 1,
+    request_indices: Optional[torch.Tensor] = None,
+    cu_seqlens_q: Optional[torch.Tensor] = None,
+    out_raw_indices: Optional[torch.Tensor] = None,
+    counts: Optional[torch.Tensor] = None,
+) -> None:
+    """Graph-safe Top2048 over FP32 windows with preallocated int32 outputs.
+
+    Winners are emitted in ascending window-local column order, breaking
+    ties by smaller column. Signed zeros tie, NaNs rank below -inf. Short
+    rows retain every column and end in -1. Supply either additive offsets
+    or a physical page table, or neither for local IDs. Table rows default
+    to query rows. Use request_indices or cu_seqlens_q for packed queries.
+
+    Segmented fallback runs at widths >= 262144 or at widths >= 131072
+    with at most 128 rows. Other shapes use the ordinary selection path.
+    Reserve topk2048_workspace_size(*scores.shape) bytes before capture.
+    The contiguous uint8 workspace (8-byte aligned), outputs and optional
+    int32 candidate counts must be disjoint from each other and all inputs.
+    Counts report the untruncated shortlist size, or length for short rows.
+    No device allocation, synchronization or host read of tensor values.
+    """
+    if workspace is None or out_indices.ndim != 2 or out_indices.shape[1] != 2048:
+        raise ValueError("Top2048 requires workspace and a [rows, 2048] output")
+    op.topk_transform_v2_interface(
+        scores,
+        seq_lens,
+        out_indices,
+        starts=row_starts,
+        offsets=out_offsets,
+        pages=page_tables,
+        page_size=page_size,
+        requests=request_indices,
+        cu=cu_seqlens_q,
+        raw=out_raw_indices,
+        workspace=workspace,
+        counts=counts,
+    )
+
+
+def fast_topk_v2(
+    score: torch.Tensor,
+    lengths: torch.Tensor,
+    topk: int,
+    row_starts: Optional[torch.Tensor] = None,
+    *,
+    out_indices: Optional[torch.Tensor] = None,
+    workspace: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Return local columns for fully materialized windows, including -inf.
+
+    Numeric order and padding match topk_transform_2048. Supply out_indices
+    before graph capture and workspace to enable split filtering for K=2048.
+    """
+    if topk not in (512, 1024, 2048):
+        raise ValueError("expected topk=512, 1024 or 2048")
+    if out_indices is None:
+        with torch.cuda.device(score.device):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("provide out_indices before TopK graph capture")
+            out_indices = score.new_empty((score.shape[0], topk), dtype=torch.int32)
+    elif out_indices.shape != (score.shape[0], topk):
+        raise ValueError("out_indices must have shape [rows, topk]")
+    op.topk_transform_v2_interface(
+        score, lengths, out_indices, starts=row_starts, workspace=workspace
+    )
+    return out_indices
+
+
+def topk_transform_paged_v2(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    page_tables: torch.Tensor,
+    out_page_indices: torch.Tensor,
+    page_size: int,
+    metadata=None,
+    out_raw_indices: Optional[torch.Tensor] = None,
+    *,
+    workspace: Optional[torch.Tensor] = None,
+    row_starts: Optional[torch.Tensor] = None,
+    request_indices: Optional[torch.Tensor] = None,
+    cu_seqlens_q: Optional[torch.Tensor] = None,
+) -> None:
+    """Map Top512/1024/2048 to physical token slots in logical column order.
+
+    With page_tables=None and page_size=1, return window-local columns.
+    The positional metadata argument is accepted for SGLang compatibility.
+    HIP plans directly from tensor shapes and the current device, without
+    reading a JIT plan. Floating-point order matches topk_transform_2048.
+    For split Top2048 in a graph, supply a workspace before capture. Without
+    one, capture uses direct byte selection with no temporary allocations.
+    """
+    op.topk_transform_v2_interface(
+        scores,
+        seq_lens,
+        out_page_indices,
+        starts=row_starts,
+        pages=page_tables,
+        page_size=page_size,
+        requests=request_indices,
+        cu=cu_seqlens_q,
+        raw=out_raw_indices,
+        workspace=workspace,
+    )
+
+
 def topk_transform_512(
     scores: torch.Tensor,
     seq_lens: torch.Tensor,
@@ -157,6 +278,7 @@ def topk_transform_ragged_v2(
     out_offsets: torch.Tensor,
     out_indices: torch.Tensor,
     row_starts: Optional[torch.Tensor] = None,
+    workspace: Optional[torch.Tensor] = None,
 ) -> None:
     """Fuse exact wave64 HIP ragged Top256/512/1024/2048 and index remapping.
 
@@ -172,7 +294,22 @@ def topk_transform_ragged_v2(
     provide nonnegative lengths/starts within each row, nonnegative offsets
     whose mapped IDs fit int32, and no NaN scores. Tensor metadata values are
     not copied to the host, so current-stream and graph replay remain async.
+    For K=2048 the ordered FP32 bit convention is retained. An explicit
+    workspace enables split filtering during capture, as in paged v2.
     """
+    if workspace is not None:
+        if out_indices.ndim != 2 or out_indices.shape[1] != 2048 or out_offsets is None:
+            raise ValueError("ragged workspace requires Top2048 and out_offsets")
+        op.topk_transform_v2_interface(
+            scores,
+            seq_lens,
+            out_indices,
+            starts=row_starts,
+            offsets=out_offsets,
+            workspace=workspace,
+            ordered=True,
+        )
+        return
     op.topk_transform_ragged_v2_interface(
         scores, seq_lens, out_indices, out_offsets, row_starts
     )

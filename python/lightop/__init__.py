@@ -101,11 +101,15 @@ from .wan_quant import destindex_copy_quantize_int8_cuda, destindex_dequantize_i
 from .upsample import bilinear_upsample, bilinear_upsample_backward
 from .fuse_topk_transform import (
     fast_kpool_topk_transform_fused,
+    fast_topk_v2,
     fast_topk_transform_fused,
     fast_topk_transform_sparse_mask_fused,
     fast_topk_transform_ragged_fused,
     topk_transform_512,
     topk_transform_1024,
+    topk_transform_2048,
+    topk2048_workspace_size,
+    topk_transform_paged_v2,
     topk_transform_ragged_v2,
 )
 from .gemmopt import (
