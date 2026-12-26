@@ -292,11 +292,13 @@ def kda_decode_verify(
     track_dst_slots: Optional[torch.Tensor] = None,
     flush_threshold: int = 1,
     compact_conv_scratch: bool = False,
-    use_wy_mmac: bool = True,
+    use_wy_mmac: bool = False,
 ) -> torch.Tensor:
     """Unified KDA Decode (S=1) and Speculative Verify (S in 1..16) fused kernel.
 
-    - ``use_wy_mmac=True`` enables WY-6 / WY-4 FP32 16x16x4 MMAC streaming verify on gfx938 (BV=128).
+    - ``use_wy_mmac=False`` (default) uses single-pass recurrence; ``use_wy_mmac=True`` enables
+      two-pass WY-6 / WY-4 FP32 16x16x4 MMAC streaming verify on gfx938 (BV=128, required for
+      ``flush_threshold > 1``).
     - ``flush_threshold`` is measured in pending ReplaySSM entries (``count``): default ``1`` flushes
       any ``count > 0`` immediately (drop-in compatible); values ``> 1`` (e.g. ``7`` with ``S=6, W>=12``)
       defer state writeback while ``0 < count < flush_threshold`` and ``count + S <= W`` (requires gfx938 WY-MMAC).

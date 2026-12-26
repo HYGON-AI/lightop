@@ -123,7 +123,7 @@ at::Tensor kda_decode_verify_fwd(
     const c10::optional<at::Tensor>& track_dst_slots = c10::nullopt,
     int64_t flush_threshold = 1,
     bool compact_conv_scratch = false,
-    bool use_wy_mmac = true);
+    bool use_wy_mmac = false);
 
 std::tuple<at::Tensor, c10::optional<at::Tensor>>
 kda_rms_norm_gated_fwd(

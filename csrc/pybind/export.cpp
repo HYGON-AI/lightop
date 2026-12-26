@@ -2733,7 +2733,7 @@ m.def("mimo_v2_split_rope_vscale_kv_store", &at::native::mimo_v2_split_rope_vsca
         py::arg("track_dst_slots") = py::none(),
         py::arg("flush_threshold") = 1,
         py::arg("compact_conv_scratch") = false,
-        py::arg("use_wy_mmac") = true);
+        py::arg("use_wy_mmac") = false);
   m.def("kda_rms_norm_gated_fwd", &lightop::kda::kda_rms_norm_gated_fwd,
         py::arg("x"), py::arg("gate"), py::arg("weight"),
         py::arg("out") = py::none(), py::arg("out_scale") = py::none(),
