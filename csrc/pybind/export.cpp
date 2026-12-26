@@ -1115,6 +1115,16 @@ void fast_topk_transform_ragged_interface(
     const at::Tensor& topk_indices_offset,
     std::optional<at::Tensor> row_starts_opt);
 at::Tensor adaptive_top256_logical_ids(const at::Tensor& scores, const at::Tensor& lengths, bool sort_indices);
+#ifdef USE_ROCM
+int64_t topk2048_workspace_size(int64_t rows, int64_t width);
+void topk_transform_v2_interface(
+    const at::Tensor &scores, const at::Tensor &lengths, const at::Tensor &out,
+    std::optional<at::Tensor> starts, std::optional<at::Tensor> offsets,
+    std::optional<at::Tensor> pages, int64_t page_size,
+    std::optional<at::Tensor> requests, std::optional<at::Tensor> cu,
+    std::optional<at::Tensor> raw, std::optional<at::Tensor> workspace,
+    std::optional<at::Tensor> counts, bool ordered);
+#endif
 void topk_transform_ragged_v2_interface(
     const at::Tensor& score,
     const at::Tensor& lengths,
@@ -2298,6 +2308,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
  m.attr("supports_ragged_top256") = true;
  m.def("adaptive_top256_logical_ids", &at::native::adaptive_top256_logical_ids,
        py::arg("scores"), py::arg("lengths"), py::arg("sort_indices") = false);
+#ifdef USE_ROCM
+ m.def("topk2048_workspace_size", &at::native::topk2048_workspace_size);
+ m.def("topk_transform_v2_interface", &at::native::topk_transform_v2_interface,
+       py::arg("scores"), py::arg("lengths"), py::arg("out"),
+       py::arg("starts") = std::nullopt, py::arg("offsets") = std::nullopt,
+       py::arg("pages") = std::nullopt, py::arg("page_size") = 1,
+       py::arg("requests") = std::nullopt, py::arg("cu") = std::nullopt,
+       py::arg("raw") = std::nullopt, py::arg("workspace") = std::nullopt,
+       py::arg("counts") = std::nullopt, py::arg("ordered") = false);
+#endif
  m.def("topk_transform_ragged_v2_interface", &at::native::topk_transform_ragged_v2_interface, "Fused HIP ragged TopK and additive index transform");
  m.def(
      "fast_kpool_topk_transform_interface",
