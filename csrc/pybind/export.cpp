@@ -3,6 +3,7 @@
 
 #include <torch/extension.h>
 #include "../include/fuse_mhc.h"
+#include "../kda/kda_ops.h"
 
 namespace at::native {
 torch::Tensor minimax_cp_fp8_pack(torch::Tensor,torch::Tensor,torch::Tensor,double,double,bool,bool);
@@ -2677,6 +2678,73 @@ m.def("mimo_v2_split_rope_vscale_kv_store", &at::native::mimo_v2_split_rope_vsca
   m.def("minimax_cp_fp8_pack", &at::native::minimax_cp_fp8_pack);
   m.def("minimax_cp_cache_scatter", &at::native::minimax_cp_cache_scatter);
   bind_prefill_sparse_fusion(m);
+  m.def("kda_causal_conv1d_varlen_fwd", &lightop::kda::kda_causal_conv1d_varlen_fwd,
+        py::arg("x"), py::arg("weight"), py::arg("bias") = py::none(),
+        py::arg("conv_state") = py::none(), py::arg("cu_seqlens"),
+        py::arg("cache_indices") = py::none(), py::arg("has_initial_state") = py::none(),
+        py::arg("max_seq_len") = 0, py::arg("silu") = true,
+        py::arg("split_qkv") = false, py::arg("update_conv_state") = true,
+        py::arg("skip_zero_slot") = true,
+        py::arg("track_conv_indices") = py::none(),
+        py::arg("track_conv_slots") = py::none());
+  m.def("kda_prefill_workspace_bytes_fwd", &lightop::kda::kda_prefill_workspace_bytes_fwd,
+        py::arg("total_tokens"), py::arg("num_seqs"), py::arg("heads"),
+        py::arg("mode") = 0, py::arg("cp_seg_chunks") = 0);
+  m.def("kda_prefill_build_plan_fwd", &lightop::kda::kda_prefill_build_plan_fwd,
+        py::arg("cu_seqlens_cpu"), py::arg("state_ids_cpu") = py::none(),
+        py::arg("total_tokens"), py::arg("heads"), py::arg("workspace") = py::none(),
+        py::arg("mode") = 0, py::arg("num_cus") = 0, py::arg("cp_seg_chunks") = 0);
+  m.def("kda_prefill_fwd", &lightop::kda::kda_prefill_fwd,
+        py::arg("q") = py::none(), py::arg("k") = py::none(), py::arg("v") = py::none(),
+        py::arg("mixed_qkv") = py::none(), py::arg("conv_weights") = py::none(),
+        py::arg("conv_bias") = py::none(), py::arg("conv_state") = py::none(),
+        py::arg("has_initial_conv_state") = py::none(),
+        py::arg("a"), py::arg("b"), py::arg("A_log"), py::arg("dt_bias"),
+        py::arg("initial_state") = py::none(), py::arg("final_state") = py::none(),
+        py::arg("track_state") = py::none(), py::arg("cu_seqlens") = py::none(),
+        py::arg("state_ids") = py::none(), py::arg("out") = py::none(),
+        py::arg("workspace") = py::none(), py::arg("q_scale") = 0.0,
+        py::arg("lower_bound") = -5.0, py::arg("beta_scale") = 1.0,
+        py::arg("safe_gate") = true, py::arg("beta_sigmoid") = true,
+        py::arg("silu_conv") = true, py::arg("update_conv_state") = true,
+        py::arg("skip_zero_slot") = true, py::arg("mode") = 0,
+        py::arg("num_cus") = 0, py::arg("cp_seg_chunks") = 0,
+        py::arg("track_chunk_to_slot") = py::none(),
+        py::arg("cu_seqlens_cpu") = py::none(),
+        py::arg("state_ids_cpu") = py::none(),
+        py::arg("plan_summary") = py::none());
+  m.def("kda_decode_verify_fwd", &lightop::kda::kda_decode_verify_fwd,
+        py::arg("q") = py::none(), py::arg("k") = py::none(), py::arg("v") = py::none(),
+        py::arg("mixed_qkv") = py::none(), py::arg("conv_weights") = py::none(),
+        py::arg("conv_bias") = py::none(), py::arg("conv_state") = py::none(),
+        py::arg("conv_scratch") = py::none(), py::arg("scratch_ids") = py::none(),
+        py::arg("a"), py::arg("b"), py::arg("A_log"), py::arg("dt_bias"),
+        py::arg("state"), py::arg("cache_indices"),
+        py::arg("cursor") = py::none(), py::arg("update") = py::none(),
+        py::arg("rawk") = py::none(), py::arg("decay") = py::none(),
+        py::arg("inv_norm") = py::none(), py::arg("out") = py::none(),
+        py::arg("batch_size"), py::arg("steps"), py::arg("banks") = 0,
+        py::arg("layer") = 0, py::arg("window") = 0,
+        py::arg("q_scale") = 0.0, py::arg("lower_bound") = -5.0,
+        py::arg("beta_scale") = 1.0, py::arg("safe_gate") = true,
+        py::arg("silu_conv") = true, py::arg("update_conv_state") = true,
+        py::arg("skip_zero_slot") = true, py::arg("is_decode") = false,
+        py::arg("forced_bv") = 0, py::arg("num_cus") = 0,
+        py::arg("track_dst_slots") = py::none(),
+        py::arg("flush_threshold") = 1,
+        py::arg("compact_conv_scratch") = false,
+        py::arg("use_wy_mmac") = true);
+  m.def("kda_rms_norm_gated_fwd", &lightop::kda::kda_rms_norm_gated_fwd,
+        py::arg("x"), py::arg("gate"), py::arg("weight"),
+        py::arg("out") = py::none(), py::arg("out_scale") = py::none(),
+        py::arg("eps") = 1e-6, py::arg("scale_floor") = 1e-6,
+        py::arg("quant_int8") = false, py::arg("use_silu") = false,
+        py::arg("round_away") = false);
+  m.def("kda_rms_norm_gated_mxfp8_fwd", &lightop::kda::kda_rms_norm_gated_mxfp8_fwd,
+        py::arg("x"), py::arg("gate"), py::arg("weight"),
+        py::arg("out") = py::none(), py::arg("out_scale") = py::none(),
+        py::arg("eps") = 1e-6, py::arg("use_silu") = false,
+        py::arg("scale_k_major") = false);
 
 
 }

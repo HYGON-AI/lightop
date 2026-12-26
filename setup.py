@@ -551,6 +551,10 @@ def get_extensions():
         extra_compile_args['nvcc'].append('-DTORCH_VERSION_OVER_290')
     if torch_version_over2120():
         extra_compile_args['nvcc'].append('-DTORCH_VERSION_OVER_2120')
+    import re as _re
+    _dtk_m = _re.search(r'(\d{4})', str(dtk_version))
+    if _dtk_m is not None and int(_dtk_m.group(1)) >= 2704:
+        extra_compile_args['nvcc'].append('-DLIGHTOP_HAS_MULTIDIE=1')
     # 源码清单：按算子家族显式列出，不含递归 glob。
     # 不用 csrc/**/*.cu 是因为 moe_marlin_gemm/w4a8/awq_marlin_repack_w4a8.cu
     # 是被 #include 引入的实现文件，递归 glob 会把它当成独立编译单元。
@@ -559,6 +563,7 @@ def get_extensions():
         ('asm', '*.cu'),
         ('awq_w4a16_gemm', '*.cu'),
         ('common', '*.cpp'),
+        ('kda', '*.cu'),
         ('kernels', '*.cu'),
         ('kernels/blockwise_scaling', '*.cu'),
         ('kernels/bmm_scale', '*.cu'),
