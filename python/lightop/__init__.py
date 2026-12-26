@@ -133,3 +133,15 @@ from .minimax_qk_norm_rope import minimax_qk_norm_rope, supports_minimax_qk_norm
 
 from .minimax_cp_fp8_pack import minimax_cp_fp8_pack
 from .minimax_cp_cache_scatter import minimax_cp_cache_scatter
+
+from .attention.kda import (
+    kda_causal_conv1d_varlen,
+    kda_decode,
+    kda_decode_verify,
+    kda_prefill,
+    kda_prefill_build_plan,
+    kda_prefill_workspace_bytes,
+    kda_rms_norm_gated,
+    kda_rms_norm_gated_mxfp8,
+    supports_kda,
+)
