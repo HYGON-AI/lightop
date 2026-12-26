@@ -38,11 +38,11 @@ __device__ __forceinline__ uint8_t f32_to_fp8_e4m3_sw(float v) {
     uint32_t full = (0x800000u | mant);
     int shift = 21 - exp_u;
     uint32_t m3 = (full + (1u << (shift - 1))) >> shift;
-    return static_cast<uint8_t>(sign | (m3 & 0x7u));
+    return static_cast<uint8_t>(sign | static_cast<uint32_t>(m3));
   }
   uint32_t rounded = (mant + 0x80000u) >> 20;
   if (rounded >= 8u) { rounded = 0u; ++exp_u; }
-  if (exp_u >= 15) return static_cast<uint8_t>(sign | 0x7Eu);
+  if (exp_u > 15 || (exp_u == 15 && rounded >= 7u)) return static_cast<uint8_t>(sign | 0x7Eu);
   return static_cast<uint8_t>(sign | (static_cast<uint32_t>(exp_u) << 3) | rounded);
 }
 #endif
@@ -310,9 +310,12 @@ __global__ __launch_bounds__(256) void kda_rms_norm_gated_mxfp8_wave_token_kerne
       U2 qv;
       __builtin_memcpy(&qv, qbytes, 8);
       out_fp8[off] = qv;
-      const uint32_t sc_x4 = static_cast<uint32_t>(__builtin_amdgcn_ds_swizzle(static_cast<int>(e8m0), 0x101F));
+      const int wlane_b = static_cast<int>(threadIdx.x) & 63;
+      const uint32_t sc_x4 = static_cast<uint32_t>(
+          __builtin_amdgcn_ds_bpermute((wlane_b ^ 4) << 2, static_cast<int>(e8m0)));
       const uint32_t pk01 = e8m0 | (sc_x4 << 8);
-      const uint32_t pk23 = static_cast<uint32_t>(__builtin_amdgcn_ds_swizzle(static_cast<int>(pk01), 0x201F));
+      const uint32_t pk23 = static_cast<uint32_t>(
+          __builtin_amdgcn_ds_bpermute((wlane_b ^ 8) << 2, static_cast<int>(pk01)));
       if (lane16 == 0) {
         const uint32_t packed = pk01 | (pk23 << 16);
         if constexpr (kScaleKMajor) {
@@ -441,9 +444,12 @@ __global__ __launch_bounds__(64) void kda_rms_norm_gated_mxfp8_2d_kernel(
   U2 qv;
   __builtin_memcpy(&qv, qbytes, 8);
   out_fp8[off] = qv;
-  const uint32_t sc_x4 = static_cast<uint32_t>(__builtin_amdgcn_ds_swizzle(static_cast<int>(e8m0), 0x101F));
+  const int wlane_b = static_cast<int>(threadIdx.x) & 63;
+  const uint32_t sc_x4 = static_cast<uint32_t>(
+      __builtin_amdgcn_ds_bpermute((wlane_b ^ 4) << 2, static_cast<int>(e8m0)));
   const uint32_t pk01 = e8m0 | (sc_x4 << 8);
-  const uint32_t pk23 = static_cast<uint32_t>(__builtin_amdgcn_ds_swizzle(static_cast<int>(pk01), 0x201F));
+  const uint32_t pk23 = static_cast<uint32_t>(
+      __builtin_amdgcn_ds_bpermute((wlane_b ^ 8) << 2, static_cast<int>(pk01)));
   if (lane16 == 0) {
     const uint32_t packed = pk01 | (pk23 << 16);
     if constexpr (kScaleKMajor) {

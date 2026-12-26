@@ -424,40 +424,50 @@ hipError_t launch_kda_conv_state_commit_varlen(
   const bool use_b8 = (C_start % 8 == 0) && (span % 8 == 0) &&
                       (x_stride_t % 8 == 0) && (cs_stride_slot % 8 == 0) &&
                       (cs_stride_win % 8 == 0);
-  if (use_b8) {
-    int blocks_x = (span / 8 + 255) / 256;
-    dim3 grid(blocks_x, total_rows, 1);
-    if (skip_zero_slot) {
-      kda_conv_state_commit_varlen_kernel<B8, 8, true><<<grid, 256, 0, stream>>>(
-          static_cast<const BF*>(x), static_cast<BF*>(conv_state), cu_seqlens,
-          cache_indices, has_initial_state, track_conv_indices, track_conv_slots,
-          x_stride_t, cs_stride_slot, cs_stride_win, C_start, C_end,
-          real_num_seqs, commit_seqs, n_track, t2d, num_slots);
+  auto launch_grid = [&](int c_seqs, int n_trk) -> hipError_t {
+    const int rows = c_seqs + n_trk;
+    if (rows <= 0) return hipSuccess;
+    if (use_b8) {
+      int blocks_x = (span / 8 + 255) / 256;
+      dim3 grid(blocks_x, rows, 1);
+      if (skip_zero_slot) {
+        kda_conv_state_commit_varlen_kernel<B8, 8, true><<<grid, 256, 0, stream>>>(
+            static_cast<const BF*>(x), static_cast<BF*>(conv_state), cu_seqlens,
+            cache_indices, has_initial_state, track_conv_indices, track_conv_slots,
+            x_stride_t, cs_stride_slot, cs_stride_win, C_start, C_end,
+            real_num_seqs, c_seqs, n_trk, t2d, num_slots);
+      } else {
+        kda_conv_state_commit_varlen_kernel<B8, 8, false><<<grid, 256, 0, stream>>>(
+            static_cast<const BF*>(x), static_cast<BF*>(conv_state), cu_seqlens,
+            cache_indices, has_initial_state, track_conv_indices, track_conv_slots,
+            x_stride_t, cs_stride_slot, cs_stride_win, C_start, C_end,
+            real_num_seqs, c_seqs, n_trk, t2d, num_slots);
+      }
     } else {
-      kda_conv_state_commit_varlen_kernel<B8, 8, false><<<grid, 256, 0, stream>>>(
-          static_cast<const BF*>(x), static_cast<BF*>(conv_state), cu_seqlens,
-          cache_indices, has_initial_state, track_conv_indices, track_conv_slots,
-          x_stride_t, cs_stride_slot, cs_stride_win, C_start, C_end,
-          real_num_seqs, commit_seqs, n_track, t2d, num_slots);
+      int blocks_x = (span / 4 + 255) / 256;
+      dim3 grid(blocks_x, rows, 1);
+      if (skip_zero_slot) {
+        kda_conv_state_commit_varlen_kernel<B4, 4, true><<<grid, 256, 0, stream>>>(
+            static_cast<const BF*>(x), static_cast<BF*>(conv_state), cu_seqlens,
+            cache_indices, has_initial_state, track_conv_indices, track_conv_slots,
+            x_stride_t, cs_stride_slot, cs_stride_win, C_start, C_end,
+            real_num_seqs, c_seqs, n_trk, t2d, num_slots);
+      } else {
+        kda_conv_state_commit_varlen_kernel<B4, 4, false><<<grid, 256, 0, stream>>>(
+            static_cast<const BF*>(x), static_cast<BF*>(conv_state), cu_seqlens,
+            cache_indices, has_initial_state, track_conv_indices, track_conv_slots,
+            x_stride_t, cs_stride_slot, cs_stride_win, C_start, C_end,
+            real_num_seqs, c_seqs, n_trk, t2d, num_slots);
+      }
     }
-  } else {
-    int blocks_x = (span / 4 + 255) / 256;
-    dim3 grid(blocks_x, total_rows, 1);
-    if (skip_zero_slot) {
-      kda_conv_state_commit_varlen_kernel<B4, 4, true><<<grid, 256, 0, stream>>>(
-          static_cast<const BF*>(x), static_cast<BF*>(conv_state), cu_seqlens,
-          cache_indices, has_initial_state, track_conv_indices, track_conv_slots,
-          x_stride_t, cs_stride_slot, cs_stride_win, C_start, C_end,
-          real_num_seqs, commit_seqs, n_track, t2d, num_slots);
-    } else {
-      kda_conv_state_commit_varlen_kernel<B4, 4, false><<<grid, 256, 0, stream>>>(
-          static_cast<const BF*>(x), static_cast<BF*>(conv_state), cu_seqlens,
-          cache_indices, has_initial_state, track_conv_indices, track_conv_slots,
-          x_stride_t, cs_stride_slot, cs_stride_win, C_start, C_end,
-          real_num_seqs, commit_seqs, n_track, t2d, num_slots);
-    }
+    return hipGetLastError();
+  };
+  if (commit_seqs > 0 && n_track > 0 && t2d == 0) {
+    hipError_t err = launch_grid(0, n_track);
+    if (err != hipSuccess) return err;
+    return launch_grid(commit_seqs, 0);
   }
-  return hipGetLastError();
+  return launch_grid(commit_seqs, n_track);
 }
 
 hipError_t launch_kda_conv_state_commit_fixed(
