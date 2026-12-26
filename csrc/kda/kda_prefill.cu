@@ -5244,35 +5244,40 @@ hipError_t launch_kda_prefill(const KdaPrefillArgs& args, bool has_conv,
   if (err != hipSuccess) return err;
   if (mode == -1) return hipSuccess;
 
-  const int direct_bv = (mode == 1) ? 128 : ((mode == 2) ? 64 : choose_direct_bv_host(args.num_seqs, args.heads, effective_cus, is946));
+  const int fallback_bv = choose_direct_bv_host(args.num_seqs, args.heads, effective_cus, is946);
   const bool launch_cp_128 = (L.cp_possible && (mode == 0 || mode == 3));
   const bool launch_cp_64  = (L.cp_possible && mode == 4);
+  const bool launch_d128 = (mode == 1) || (mode == 0) ||
+                           ((mode == 3 || mode == 4) && !L.cp_possible && fallback_bv == 128);
+  const bool launch_d64  = (mode == 2) || (mode == 0) ||
+                           ((mode == 3 || mode == 4) && !L.cp_possible && fallback_bv == 64);
 
-  // Always launch device-predicated Direct kernel so any GPU-side CP fallback runs seamlessly!
-  {
-    const int num_v_tiles = kHeadDim / direct_bv;
-    const int grid_x = args.num_seqs * args.heads * num_v_tiles;
+  // Always launch device-predicated Direct kernel(s) so any GPU-side BV choice or CP fallback runs seamlessly!
+  if (launch_d128) {
+    const int grid_x = args.num_seqs * args.heads;
     void* rec_args[] = {&args_mut, &d_plan, &d_seq_bases, &d_seq_order, &d_ws};
-    if (direct_bv == 128) {
-      if (pin_short_die0) {
-        err = launch_die_kernel((const void*)kda_prefill_recurrence_kernel<128>,
-                                dim3(grid_x, 1, 1), dim3(512, 1, 1), rec_args, stream, true, 0);
-      } else {
-        kda_prefill_recurrence_kernel<128><<<grid_x, 512, 0, stream>>>(
-            args, d_plan, d_seq_bases, d_seq_order, d_ws);
-        err = hipGetLastError();
-      }
+    if (pin_short_die0) {
+      err = launch_die_kernel((const void*)kda_prefill_recurrence_kernel<128>,
+                              dim3(grid_x, 1, 1), dim3(512, 1, 1), rec_args, stream, true, 0);
     } else {
-      if (is946) {
-        // Pair v_tile=0/1 on the same Die (linearMode chunkSize=2 -> 100% same-Die L2 sharing!)
-        err = launch_die_kernel((const void*)kda_prefill_recurrence_kernel<64>,
-                                dim3(grid_x, 1, 1), dim3(256, 1, 1), rec_args, stream,
-                                pin_short_die0, pin_short_die0 ? 0u : 2u);
-      } else {
-        kda_prefill_recurrence_kernel<64><<<grid_x, 256, 0, stream>>>(
-            args, d_plan, d_seq_bases, d_seq_order, d_ws);
-        err = hipGetLastError();
-      }
+      kda_prefill_recurrence_kernel<128><<<grid_x, 512, 0, stream>>>(
+          args, d_plan, d_seq_bases, d_seq_order, d_ws);
+      err = hipGetLastError();
+    }
+    if (err != hipSuccess) return err;
+  }
+  if (launch_d64) {
+    const int grid_x = args.num_seqs * args.heads * 2;
+    void* rec_args[] = {&args_mut, &d_plan, &d_seq_bases, &d_seq_order, &d_ws};
+    if (is946) {
+      // Pair v_tile=0/1 on the same Die (linearMode chunkSize=2 -> 100% same-Die L2 sharing!)
+      err = launch_die_kernel((const void*)kda_prefill_recurrence_kernel<64>,
+                              dim3(grid_x, 1, 1), dim3(256, 1, 1), rec_args, stream,
+                              pin_short_die0, pin_short_die0 ? 0u : 2u);
+    } else {
+      kda_prefill_recurrence_kernel<64><<<grid_x, 256, 0, stream>>>(
+          args, d_plan, d_seq_bases, d_seq_order, d_ws);
+      err = hipGetLastError();
     }
     if (err != hipSuccess) return err;
   }

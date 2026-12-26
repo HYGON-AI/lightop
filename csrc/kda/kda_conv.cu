@@ -556,8 +556,8 @@ hipError_t launch_kda_causal_conv1d_varlen(
       BF* oq = static_cast<BF*>(out_q);
       BF* ok = static_cast<BF*>(out_k);
       BF* ov = static_cast<BF*>(out_v);
-      int bpp_m = bpp;
 #if defined(LIGHTOP_HAS_MULTIDIE)
+      int bpp_m = bpp;
       if (static_cast<int64_t>(grid_x) * max_chunks * num_seqs <= 48) {
         hipLaunchMultiDieConfig cfg{};
         cfg.blockMode.mode = hipDispatchBlockMode;
