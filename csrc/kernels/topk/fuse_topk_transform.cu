@@ -191,15 +191,15 @@ void topk_transform_v2_interface(
          (bitmap_pairs > CAP ? bitmap_pairs : CAP) * 2,
          ordered,
          nullptr};
-  bool direct = width <= CAP || k != 2048;
+  const bool direct = width <= CAP || k != 2048;
   if (!direct && !workspace) {
     hipStreamCaptureStatus status;
     C10_CUDA_CHECK(hipStreamIsCapturing(stream, &status));
-    // Callers may omit scratch. During capture use a separate
-    // exact, workspace-free kernel. Never resize or substitute supplied space.
-    direct = status != hipStreamCaptureStatusNone;
-    if (!direct)
-      workspace = at::empty({bytes}, scores.options().dtype(kByte));
+    TORCH_CHECK(status == hipStreamCaptureStatusNone,
+                "Long TopK-2048 graph capture requires explicit workspace. "
+                "Allocate topk2048_workspace_size(rows, width) bytes before "
+                "capture and pass workspace.");
+    workspace = at::empty({bytes}, scores.options().dtype(kByte));
   }
   if (direct) {
     topk2048_collect<true><<<rows, 512, 0, stream>>>(p);

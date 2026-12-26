@@ -9,6 +9,8 @@ and hipprof. Builds are isolated. Nothing is installed globally.
 
 import argparse
 import csv
+import gc
+import hashlib
 import json
 import os
 import re
@@ -34,6 +36,40 @@ def run(command, cwd, log, **kwargs):
         )
 
 
+def sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as data:
+        while chunk := data.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def candidate_source(destination=None):
+    # Hash exactly the files used for B, including staged, unstaged and new
+    # sources. A deleted path disappears from the manifest even before staging.
+    paths = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        cwd=ROOT,
+    )
+    files = {}
+    for name in os.fsdecode(paths).split("\0"):
+        path = ROOT / name
+        if not path.is_file():
+            continue
+        if destination:
+            target = destination / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            path = Path(shutil.copy2(path, target))
+        files[name] = sha256(path)
+    return files
+
+
+def artifacts(directory):
+    (op,) = (directory / "lightop").glob("op*.so")
+    (obj,) = (directory / "src/build").rglob("fuse_topk_transform*.o")
+    return {str(path.relative_to(directory)): sha256(path) for path in (op, obj)}
+
+
 def build(directory, base=None):
     directory.mkdir()
     source = directory / "src"
@@ -47,26 +83,14 @@ def build(directory, base=None):
         )
         run(["tar", "-xf", archive, "-C", source], directory, "unpack.log")
     else:
-        shutil.copytree(
-            ROOT,
-            source,
-            ignore=shutil.ignore_patterns(
-                ".git",
-                "build",
-                "dist",
-                ".local_notes",
-                "__pycache__",
-                "*.egg-info",
-                "*.hip",
-                "*_hip.*",
-            ),
-        )
+        files = candidate_source(source)
     run([sys.executable, "setup.py", "bdist_wheel"], source, "wheel.log")
     (wheel,) = (source / "dist").glob("*.whl")
     with zipfile.ZipFile(wheel) as package:
         package.extractall(directory)
     (op,) = (directory / "lightop").glob("op*.so")
     print("Built", wheel.name, op.name, flush=True)
+    return None if base else files
 
 
 def check_isa(directory, arch):
@@ -222,6 +246,28 @@ def run_counters(directory, env):
 def probe():
     import lightop
 
+    # One segmented row forces multi-split staging on multi-CU devices.
+    # With all scores tied every lane contributes four hits per full pack.
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if props.multi_processor_count <= 1:
+        raise RuntimeError("Multi-split filter probe requires multiple CUs")
+    for width in (262144, 4096):
+        x = torch.zeros((1, width), device="cuda")
+        if width == 4096:
+            words = x.view(64, 64)
+            words[:32, :16] = 1
+            words[32:, :48] = 1
+        lens = torch.full((1,), width, dtype=torch.int32, device="cuda")
+        out = torch.empty((1, K), dtype=torch.int32, device="cuda")
+        ws = torch.empty(
+            lightop.topk2048_workspace_size(1, width), dtype=torch.uint8, device="cuda"
+        )
+        lightop.topk_transform_2048(x, lens, out_indices=out, workspace=ws)
+        expected = (
+            x.nonzero()[:, 1] if width == 4096 else torch.arange(K, device="cuda")
+        )
+        assert torch.equal(out[0], expected.int())
+
     for width in (4099, 65537, 131075):
         x = torch.randn((4, width), device="cuda")
         lens = torch.full((len(x),), width, dtype=torch.int32, device="cuda")
@@ -355,7 +401,23 @@ def benchmark(candidate):
 
     assert Path(lightop.op.__file__).resolve().parent == Path.cwd() / "lightop"
     assert hasattr(lightop.op, "topk_transform_v2_interface") == candidate
-    cases = {}
+    for line in sys.stdin:
+        rows, width, decode, kind = json.loads(line)
+        measure, launch = graph_case(rows, width, decode, candidate, kind)
+        torch.cuda.synchronize()
+        print("READY", flush=True)
+        for request in sys.stdin:
+            if request.strip() == "RELEASE":
+                break
+            print("RESULT", json.dumps(measure()), flush=True)
+        torch.cuda.synchronize()
+        del measure, launch
+        gc.collect()
+        torch.cuda.empty_cache()
+        print("RELEASED", flush=True)
+
+
+def cases():
     for decode, rows, width in [
         (False, 128, 131072),
         (False, 129, 131072),
@@ -364,14 +426,7 @@ def benchmark(candidate):
         *((True, m, n) for n in (131072, 262144) for m in (1, 4, 16, 48)),
     ]:
         for kind in ("random", "recent", "ties", "sparse"):
-            tag = f"{'decode' if decode else 'prefill'} {rows}x{width} {kind}"
-            cases[tag] = graph_case(rows, width, decode, candidate, kind)
-    torch.cuda.synchronize()
-    print("READY", flush=True)
-    for line in sys.stdin:
-        results = {tag: measure() for tag, (measure, _) in cases.items()}
-        Path(line.strip()).write_text(json.dumps(results, indent=2))
-        print("DONE", flush=True)
+            yield rows, width, decode, kind
 
 
 def abba(work, envs):
@@ -379,8 +434,11 @@ def abba(work, envs):
     # runs, and each leg reuses its graphs, inputs and preallocated outputs.
     from contextlib import ExitStack
 
-    def wait_for(proc, marker):
+    def request(proc, command, marker):
+        print(command, file=proc.stdin, flush=True)
         for line in proc.stdout:
+            if marker == "RESULT" and line.startswith("RESULT "):
+                return json.loads(line[7:])
             if line.strip() == marker:
                 return
             print(line, end="")
@@ -400,18 +458,22 @@ def abba(work, envs):
                 )
             )
             workers[side] = worker
-            wait_for(worker, "READY")
-        rounds = []
-        for i in range(9):
-            legs = []
+        rounds = [[{} for _ in "ABBA"] for _ in range(9)]
+        for case in cases():
+            rows, width, decode, kind = case
+            tag = f"{'decode' if decode else 'prefill'} {rows}x{width} {kind}"
+            for proc in workers.values():
+                request(proc, json.dumps(case), "READY")
+            for legs in rounds:
+                for leg, side in zip(legs, "ABBA", strict=True):
+                    leg[tag] = request(workers[side], "MEASURE", "RESULT")
+            for proc in workers.values():
+                request(proc, "RELEASE", "RELEASED")
+            print("Graph ABBA complete", tag, flush=True)
+        for i, legs in enumerate(rounds):
             for j, side in enumerate("ABBA"):
                 dest = work / f"round-{i + 1}-{j}-{side}.json"
-                proc = workers[side]
-                print(dest, file=proc.stdin, flush=True)
-                wait_for(proc, "DONE")
-                legs.append(json.loads(dest.read_text()))
-            rounds.append(legs)
-            print("Graph ABBA round", i + 1, flush=True)
+                dest.write_text(json.dumps(legs[j], indent=2))
         for proc in workers.values():
             proc.stdin.close()
             if proc.wait():
@@ -462,16 +524,32 @@ def verify(base, prebuilt):
         ["git", "-C", ROOT, "rev-parse", "--verify", f"{base}^{{commit}}"], text=True
     ).strip()
     (work / "base").write_text(base)
+    head = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
+    ).strip()
     if prebuilt:
         if (prebuilt / "base").read_text().strip() != base:
             raise RuntimeError("Prebuilt baseline does not match --base")
+        files = candidate_source()
         for side in "AB":
             (work / side).symlink_to(
                 (prebuilt / side).resolve(), target_is_directory=True
             )
     else:
-        build(work / "B")
+        files = build(work / "B")
         build(work / "A", base)
+    manifest = {
+        "A": base,
+        "B": head,
+        "sources": files,
+        "artifacts": {side: artifacts(work / side) for side in "AB"},
+    }
+    if prebuilt:
+        saved = json.loads((prebuilt / "manifest.json").read_text())
+        for key, value in manifest.items():
+            if saved.get(key) != value:
+                raise RuntimeError(f"Prebuilt mismatch: {key}")
+    (work / "manifest.json").write_text(json.dumps(manifest, indent=2))
     check_isa(work / "B", arch)
     envs = {
         side: dict(
@@ -515,7 +593,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--prebuilt",
         type=Path,
-        help="Reuse isolated A/B build directories with a base revision file",
+        help="Reuse isolated A/B build directories with a verified build manifest",
     )
     parser.add_argument("--probe", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()

@@ -124,29 +124,29 @@ __device__ __forceinline__ void append(uint2 *buf, u32 *counter, u32 pivot,
   unsigned long long live = __ballot(mask != 0);
   if (!live)
     return;
-  u32 lane = threadIdx.x & 63, count = __popc(mask);
-  unsigned long long lower = (1ull << lane) - 1;
-  u32 total = __popcll(live), rank = __popcll(live & lower);
-  if (__any(count > 1)) {
+  const u32 lane = threadIdx.x & 63;
+  const Mask lower = (1ull << lane) - 1;
+  // Tail packs occupy a prefix of the wave, always including lane zero.
+  // Reserve once, then compact each component into consecutive LDS banks.
+  Mask take[4];
+  u32 total = 0;
 #pragma unroll
-    for (int j = 2; j <= 4; ++j) {
-      unsigned long long more = __ballot(count >= j);
-      total += __popcll(more);
-      rank += __popcll(more & lower);
-    }
+  for (int j = 0; j < 4; ++j) {
+    take[j] = __ballot(mask & (1u << j));
+    total += __popcll(take[j]);
   }
   u32 at = !lane ? atomicAdd(counter, total) : 0;
-  u32 pos = __shfl(at, 0, 64) + rank;
-  if (mask && pos < CAP) {
+  at = __shfl(at, 0, 64);
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      if (((mask >> j) & 1) && pos < CAP) {
-        if (staged)
-          staged[pos++] = base + j;
-        else
-          buf[pos++] = make_uint2(a[j], base + j);
-      }
+  for (int j = 0; j < 4; ++j) {
+    const u32 pos = at + __popcll(take[j] & lower);
+    if ((mask & (1u << j)) && pos < CAP) {
+      if (staged)
+        staged[pos] = base + j;
+      else
+        buf[pos] = make_uint2(a[j], base + j);
     }
+    at += __popcll(take[j]);
   }
 }
 
@@ -609,8 +609,7 @@ __global__ __launch_bounds__(256) void topk2048_radix(Rows p, u32 parts,
              out->bins + part * RADIX_BINS, hist);
 }
 
-// Direct also handles capture by v2 callers without a workspace. The
-// short path needs only 192 bitmap words, sharing storage with the histogram.
+// The short path shares 192 bitmap words with the histogram.
 template <bool Direct>
 __global__ __launch_bounds__(512) void topk2048_collect(Rows p) {
   u32 r = blockIdx.x, t = threadIdx.x, w = t / 64, lane = t & 63;
@@ -639,7 +638,6 @@ __global__ __launch_bounds__(512) void topk2048_collect(Rows p) {
   __syncthreads();
   // A wave owns a contiguous range. Prefix the eight wave totals once,
   // then stream the bitmap, with no fixed bound on the number of words.
-  __shared__ u32 ids[2048];
   const auto *bitmap = reinterpret_cast<const Mask *>(bits);
   u32 words = (n + 63) / 64, span = ((words + 511) / 512) * 64;
   u32 begin = span * w, end = min(begin + span, words), total = 0;
@@ -659,7 +657,7 @@ __global__ __launch_bounds__(512) void topk2048_collect(Rows p) {
     u32 pos = base + incl - len;
     base += __shfl(incl, 63, 64);
     // Dense words distribute the writes over a wave. Sparse lanes iterate
-    // just their set bits. Map the compact IDs in coalesced output order.
+    // just their set bits. Both emit into disjoint word-prefix ranges.
     auto dense = __ballot(len > 16);
     while (dense) {
       const u32 owner = __ffsll(dense) - 1;
@@ -667,18 +665,15 @@ __global__ __launch_bounds__(512) void topk2048_collect(Rows p) {
       const u32 start = __shfl(pos, owner, 64);
       const u32 rank = __popcll(mask & ((1ull << lane) - 1));
       if ((mask >> lane) & 1)
-        ids[start + rank] = (j + owner) * 64 + lane;
+        p.emit(r, req, start + rank, int((j + owner) * 64 + lane));
       dense &= dense - 1;
     }
     if (len > 16)
       word = 0;
     while (word) {
-      ids[pos++] = i * 64 + __ffsll(word) - 1;
+      p.emit(r, req, pos++, int(i * 64 + __ffsll(word) - 1));
       word &= word - 1;
     }
   }
-  __syncthreads();
-  for (u32 i = t; i < p.k; i += 512)
-    p.emit(r, req, i, int(ids[i]));
 }
 } // namespace lightop::topk2048

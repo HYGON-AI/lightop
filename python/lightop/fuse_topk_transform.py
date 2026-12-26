@@ -72,7 +72,8 @@ def fast_topk_v2(
     """Return local columns for fully materialized windows, including -inf.
 
     Numeric order and padding match topk_transform_2048. Supply out_indices
-    before graph capture and workspace to enable split filtering for K=2048.
+    before graph capture. K=2048 with width > 6144 also requires workspace
+    during capture.
     """
     if topk not in (512, 1024, 2048):
         raise ValueError("expected topk=512, 1024 or 2048")
@@ -109,8 +110,8 @@ def topk_transform_paged_v2(
     The positional metadata argument is accepted for SGLang compatibility.
     HIP plans directly from tensor shapes and the current device, without
     reading a JIT plan. Floating-point order matches topk_transform_2048.
-    For split Top2048 in a graph, supply a workspace before capture. Without
-    one, capture uses direct byte selection with no temporary allocations.
+    For K=2048 with width > 6144, graph capture requires a workspace of
+    topk2048_workspace_size(*scores.shape) bytes allocated beforehand.
     """
     op.topk_transform_v2_interface(
         scores,

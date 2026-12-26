@@ -296,8 +296,21 @@ def test_invalid_buffers():
 
 
 @hip
-@pytest.mark.parametrize("explicit", [False, True])
-def test_concurrent_graph_replay(explicit):
+def test_cold_long_graph_requires_workspace():
+    import lightop
+
+    scores = torch.zeros((1, 6145), device="cuda")
+    lengths = torch.full((1,), 6145, dtype=torch.int32, device="cuda")
+    out = torch.empty((1, 2048), dtype=torch.int32, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out.fill_(-1)  # Keep the capture nonempty even when launch is rejected.
+        with pytest.raises(RuntimeError, match="workspace.*topk2048_workspace_size"):
+            lightop.fast_topk_v2(scores, lengths, 2048, out_indices=out)
+
+
+@hip
+def test_concurrent_graph_replay():
     import lightop
 
     width = 131075
@@ -312,7 +325,7 @@ def test_concurrent_graph_replay(explicit):
             pages = torch.arange(2 * width, dtype=torch.int32, device="cuda").view(
                 2, width
             )
-            ws = reserve(scores) if explicit else None
+            ws = reserve(scores)
             if paged:
                 op = lightop.topk_transform_paged_v2
                 args, kwargs = (scores, lengths, pages, out, 1), {}
@@ -350,30 +363,22 @@ def test_concurrent_graph_replay(explicit):
                 scores.copy_(x)
                 lengths.copy_(lens)
                 out.fill_(-77)
-                if explicit:
-                    # Two rows of 6144 key/ID pairs precede internal counts.
-                    counts = ws.view(torch.int32)[2 * 6144 * 2 :][:2]
-                    counts.fill_(-1)
+                # Two rows of 6144 key/ID pairs precede internal counts.
+                counts = ws.view(torch.int32)[2 * 6144 * 2 :][:2]
+                counts.fill_(-1)
                 graph.replay()
-                checks.append(
-                    (stream, out, x, lens, counts if explicit else None, j == 0)
-                )
-        for stream, out, x, lens, counts, unordered in checks:
+                checks.append((stream, out, x, lens, counts))
+        for stream, out, x, lens, counts in checks:
             stream.synchronize()
-            if explicit:
-                # Row 1 is always long. Direct selection would leave the
-                # workspace untouched or report the full window length.
-                if step == 2:
-                    assert counts[1].item() == lens[1].item()
-                else:
-                    assert 2048 <= counts[1].item() <= 6144
+            # Row 1 is always long. Direct selection would leave the
+            # workspace untouched or report the full window length.
+            if step == 2:
+                assert counts[1].item() == lens[1].item()
+            else:
+                assert 2048 <= counts[1].item() <= 6144
             ids = reference(x, lens, torch.zeros_like(lens), 2048)
             expected = torch.where(ids < 0, -1, ids + torch.tensor([[0], [width]]))
-            actual = out.cpu()
-            if not explicit and unordered:
-                # Legacy ragged selection leaves output order unspecified.
-                actual, expected = actual.sort(1).values, expected.sort(1).values
-            assert torch.equal(actual, expected)
+            assert torch.equal(out.cpu(), expected)
 
 
 @hip
@@ -404,6 +409,8 @@ def test_recent_scores_and_ties(width):
     "rows,width,segmented",
     [
         (2, 4099, False),
+        (2, 6144, False),
+        (2, 6145, False),
         (2, 65537, False),
         (2, 131071, False),
         (128, 131072, True),
