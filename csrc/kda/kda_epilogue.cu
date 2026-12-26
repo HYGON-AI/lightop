@@ -1013,7 +1013,10 @@ hipError_t dispatch_epilogue(const B8* x, const B8* gate, const B8* weight,
     }
   }
 
-  if (num_tokens >= 256 && heads <= 24) {
+  const bool use_wave_tok = is946
+      ? (num_tokens >= 256 && heads <= 24)
+      : ((heads <= 16 && num_tokens >= 512) || (heads > 16 && heads <= 24 && num_tokens >= 4096));
+  if (use_wave_tok) {
     const unsigned int grid_x = static_cast<unsigned int>((num_tokens + 3) / 4);
     const int passes = (heads + 3) / 4;
     switch (passes) {
@@ -1055,7 +1058,11 @@ hipError_t dispatch_epilogue(const B8* x, const B8* gate, const B8* weight,
   };
 
   if (heads == 12)      return launch_exact(std::integral_constant<int, 192>{}, std::integral_constant<int, 1>{});
-  else if (heads == 24) return launch_exact(std::integral_constant<int, 384>{}, std::integral_constant<int, 1>{});
+  else if (heads == 24) {
+    return is946
+        ? launch_exact(std::integral_constant<int, 384>{}, std::integral_constant<int, 1>{})
+        : launch_exact(std::integral_constant<int, 192>{}, std::integral_constant<int, 2>{});
+  }
   else if (heads == 48) return launch_exact(std::integral_constant<int, 384>{}, std::integral_constant<int, 2>{});
   else if (heads == 96) return launch_exact(std::integral_constant<int, 768>{}, std::integral_constant<int, 2>{});
   else if (heads == 16) return launch_exact(std::integral_constant<int, 256>{}, std::integral_constant<int, 1>{});
