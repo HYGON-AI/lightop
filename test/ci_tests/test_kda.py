@@ -772,3 +772,190 @@ def test_kda_edge_cases_and_validation():
         kda_rms_norm_gated_mxfp8(x_ok, x_ok, w0, out_scale=bad_scale, scale_k_major=True)
 
 
+@pytest.mark.parametrize("num_cus", [64, 72])
+@pytest.mark.parametrize("lens", [[1024, 200, 150], [512, 180, 130, 90]])
+def test_kda_prefill_auto_varlen_cu_folding_and_gpu_plan(num_cus, lens):
+    torch.manual_seed(911 + num_cus + len(lens))
+    T, N, H, D = sum(lens), len(lens), 12, 128
+    cu_vals = [0]
+    for ln in lens:
+        cu_vals.append(cu_vals[-1] + ln)
+    cu_cpu = torch.tensor(cu_vals, dtype=torch.int64)
+    cu = cu_cpu.to("cuda")
+    sids_cpu = torch.arange(1, N + 1, dtype=torch.int32)
+    sids = sids_cpu.to("cuda")
+
+    q = torch.randn(T, H, D, dtype=torch.bfloat16, device="cuda") * 0.15
+    k = torch.randn(T, H, D, dtype=torch.bfloat16, device="cuda") * 0.15
+    v = torch.randn(T, H, D, dtype=torch.bfloat16, device="cuda") * 0.15
+    a = torch.randn(T, H, D, dtype=torch.bfloat16, device="cuda") * 0.25
+    b = torch.randn(T, H, dtype=torch.bfloat16, device="cuda") * 0.25
+    A_log = torch.randn(H, dtype=torch.float32, device="cuda") * 0.2 - 0.5
+    dt_bias = torch.randn(H, D, dtype=torch.float32, device="cuda") * 0.1
+    s0 = torch.randn(N + 2, H, D, D, dtype=torch.float32, device="cuda") * 0.05
+
+    out_ref, sf_ref, _ = _ref_kda_recurrent(q, k, v, a, b, A_log, dt_bias, cu, s0, sids, D**-0.5)
+
+    # 1. Host-planned AUTO (mode=0)
+    ps, ws = kda_prefill_build_plan(cu_cpu, state_ids_cpu=sids_cpu, total_tokens=T, heads=H, mode=0, num_cus=num_cus)
+    sf_host = s0.clone()
+    out_host, sf_host = kda_prefill(
+        a=a, b=b, A_log=A_log, dt_bias=dt_bias, q=q, k=k, v=v,
+        initial_state=s0, final_state=sf_host, cu_seqlens=cu, state_ids=sids,
+        mode=0, num_cus=num_cus, workspace=ws, plan_summary=ps,
+    )
+    # 2. Device-only GPU-planned AUTO (mode=0, no plan_summary)
+    sf_gpu = s0.clone()
+    out_gpu, sf_gpu = kda_prefill(
+        a=a, b=b, A_log=A_log, dt_bias=dt_bias, q=q, k=k, v=v,
+        initial_state=s0, final_state=sf_gpu, cu_seqlens=cu, state_ids=sids,
+        mode=0, num_cus=num_cus,
+    )
+
+    for tag, o_got, s_got in [("host_plan", out_host, sf_host), ("gpu_plan", out_gpu, sf_gpu)]:
+        o_cos = F.cosine_similarity(o_got.float().flatten(), out_ref.float().flatten(), dim=0).item()
+        f_cos = F.cosine_similarity(s_got[1 : N + 1].flatten(), sf_ref[1 : N + 1].flatten(), dim=0).item()
+        assert o_cos >= 0.9998, f"{tag} o_cos={o_cos}"
+        assert f_cos >= 0.9999, f"{tag} f_cos={f_cos}"
+        assert (o_got.float() - out_ref.float()).abs().max().item() <= 2e-3
+
+
+def test_kda_prefill_coarse_cp_and_odd_segments():
+    # Part A: Odd segment chunk count (cp_seg_chunks=3) + partial last chunk vs FP32 reference
+    torch.manual_seed(917)
+    H, D = 12, 128
+    T_odd = 600  # 10 chunks (9 full + 24-token tail)
+    cu_odd = torch.tensor([0, T_odd], dtype=torch.int64, device="cuda")
+    sids_odd = torch.tensor([1], dtype=torch.int32, device="cuda")
+    q = torch.randn(T_odd, H, D, dtype=torch.bfloat16, device="cuda") * 0.15
+    k = torch.randn(T_odd, H, D, dtype=torch.bfloat16, device="cuda") * 0.15
+    v = torch.randn(T_odd, H, D, dtype=torch.bfloat16, device="cuda") * 0.15
+    a = torch.randn(T_odd, H, D, dtype=torch.bfloat16, device="cuda") * 0.25
+    b = torch.randn(T_odd, H, dtype=torch.bfloat16, device="cuda") * 0.25
+    A_log = torch.randn(H, dtype=torch.float32, device="cuda") * 0.2 - 0.5
+    dt_bias = torch.randn(H, D, dtype=torch.float32, device="cuda") * 0.1
+    s0 = torch.randn(2, H, D, D, dtype=torch.float32, device="cuda") * 0.05
+
+    out_ref, sf_ref, _ = _ref_kda_recurrent(q, k, v, a, b, A_log, dt_bias, cu_odd, s0, sids_odd, D**-0.5)
+    sf_got = s0.clone()
+    out_got, sf_got = kda_prefill(
+        a=a, b=b, A_log=A_log, dt_bias=dt_bias, q=q, k=k, v=v,
+        initial_state=s0, final_state=sf_got, cu_seqlens=cu_odd, state_ids=sids_odd,
+        mode=3, cp_seg_chunks=3,
+    )
+    assert F.cosine_similarity(out_got.float().flatten(), out_ref.float().flatten(), dim=0).item() >= 0.9998
+    assert F.cosine_similarity(sf_got[1].flatten(), sf_ref[1].flatten(), dim=0).item() >= 0.9999
+
+    # Part B: Long single sequence (513 chunks, partial tail L=20) exercising coarse CP (seg_c > 64 on gfx938)
+    torch.manual_seed(919)
+    T_long = 32788
+    cu_long_cpu = torch.tensor([0, T_long], dtype=torch.int64)
+    cu_long = cu_long_cpu.to("cuda")
+    sids_long_cpu = torch.tensor([1], dtype=torch.int32)
+    sids_long = sids_long_cpu.to("cuda")
+    ql = torch.randn(T_long, H, D, dtype=torch.bfloat16, device="cuda") * 0.15
+    kl = torch.randn(T_long, H, D, dtype=torch.bfloat16, device="cuda") * 0.15
+    vl = torch.randn(T_long, H, D, dtype=torch.bfloat16, device="cuda") * 0.15
+    al = torch.randn(T_long, H, D, dtype=torch.bfloat16, device="cuda") * 0.25
+    bl = torch.randn(T_long, H, dtype=torch.bfloat16, device="cuda") * 0.25
+
+    sf_dir = s0.clone()
+    out_dir, sf_dir = kda_prefill(
+        a=al, b=bl, A_log=A_log, dt_bias=dt_bias, q=ql, k=kl, v=vl,
+        initial_state=s0, final_state=sf_dir, cu_seqlens=cu_long, state_ids=sids_long,
+        mode=1,
+    )
+    ps, ws = kda_prefill_build_plan(cu_long_cpu, state_ids_cpu=sids_long_cpu, total_tokens=T_long, heads=H, mode=0)
+    if _is_gfx938():
+        assert int(ps[1].item()) == 1, "expected CP on long single-seq gfx938"
+        assert int(ps[7].item()) > 64, f"expected coarse seg_c > 64, got {int(ps[7].item())}"
+
+    sf_cp_h = s0.clone()
+    out_cp_h, sf_cp_h = kda_prefill(
+        a=al, b=bl, A_log=A_log, dt_bias=dt_bias, q=ql, k=kl, v=vl,
+        initial_state=s0, final_state=sf_cp_h, cu_seqlens=cu_long, state_ids=sids_long,
+        mode=0, workspace=ws, plan_summary=ps,
+    )
+    sf_cp_g = s0.clone()
+    out_cp_g, sf_cp_g = kda_prefill(
+        a=al, b=bl, A_log=A_log, dt_bias=dt_bias, q=ql, k=kl, v=vl,
+        initial_state=s0, final_state=sf_cp_g, cu_seqlens=cu_long, state_ids=sids_long,
+        mode=0,
+    )
+    for tag, o_cp, s_cp in [("cp_host", out_cp_h, sf_cp_h), ("cp_gpu", out_cp_g, sf_cp_g)]:
+        assert F.cosine_similarity(o_cp.float().flatten(), out_dir.float().flatten(), dim=0).item() >= 0.9999
+        assert F.cosine_similarity(s_cp[1].flatten(), sf_dir[1].flatten(), dim=0).item() >= 0.9999
+        assert (o_cp.float() - out_dir.float()).abs().max().item() <= 2e-3, f"{tag} output diff too large"
+
+
+def test_kda_decode_verify_default_single_pass():
+    torch.manual_seed(923)
+    B, S, H, D = 4, 6, 12, 128
+    banks, W = 2, 12
+    q = torch.randn(B, S, H, D, dtype=torch.bfloat16, device="cuda") * 0.15
+    k = torch.randn(B, S, H, D, dtype=torch.bfloat16, device="cuda") * 0.15
+    v = torch.randn(B, S, H, D, dtype=torch.bfloat16, device="cuda") * 0.15
+    a = torch.randn(B, S, H, D, dtype=torch.bfloat16, device="cuda") * 0.2
+    b = torch.randn(B, S, H, dtype=torch.bfloat16, device="cuda") * 0.2
+    A_log = torch.randn(H, dtype=torch.float32, device="cuda") * 0.2 - 0.5
+    dt_bias = torch.randn(H, D, dtype=torch.float32, device="cuda") * 0.1
+    st0 = torch.randn(B + 2, H, D, D, dtype=torch.float32, device="cuda") * 0.05
+    cids = torch.arange(1, B + 1, dtype=torch.int32, device="cuda")
+    cur = torch.zeros(B, dtype=torch.int32, device="cuda")
+
+    slots = B + 2
+    def _mk_replay():
+        return (
+            torch.zeros(slots, H, W, D, dtype=torch.float32, device="cuda"),
+            torch.zeros(banks, slots, H, W, D, dtype=torch.bfloat16, device="cuda"),
+            torch.zeros(banks, slots, H, W, D, dtype=torch.float32, device="cuda"),
+            torch.zeros(banks, slots, H, W, dtype=torch.float32, device="cuda"),
+        )
+
+    st_def, st_sc, st_wy = st0.clone(), st0.clone(), st0.clone()
+    r_def, r_sc, r_wy = _mk_replay(), _mk_replay(), _mk_replay()
+
+    o_def = kda_decode_verify(
+        a=a, b=b, A_log=A_log, dt_bias=dt_bias, state=st_def, cache_indices=cids,
+        q=q, k=k, v=v, cursor=cur, update=r_def[0], rawk=r_def[1], decay=r_def[2], inv_norm=r_def[3],
+        banks=banks, layer=0, window=W,
+    )
+    o_sc = kda_decode_verify(
+        a=a, b=b, A_log=A_log, dt_bias=dt_bias, state=st_sc, cache_indices=cids,
+        q=q, k=k, v=v, cursor=cur, update=r_sc[0], rawk=r_sc[1], decay=r_sc[2], inv_norm=r_sc[3],
+        banks=banks, layer=0, window=W, use_wy_mmac=False,
+    )
+    o_wy = kda_decode_verify(
+        a=a, b=b, A_log=A_log, dt_bias=dt_bias, state=st_wy, cache_indices=cids,
+        q=q, k=k, v=v, cursor=cur, update=r_wy[0], rawk=r_wy[1], decay=r_wy[2], inv_norm=r_wy[3],
+        banks=banks, layer=0, window=W, use_wy_mmac=True,
+    )
+    # Default must match explicit single-pass bit-for-bit and WY-MMAC within BF16 tolerance
+    assert (o_def - o_sc).abs().max().item() == 0.0
+    assert (o_def.float() - o_wy.float()).abs().max().item() <= 2e-3
+
+
+@pytest.mark.parametrize("T", [512, 4096])
+@pytest.mark.parametrize("quant_int8", [False, True])
+def test_kda_rms_norm_gated_h24_dispatch_thresholds(T, quant_int8):
+    torch.manual_seed(929 + T + int(quant_int8))
+    H = 24
+    x = torch.randn(T, H, 128, dtype=torch.bfloat16, device="cuda")
+    g = torch.randn(T, H, 128, dtype=torch.bfloat16, device="cuda")
+    w = torch.randn(128, dtype=torch.bfloat16, device="cuda")
+
+    xf, gf, wf = x.float(), g.float(), w.float().view(1, 1, 128)
+    inv = torch.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + 1e-6)
+    y_ref = (xf * inv * wf * torch.sigmoid(gf)).to(torch.bfloat16)
+
+    if quant_int8:
+        q_got, s_got = kda_rms_norm_gated(x, g, w, quant_int8=True, use_silu=False)
+        yf = y_ref.float()
+        mx = yf.abs().amax(dim=(1, 2)).clamp(min=1e-6)
+        q_ref = torch.round(yf * (127.0 / mx)[:, None, None]).to(torch.int8)
+        s_ref = mx / 127.0
+        assert (q_got.int() - q_ref.int()).abs().max().item() <= 1
+        assert (s_got - s_ref).abs().max().item() <= 2e-2
+    else:
+        y_got = kda_rms_norm_gated(x, g, w, quant_int8=False, use_silu=False)
+        assert (y_got.float() - y_ref.float()).abs().max().item() <= 3e-2
