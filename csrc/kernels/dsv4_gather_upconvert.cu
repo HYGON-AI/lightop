@@ -2909,9 +2909,11 @@ void dsv4_gather_upconvert_combined_k_cache_paged(const torch::Tensor& a,const t
 #undef LAUNCH
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
-void dsv4_gather_upconvert_query_reuse_k_cache_paged(const torch::Tensor& a,const torch::Tensor& ai,const torch::Tensor& al,
-         const torch::Tensor& b,const torch::Tensor& bi,const torch::Tensor& bl,
-         const torch::Tensor& out,const torch::Tensor& compact,int64_t page,int64_t group) {
+static void gather_query_reuse(
+    const torch::Tensor& a, const torch::Tensor& ai, const torch::Tensor& al,
+    const torch::Tensor& b, const torch::Tensor& bi, const torch::Tensor& bl,
+    const torch::Tensor& out, const torch::Tensor& compact, int64_t page,
+    int64_t group, bool refresh_swa_only) {
   TORCH_CHECK(group==1 || group==5 || group==6, "invalid reuse group");
   TORCH_CHECK(page==2 || page==64 || page==128 || page==256, "extra page must be 2, 64, 128 or 256");
   TORCH_CHECK(a.is_cuda() && b.is_cuda() && a.scalar_type()==at::kByte && b.scalar_type()==at::kByte);
@@ -2935,13 +2937,30 @@ void dsv4_gather_upconvert_query_reuse_k_cache_paged(const torch::Tensor& a,cons
   const auto stream=at::cuda::getCurrentCUDAStream();
   TORCH_CHECK(q % group == 0, "queries must form complete groups");
   TORCH_CHECK(group != 6 || ak >= 5, "group 6 requires at least five SWA columns");
-  const dim3 grid((ak+3)/4+(bk+3)/4,q/group);
+  // SWA blocks write [0, al) and the padding after al + bk. Keep bk in
+  // the output stride but omit the extra blocks on a shared-KV refresh.
+  const dim3 grid((ak + 3) / 4 + (refresh_swa_only ? 0 : (bk + 3) / 4), q / group);
 #define LAUNCH(P,G) dsv4_compact_detail::dsv4_gather_query_reuse_kernel<int32_t,P,G><<<grid,4*G*32,0,stream>>>(a.data_ptr<uint8_t>(),ai.data_ptr<int32_t>(),al.data_ptr<int32_t>(),b.data_ptr<uint8_t>(),bi.data_ptr<int32_t>(),bl.data_ptr<int32_t>(),reinterpret_cast<dsv4_bfloat16*>(out.data_ptr()),compact.data_ptr<int32_t>(),ak,bk,a.size(0),b.size(0),a.stride(0),b.stride(0))
 #define PAGES(G) if(page==2) { LAUNCH(2,G); } else if(page==64) { LAUNCH(64,G); } else if(page==128) { LAUNCH(128,G); } else { LAUNCH(256,G); }
   if(group==5) { PAGES(5); } else if(group==6) { PAGES(6); } else { PAGES(1); }
 #undef PAGES
 #undef LAUNCH
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void dsv4_gather_upconvert_query_reuse_k_cache_paged(
+    const torch::Tensor& a, const torch::Tensor& ai, const torch::Tensor& al,
+    const torch::Tensor& b, const torch::Tensor& bi, const torch::Tensor& bl,
+    const torch::Tensor& out, const torch::Tensor& compact, int64_t page, int64_t group) {
+  gather_query_reuse(a, ai, al, b, bi, bl, out, compact, page, group, false);
+}
+
+void dsv4_refresh_compact_swa_k_cache_paged(
+    const torch::Tensor& a, const torch::Tensor& ai, const torch::Tensor& al,
+    const torch::Tensor& b, const torch::Tensor& bi, const torch::Tensor& bl,
+    const torch::Tensor& out, const torch::Tensor& compact, int64_t page) {
+  TORCH_CHECK(bi.dim() == 2 && bi.size(1) > 0, "SWA refresh requires a populated extra region");
+  gather_query_reuse(a, ai, al, b, bi, bl, out, compact, page, 6, true);
 }
 
 }  // namespace at::native

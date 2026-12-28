@@ -82,6 +82,7 @@ if callable(getattr(_op, "dequantize_paged_kv_dedup_out", None)):
     )
 
 for _name in (
+    "dsv4_refresh_compact_swa_k_cache_paged",
     "compact_page_writes",
     "append_paged_index_history",
     "gather_and_update_paged_history",

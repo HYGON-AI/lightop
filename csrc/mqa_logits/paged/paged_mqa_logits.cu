@@ -268,7 +268,7 @@ static bool launch_if_supported(const int8_t *q, const uint8_t *cache, const flo
                                 const int32_t *lengths, const int32_t *table, float *output,
                                 int rows, int width, int output_stride, int table_columns,
                                 int64_t table_stride, int64_t cache_pages, int table_block,
-                                int num_cus, hipStream_t stream) {
+                                std::string_view architecture, int num_cus, hipStream_t stream) {
     // Specialize only the measured layouts. Width is the allocated logits
     // width, not the live context length of each request.
     constexpr int kVerifyRows = 6;
@@ -278,12 +278,19 @@ static bool launch_if_supported(const int8_t *q, const uint8_t *cache, const flo
         table_stride < table_columns || num_cus <= 0)
         return false;
 
-    // Decode can reserve one or two extra 256-token KV pages for verification.
-    // With 2x compression each adds two 64-entry index pages to the captured table.
-    const bool full_layout = table_columns == kBaseIndexPages ||
-                             table_columns == kBaseIndexPages + 2 ||
-                             table_columns == kBaseIndexPages + 4;
-    if (table_block == 64 && full_layout && width == table_columns * 64) {
+    // Each of up to two extra 256-token verification pages adds four
+    // 64-entry index pages for C1 and two for C2.
+    const auto matches_pages = [table_columns](int base, int per_page) {
+        return table_columns == base || table_columns == base + per_page ||
+               table_columns == base + 2 * per_page;
+    };
+    constexpr int kC1Pages1M = (1 << 20) / 64;
+    const bool long_verify = architecture == "gfx938" && num_cus == 64 &&
+                             rows == 8 * kVerifyRows &&
+                             (matches_pages(kC1Pages1M, 4) ||
+                              matches_pages(kC1Pages1M / 2, 2));
+    if (table_block == 64 && (matches_pages(kBaseIndexPages, 2) || long_verify) &&
+        width == table_columns * 64) {
         // Target 32 waves per CU. Partition physical K pages across waves
         // and stride on device over the rest of a captured maximum width.
         auto launch = [&](auto row_tag, auto wave_tag, auto coalesce) {
@@ -299,12 +306,12 @@ static bool launch_if_supported(const int8_t *q, const uint8_t *cache, const flo
         };
         auto one = std::integral_constant<int, 1>{};
         auto two = std::integral_constant<int, 2>{};
-        if (rows <= 42)
-            launch(two, one, std::true_type{});
-        else if (rows <= 72)
-            launch(two, std::integral_constant<int, 4>{}, std::true_type{});
-        else
+        if (long_verify || rows > 72)
             launch(std::integral_constant<int, 3>{}, one, std::false_type{});
+        else if (rows <= 42)
+            launch(two, one, std::true_type{});
+        else
+            launch(two, std::integral_constant<int, 4>{}, std::true_type{});
         return true;
     }
     // Keep the general sparse kernel for one or two six-row requests,
@@ -432,7 +439,7 @@ torch::Tensor indexer_logits_paged_int8(
             weights.data_ptr<float>(), context_lens.data_ptr<int32_t>(),
             block_table.data_ptr<int32_t>(), output.data_ptr<float>(), rows,
             max_context_len, stride, block_table.size(1), block_table.stride(0),
-            cache_pages, table_block_size, device_properties.multiProcessorCount,
+            cache_pages, table_block_size, architecture, device_properties.multiProcessorCount,
             at::hip::getCurrentHIPStream().stream())) {
         TORCH_CHECK(hipGetLastError() == hipSuccess, "Decode INT8 MQA launch failed");
         return output.slice(1, 0, max_context_len);

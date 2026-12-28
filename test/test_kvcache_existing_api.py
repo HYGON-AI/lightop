@@ -28,6 +28,13 @@ NATIVE_KVCACHE_APIS = [
 ]
 
 WRAPPED_KVCACHE_APIS = [
+    "hcu_alloc_decode_kernel",
+    "dsa_cp_prefill_metadata_plan",
+    "fused_dsa_cp_prefill_metadata",
+    "prefill_gather_physical_kv",
+    "dequantize_selected_attention_rows",
+    "dsv41_gather_index_k_int8",
+    "dsv4_gather_upconvert_compact_k_cache_paged",
     "gather_and_maybe_dequant_cache",
     "minimax_cp_cache_scatter",
     "dequantize_k_cache_paged_hcu_counted",
@@ -35,6 +42,17 @@ WRAPPED_KVCACHE_APIS = [
     "dsv4_dequantize_sparse_topk_out",
     "dsv4_pack_c4_topk_workspace",
     "dsv4_pack_sparse_topk_workspace",
+]
+
+OPTIONAL_NATIVE_KVCACHE_APIS = [
+    "fused_quantize_and_store_mla_kv_cache_dual",
+    "main_kv_loc_to_compact",
+    "indexer_k_norm_rope_hadamard_store",
+    "fill_swa_ring_mapping",
+    "dsv4_refresh_compact_swa_k_cache_paged",
+    "compact_page_writes",
+    "append_paged_index_history",
+    "gather_and_update_paged_history",
 ]
 
 
@@ -79,9 +97,18 @@ def test_gather_cache_public_signature_matches_vllm():
 
 
 def test_kvcache_public_api_inventory():
-    assert set(lightop.kvcache.__all__) == set(
+    expected = set(
         EXISTING_KVCACHE_APIS + NATIVE_KVCACHE_APIS + WRAPPED_KVCACHE_APIS
     )
+    for name in OPTIONAL_NATIVE_KVCACHE_APIS:
+        if hasattr(lightop_native, name):
+            assert getattr(lightop.kvcache, name) is getattr(lightop_native, name)
+            expected.add(name)
+    if callable(getattr(lightop_native, "dequantize_paged_kv_dedup_out", None)):
+        expected.update(
+            {"dequantize_paged_kv_dedup_out", "DEQUANTIZE_PAGED_KV_DEDUP_VARIANT_ABI"}
+        )
+    assert set(lightop.kvcache.__all__) == expected
 
 
 def test_hcu_alloc_extend_kernel_page_mapping():

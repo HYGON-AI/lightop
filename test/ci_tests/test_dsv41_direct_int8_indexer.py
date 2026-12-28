@@ -420,8 +420,17 @@ def test_public_dense_int8_invalid_pages_are_masked(rows, heads, clean, monkeypa
     torch.testing.assert_close(actual[checked], expected[checked], rtol=2e-5, atol=2e-4)
 
 
-@pytest.mark.parametrize("rows", [1, 2, 4, 6, 8, 12, 16, 24, 48, 96])
-def test_dense_row_traversal_preserves_row_pages_and_tails(rows):
+@pytest.mark.parametrize(
+    "rows,width",
+    [(rows, 65542) for rows in (1, 2, 4, 6, 8, 12, 16, 24, 48, 96)]
+    # C1 and C2 reserve up to two extra 256-token verification pages.
+    + [
+        (48, (2**20 + extra_pages * 256) // ratio)
+        for ratio in (1, 2)
+        for extra_pages in range(3)
+    ],
+)
+def test_dense_row_traversal_preserves_row_pages_and_tails(rows, width):
     """CTA traversal preserves per-row paged scoring bitwise on visible keys.
 
     Exercise both shared and differing page tables, invalid pages, page/tile
@@ -432,7 +441,6 @@ def test_dense_row_traversal_preserves_row_pages_and_tails(rows):
 
     torch.manual_seed(4289 + rows)
     keys, scales, cache = packed_cache(pages=13)
-    width = 65542
     q = torch.randint(-127, 128, (rows, 1, 32, 128), device="cuda", dtype=torch.int8)
     weights = torch.randn(rows, 32, device="cuda") * .001
     table = torch.randint(-1, 13, (rows, (width + 63)//64), device="cuda", dtype=torch.int32)
@@ -443,6 +451,14 @@ def test_dense_row_traversal_preserves_row_pages_and_tails(rows):
              32767, 32768, 32769, 65537]
     lengths = torch.tensor([edges[i % len(edges)] for i in range(rows)],
                            device="cuda", dtype=torch.int32)
+    if width > 65542:
+        # The last request spans two groups of three queries. Share the
+        # first group's pages and keep the second group's pages independent.
+        table[-6, -1] = 0
+        table[-5:-3].copy_(table[-6].expand(2, -1))
+        table[-2, -1] = -1
+        table[-1, -1] = cache.size(0)
+        lengths[-6:] = width - torch.arange(6, device="cuda", dtype=torch.int32)
 
     def score(clean):
         return paged_mqa_logits(q, cache.view(torch.int8), weights, lengths,
@@ -455,10 +471,11 @@ def test_dense_row_traversal_preserves_row_pages_and_tails(rows):
     torch.testing.assert_close(direct[visible], staged[visible], rtol=0, atol=0)
 
     positions = torch.tensor([0, 1, 15, 16, 31, 32, 63, 64, 65, 127, 128,
-                              255, 511, 512, 1023, 32767, 32768, 65536],
+                              255, 511, 512, 1023, 32767, 32768, 65536, width - 6, width - 1],
                              device="cuda", dtype=torch.int64)
     physical_pages = table[:, positions//64].long()
-    slots = physical_pages.clamp_min(0)*64 + positions%64
+    valid_pages = (physical_pages >= 0) & (physical_pages < cache.size(0))
+    slots = physical_pages.clamp(0, cache.size(0) - 1) * 64 + positions % 64
     old_tf32 = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
     try:
@@ -466,7 +483,7 @@ def test_dense_row_traversal_preserves_row_pages_and_tails(rows):
     finally:
         torch.backends.cuda.matmul.allow_tf32 = old_tf32
     expected = (dots.clamp_min(0)*weights[:, :, None]).sum(1)*scales[slots]
-    expected.masked_fill_((positions[None] >= lengths[:, None]) | (physical_pages < 0), -torch.inf)
+    expected.masked_fill_(~valid_pages, -torch.inf)
     sampled = direct[:, positions]
     # Only the prefix promised by clean_logits=False is inspected.
     live = positions[None] < lengths[:, None]

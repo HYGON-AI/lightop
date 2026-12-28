@@ -22,7 +22,8 @@ def test_category_exports_preserve_aliases():
     for category, names in (
         (attention, ("spark_mla_rope_cat_store", "indexer_q_rope_hadamard_quant",
                      "mla_q_absorb_rope_concat")),
-        (kvcache, ("indexer_k_norm_rope_hadamard_store", "fill_swa_ring_mapping")),
+        (kvcache, ("indexer_k_norm_rope_hadamard_store", "fill_swa_ring_mapping",
+                   "dsv4_refresh_compact_swa_k_cache_paged")),
     ):
         for name in names:
             assert getattr(category, name) is getattr(lightop.op, name)
@@ -37,7 +38,8 @@ def test_older_native_optional_symbols_do_not_break_imports():
 import lightop
 names = ("spark_mla_rope_cat_store", "indexer_q_rope_hadamard_quant",
          "mla_q_absorb_rope_concat", "indexer_k_norm_rope_hadamard_store",
-         "fill_swa_ring_mapping", "dequantize_paged_kv_dedup_out")
+         "fill_swa_ring_mapping", "dequantize_paged_kv_dedup_out",
+         "dsv4_refresh_compact_swa_k_cache_paged")
 for name in names:
     if hasattr(lightop.op, name):
         delattr(lightop.op, name)
@@ -45,6 +47,9 @@ from lightop import attention, kvcache, norm, quant
 assert callable(attention.mqa_logits)
 assert callable(norm.rms_norm)
 assert callable(quant.per_token_dynamic_quant_int8)
+assert callable(kvcache.dsv4_gather_upconvert_compact_k_cache_paged)
+assert not hasattr(kvcache, "dsv4_refresh_compact_swa_k_cache_paged")
+assert "dsv4_refresh_compact_swa_k_cache_paged" not in kvcache.__all__
 assert not hasattr(kvcache, "fill_swa_ring_mapping")
 assert not hasattr(kvcache, "dequantize_paged_kv_dedup_out")
 assert "dequantize_paged_kv_dedup_out" not in kvcache.__all__
