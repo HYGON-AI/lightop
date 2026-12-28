@@ -76,9 +76,8 @@ __device__ __forceinline__ f4 dot_fp8(u8 a, u8 b, f4 c) {
 #endif
 }
 
-// Fixed four-wave128-key CTA for every batch size. Stage Q once, then reuse
-// each Q operand for two16-key MMAC accumulators per wave. LIT keeps the
-// four heads in registers; this entry is separate from generic MQA kernels.
+// Four waves cover 128 keys per CTA. Each wave reuses the staged query
+// for two 16-key MMAC accumulators and keeps all four heads in registers.
 __global__ __launch_bounds__(256) void spec_indexer_fp8_kernel(
     const uint16_t* q, const uint8_t* pool, const int32_t* bt,
     const at::BFloat16* weights, const int32_t* nscore, const int32_t* qstarts,
@@ -109,7 +108,7 @@ __global__ __launch_bounds__(256) void spec_indexer_fp8_kernel(
     physical[n] =
         valid[n] ? int64_t(bt[int64_t(req) * btstride + key / 8]) * 8 + key % 8 : 0;
   }
-  // Prefetch the complete fixed D256 operand set before its consumers.
+  // Prefetch all 256 dimensions before the first MMAC.
   // More independent VMEM requests can overlap instead of four serial waits.
   Bytes16 query_fragments[4], key_fragments[2][4];
 #pragma unroll
@@ -135,8 +134,8 @@ __global__ __launch_bounds__(256) void spec_indexer_fp8_kernel(
       acc[n] = dot_fp8(key_fragments[n][kb].hi, query_fragments[kb].hi, acc[n]);
     }
   }
-  // LIT places QH columns4*g+[0..3] in four adjacent registers:
-  // lane%16 owns a key, lane/16 owns a query. Preserve ordered head sum.
+  // Each lane owns one key (lane % 16) and one query (lane / 16).
+  // LIT puts its four head scores in adjacent registers for ordered summation.
   const int token = lane / 16;
   const bool query_valid = token < qlen;
   f4 head_weights{};
@@ -178,7 +177,7 @@ void spec_indexer_logits(const torch::Tensor& q, const torch::Tensor& summary,
   TORCH_CHECK(summary.scalar_type() == at::kFloat8_e4m3fn && summary.is_contiguous() &&
                   summary.dim() == 3 && summary.size(1) == 1 &&
                   summary.size(2) == 256 && summary.size(0) % 8 == 0,
-              "expected page8 FP8 summary[rows,1,256]");
+              "expected FP8 summary [rows, 1, 256] with 8 rows per page");
   TORCH_CHECK(weights.scalar_type() == at::kBFloat16 && weights.dim() == 3 &&
                   weights.size(0) == q.size(0) && weights.size(1) == 1 &&
                   weights.size(2) == 4 && weights.stride(2) == 1,
@@ -197,10 +196,10 @@ void spec_indexer_logits(const torch::Tensor& q, const torch::Tensor& summary,
                   out.size(1) <= block_table.size(1) * 8,
               "invalid FP32 output");
   TORCH_CHECK(reinterpret_cast<uintptr_t>(summary.data_ptr()) % 16 == 0,
-              "expected16-byte-aligned FP8 summary");
+              "expected 16-byte-aligned FP8 summary");
   TORCH_CHECK(weights.stride(0) % 4 == 0 &&
                   reinterpret_cast<uintptr_t>(weights.data_ptr()) % 8 == 0,
-              "expected aligned row-strided BF16 weights with stride%4=0");
+              "expected aligned BF16 weights with row stride divisible by 4");
   TORCH_CHECK(out.size(0) < 2 || out.stride(0) >= out.size(1),
               "expected non-overlapping output rows");
   TORCH_CHECK(q.size(0) <= std::numeric_limits<int32_t>::max() &&

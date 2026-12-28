@@ -24,18 +24,23 @@ from ..gemmopt import (
 def spec_indexer_logits(
     q, summary, block_table, weights, nscore, query_start_loc, out, weight_scale=1.0
 ):
-    """Page8 FP8 indexer scores for up to four queries per request.
+    """Compute FP8 indexer scores for up to four queries per request on gfx938.
 
-    Q is pre-rounded E4M3 in BF16 [T,1,4,256]; weights are BF16 [T,1,4]
-    with row stride divisible by4. nscore[T] and query_start_loc[R+1] are int32,
-    and each request owns zero through four consecutive query rows.
-    summary is contiguous E4M3 [physical_rows,1,256], with eight rows/page.
-    Preserve ReLU, weight multiplication and ordered head summation in FP32.
-    Caller-owned out[T,width] is written only where key < nscore[token].
-    Metadata values must be in range; no device-to-host scan is performed.
-    Q/summary/weights require32/16/8-byte alignment. Output must not alias
-    inputs or itself. All batch sizes use the same four-wave implementation
-    on gfx938. Other MQA implementations and defaults are unchanged.
+    ``q`` holds E4M3-rounded values in BF16 [T, 1, 4, 256]. The contiguous
+    E4M3FN ``summary`` has shape [physical_rows, 1, 256], with eight rows per
+    page. BF16 ``weights`` have shape [T, 1, 4]. The row strides of ``q`` and
+    ``weights`` must be multiples of 16 and 4 elements, respectively. The base
+    addresses of ``q``, ``summary`` and ``weights`` require 32-, 16- and 8-byte
+    alignment, respectively.
+
+    The caller supplies valid INT32 metadata in ``block_table``, ``nscore[T]``
+    and ``query_start_loc[R + 1]``. Each request owns zero to four consecutive
+    queries. Metadata values are not scanned on the host.
+
+    The kernel applies ReLU, multiplies by the scaled weights and sums heads
+    in order in FP32. It returns the caller's FP32 ``out[T, width]``, writing
+    only where ``key < nscore[token]``. Output rows must not overlap each
+    other or any input.
     """
     from .. import op
 

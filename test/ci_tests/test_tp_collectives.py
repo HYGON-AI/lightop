@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run with torchrun --standalone --nproc-per-node=4 -m pytest -q this_file.py."""
+
 import os
 
 import pytest
@@ -11,19 +12,27 @@ from lightop.communication import IpcPeerBuffer
 
 
 def test_tp_exports():
-    for name in (
-        "tp_owner_add_norm", "tp_owner_gather_release", "tp_rs_norm",
-        "tp_quant_gather", "tp_fabric_available", "tp_fabric_context",
-    ):
-        assert callable(getattr(op, name))
+    assert callable(op.tp_reduce_scatter_rmsnorm_quant)
+    assert callable(op.tp_int8_all_gather)
+    assert callable(op.add_rmsnorm_int8_quant)
+    assert callable(op.tp_add_rmsnorm_quant_all_gather)
+    assert callable(op.tp_fabric_available)
+    assert callable(op.tp_fabric_context)
     assert isinstance(op.tp_fabric_available(), bool)
     with pytest.raises(RuntimeError, match="HIP device"):
-        op.tp_quant_gather(torch.zeros(4, dtype=torch.long), 0,
-                           torch.empty(4, 4096, dtype=torch.int8), torch.empty(4), 1)
+        op.tp_int8_all_gather(
+            torch.zeros(4, dtype=torch.long),
+            0,
+            torch.empty(4, 4096, dtype=torch.int8),
+            torch.empty(4),
+            1,
+        )
 
 
-@pytest.mark.skipif(os.getenv("WORLD_SIZE") != "4" or not torch.cuda.is_available(),
-                    reason="requires a single-host TP4 torchrun")
+@pytest.mark.skipif(
+    os.getenv("WORLD_SIZE") != "4" or not torch.cuda.is_available(),
+    reason="requires a single-host TP4 torchrun",
+)
 def test_tp_peer_slots():
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
@@ -50,14 +59,16 @@ def test_tp_peer_slots():
         rs_q, rs_s = torch.empty_like(local), torch.empty_like(local_s)
 
         def forward():
-            op.tp_owner_add_norm(x, routed, r, w, summed, local, local_s, None, 1e-5)
-            op.tp_quant_gather(ipc.peers, rank, ref, ref_s, rows)
+            op.add_rmsnorm_int8_quant(x, routed, r, w, summed, local, local_s, None, 1e-5)
+            op.tp_int8_all_gather(ipc.peers, rank, ref, ref_s, rows)
             for i, offset in enumerate((0, 4 << 20, 9 << 19, 4 << 20)):
                 buf[offset:offset + rows * 4 * 8192].view(torch.bfloat16).fill_(rank + 1)
-                op.tp_rs_norm(ipc.peers, rank, r, w, rs_sum, norm, rs_q, rs_s,
-                              1e-5, offset, i in (1, 2))
-            op.tp_owner_gather_release(ipc.peers, rank, x, routed, r, w, summed,
-                                       q, scales, None, 1e-5, 5 << 20, False, 2)
+                op.tp_reduce_scatter_rmsnorm_quant(
+                    ipc.peers, rank, r, w, rs_sum, norm, rs_q, rs_s, 1e-5, offset, i in (1, 2)
+                )
+            op.tp_add_rmsnorm_quant_all_gather(
+                ipc.peers, rank, x, routed, r, w, summed, q, scales, None, 1e-5, 5 << 20, False, 2
+            )
 
         torch.cuda.synchronize()
         stream = torch.cuda.Stream(device=device)

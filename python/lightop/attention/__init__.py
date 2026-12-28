@@ -7,12 +7,6 @@
 # on it because an installed extension may predate the current ABI.
 PAGED_MQA_LOGITS_FP4_ABI = 3
 
-from ..step5_dsa_sparse_attention import step5_dsa_sparse_attention
-from ..step5_swa_attention import (
-    step5_swa_attention_gate_quant,
-    step5_swa_qk_norm_rope_cache,
-    step5_swa_window_ranges,
-)
 from ..minimax31_decode_lt import minimax31_project_qkv
 from ..minimax_qk_norm_rope import (
     minimax_qk_norm_rope,
@@ -25,6 +19,7 @@ from ..dsv4_prefill import (
     combine_topk_swa_indices_hcu,
     dsv41_rope_fake_quant_store,
 )
+from .dsa_sparse_attention import dsa_sparse_attention
 from .fused_infer_attention import fused_infer_attention
 from .mhc import (fuse_mhc, mhc_combine_rmsnorm, mhc_repeat_cp_sglang,
                   prepare_fuse_mhc_weight, supports_mhc_repeat_cp_sglang)
@@ -108,12 +103,17 @@ from .rope import (
     rotary_embedding_deepseek_fuse,
     rotary_embedding_fuse,
 )
+from .swa_attention import (
+    swa_attention_gate_quant,
+    swa_qk_norm_rope_cache,
+    swa_window_ranges,
+)
 
 __all__ = [
-    "step5_dsa_sparse_attention",
-    "step5_swa_attention_gate_quant",
-    "step5_swa_qk_norm_rope_cache",
-    "step5_swa_window_ranges",
+    "dsa_sparse_attention",
+    "swa_attention_gate_quant",
+    "swa_qk_norm_rope_cache",
+    "swa_window_ranges",
     "fused_infer_attention",
     "dsv41_gather_index_k_int8",
     "dsv41_indexer_rope_int8",

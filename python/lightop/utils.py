@@ -73,13 +73,13 @@ CUs = get_CUs()
 os.environ["LIGHTOP_GPU_CUS"] = CUs
 
 
-def check_step5_device(x, *others):
-    """Validate packed Step5 tensors without reading device data during graph capture."""
+def check_gfx938_device(x, *others):
+    """Check device placement without reading tensor data during graph capture."""
     import torch
 
     if not x.is_cuda or any(t.device != x.device for t in others):
-        raise ValueError("Step5 expects tensors on one HIP device")
+        raise ValueError("All tensors must be on the same HIP device")
     if x.device.index != torch.cuda.current_device():
-        raise ValueError("Step5 tensors must be on the current device")
+        raise ValueError("All tensors must be on the current HIP device")
     if not torch.cuda.get_device_properties(x.device).gcnArchName.startswith("gfx938"):
-        raise RuntimeError("Step5 packed kernels require gfx938")
+        raise RuntimeError("Packed kernels require gfx938")

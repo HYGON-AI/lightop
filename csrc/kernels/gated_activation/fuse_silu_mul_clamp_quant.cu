@@ -24,7 +24,7 @@ namespace native {
 
 namespace {
 // Two waves per row for every M, with one vector4 per active lane.
-// Parallelize the full384-wide activation without splitting its output scale.
+// Parallelize the full 384-wide activation without splitting its output scale.
 __global__ __launch_bounds__(128) void shared_gateup_int8_epilogue_kernel(
     const void* input, const float* xscale, const float* wscale, int8_t* output,
     float* scales, int rows, int router_tiles, float limit, bool split_k) {
@@ -126,12 +126,12 @@ std::vector<torch::Tensor> shared_gateup_int8_epilogue(
                 "expected FP32 token scales[M,1]");
     TORCH_CHECK(wscale->scalar_type() == at::kFloat && wscale->numel() == 768 &&
                     wscale->is_contiguous(),
-                "expected768 FP32 gate/up channel scales");
+                "expected 768 FP32 gate/up channel scales");
     TORCH_CHECK(
         xscale->device() == input.device() && wscale->device() == input.device(),
         "all inputs must share a CUDA device");
     TORCH_CHECK(reinterpret_cast<uintptr_t>(wscale->data_ptr()) % 16 == 0,
-                "expected16-byte-aligned channel scales");
+                "expected 16-byte-aligned channel scales");
     rows = xscale->size(0);
     const int64_t required = 4 * ((rows + 31) / 32) * (router_tiles + 6) * 4096;
     TORCH_CHECK(required <= std::numeric_limits<int32_t>::max(),
@@ -145,7 +145,7 @@ std::vector<torch::Tensor> shared_gateup_int8_epilogue(
     rows = input.size(0);
   }
   TORCH_CHECK(rows <= 65536 && reinterpret_cast<uintptr_t>(input.data_ptr()) % 16 == 0,
-              "expected at most65536 aligned input rows");
+              "expected at most 65536 aligned input rows");
   const c10::cuda::CUDAGuard guard(input.device());
   auto q = output.has_value()
                ? *output
@@ -158,7 +158,7 @@ std::vector<torch::Tensor> shared_gateup_int8_epilogue(
                   q.size(1) == 384,
               "invalid INT8 output");
   TORCH_CHECK(reinterpret_cast<uintptr_t>(q.data_ptr()) % 4 == 0,
-              "expected4-byte-aligned INT8 output");
+              "expected 4-byte-aligned INT8 output");
   TORCH_CHECK(s.device() == input.device() && s.scalar_type() == at::kFloat &&
                   s.is_contiguous() && s.dim() == 2 && s.size(0) == rows &&
                   s.size(1) == 1,
