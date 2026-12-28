@@ -180,9 +180,54 @@ jobs:
           source /opt/dtk/env.sh
           cd test/ci_tests
           export PYTHONPATH="${GITHUB_WORKSPACE}/test${PYTHONPATH:+:${PYTHONPATH}}"
+          # junit_family=xunit1 才会在 testcase 上带 file/line, PR 上的注解才能落到代码行
           python3 -m pytest -v -p no:cacheprovider --tb=short \
+              -o junit_family=xunit1 \
               --junitxml="${GITHUB_WORKSPACE}/junit-dtk${DTK_VERSION}-${TORCH_VERSION}.xml"
+
+      - name: 上传 JUnit XML
+        # 测试失败也要把（残缺的）报告传上去，否则 PR 上看不到结果
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          # 分片之间名字必须不同，否则 upload-artifact@v4 会 409 冲突
+          name: junit-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}
+          path: junit-*.xml
+          if-no-files-found: error
 
       - name: 清理 workspace
         if: always()
         run: rm -rf "${GITHUB_WORKSPACE}"/* "${GITHUB_WORKSPACE}"/.[!.]* || true
+
+  report:
+    name: report (junit)
+    needs: [build, test]
+    # 测试真的跑过（成功或失败）才发布；未打 ready hcu 标签时 test 被 skip，这里也跳过
+    if: >-
+      always() &&
+      (needs.test.result == 'success' || needs.test.result == 'failure')
+    # 必须有 Docker 才能跑 EnricoMi（Docker action）；public 仓库的托管 runner 免费
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # 写权限只给这个不执行 PR 代码的 job
+    permissions:
+      contents: read
+      actions: read
+      checks: write
+      pull-requests: write
+    steps:
+      - name: 下载各分片的 JUnit XML
+        # 测试在 pytest 之前就崩了（没有 XML）时不让发布 job 再报一次红
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: junit-*
+          merge-multiple: true
+          path: reports
+
+      - name: 把测试结果发布到 PR
+        uses: EnricoMi/publish-unit-test-result-action@v2
+        with:
+          files: reports/*.xml
+          comment_title: HCU 测试结果
+          check_name: HCU 测试结果

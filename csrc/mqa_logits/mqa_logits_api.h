@@ -32,17 +32,24 @@ torch::Tensor mqa_logits_topk_sampled_int8(
     const torch::optional<torch::Tensor> &stats, bool parallel_histogram,
     int64_t fallback_workspace_rows, bool reuse_full_window, bool sort_topk,
     int64_t min_sample_k, bool direct_candidate_emit);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+sampled_mqa_logits_top512_int8(
+    const torch::Tensor &q, const torch::Tensor &k, const torch::Tensor &weights,
+    const torch::Tensor &kv_scale, const torch::Tensor &ends,
+    int64_t target, int64_t capacity = 0);
 } // namespace lightop::mqa_int8
 
 namespace lightop::mqa_bf16 {
-std::vector<torch::Tensor> x3_decode_paged_mqa_logits(
+torch::Tensor pack_ordered_mqa_keys(const torch::Tensor& k);
+std::vector<torch::Tensor> decode_request_paged_mqa_logits(
     const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& weights,
     const torch::Tensor& positions, const torch::Tensor& requests, const torch::Tensor& valid,
     const torch::Tensor& table, int64_t width);
 torch::Tensor ordered_mqa_logits(
     const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& weights,
     const torch::Tensor& lengths, int64_t width, const std::optional<torch::Tensor>& slots,
-    const std::optional<torch::Tensor>& blocks);
+    const std::optional<torch::Tensor>& blocks, const std::optional<torch::Tensor>& packed_keys = std::nullopt);
 
 // Internal Tensor adapter; unsupported architectures keep the original backend.
 torch::optional<torch::Tensor> mqa_logits_bf16(

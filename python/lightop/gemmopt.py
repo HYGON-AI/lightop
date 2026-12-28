@@ -220,7 +220,7 @@ def gemm_w8a8_smooth(a, b, scale_a, scale_b, bias, out_dtype, *,
                     return True, output
 
     # Only the measured gfx936/80CU prefill shapes use the fused BLASLt path.
-    if (m in (4046, 4096)
+    if (m in (4046, 4096, 8192)
             and (k, n) in ((1280, 32768), (8192, 5120), (5120, 4608),
                            (6144, 25600), (5120, 1792), (1280, 4096))
             and out_dtype == torch.bfloat16 and bias is None
@@ -1121,7 +1121,11 @@ def paged_mqa_logits(
     if (fused_kv_cache.dtype == torch.uint8
         and q.dtype == torch.float8_e4m3fn):
         arch = torch.cuda.get_device_properties(q.device).gcnArchName.split(":")[0]
-        if "gfx936" in arch:
+        # Only gfx938 implements the native FP8 MMAC; on other architectures
+        # (gfx936/gfx92a/gfx928) the FP8-Q kernel's MMAC builtins compile to
+        # no-ops and silently produce all-zero logits, so convert to BF16 and
+        # use the verified BF16-Q/FP8-KV path instead.
+        if arch != "gfx938":
             q = q.to(torch.bfloat16)
     logits = op.paged_mqa_logits(
         q,
@@ -1136,30 +1140,23 @@ def paged_mqa_logits(
     return logits
 
 
-@functools.lru_cache(maxsize=1)
-def _get_grouped_int8_paged_mqa_kernel():
-    # Version 3 owns layout eligibility and native fallback in one C++ call.
+@functools.lru_cache(maxsize=2)
+def _get_grouped_int8_paged_mqa_kernel(fused_tail=False):
+    # C++ owns layout eligibility and the native fallback.
     if getattr(op, "PAGED_MQA_GROUPED_INT8_VERSION", 0) < 3:
         return None
+    if fused_tail:
+        kernel = getattr(op, "paged_mqa_logits_grouped_int8_fused_tail", None)
+        if kernel is not None:
+            return kernel
+    # Older native builds can still use grouped MQA with a separate tail clear.
     return getattr(op, "paged_mqa_logits_grouped_int8", None)
 
 
-def paged_mqa_logits_grouped_int8(
-        q: torch.Tensor,
-        fused_kv_cache: torch.Tensor,
-        weights: torch.Tensor,
-        context_lens: torch.Tensor,
-        block_table: torch.Tensor,
-        max_context_len: int,
-        *,
-        rows_per_request: int) -> torch.Tensor:
-    """Reuse request-local KV with measured overrides and a generic schedule.
-
-    Python selects request geometry; C++ checks device/layout eligibility once
-    and falls back to native paged MQA when the specialization does not fit.
-    The grouped reduction is opt-in and is not bit-exact to native.
-    """
-    kernel = _get_grouped_int8_paged_mqa_kernel()
+def _run_grouped_int8_paged_mqa_logits(
+        q, fused_kv_cache, weights, context_lens, block_table,
+        max_context_len, rows_per_request, fused_tail):
+    kernel = _get_grouped_int8_paged_mqa_kernel(fused_tail)
     rows = q.shape[0] if q.ndim == 4 else 0
     if (kernel is not None and q.is_cuda and q.dtype == torch.int8
             and isinstance(rows_per_request, int)
@@ -1177,6 +1174,43 @@ def paged_mqa_logits_grouped_int8(
     return paged_mqa_logits(
         q, fused_kv_cache, weights, context_lens, block_table,
         None, max_context_len, clean_logits=True)
+
+
+def paged_mqa_logits_grouped_int8(
+        q: torch.Tensor,
+        fused_kv_cache: torch.Tensor,
+        weights: torch.Tensor,
+        context_lens: torch.Tensor,
+        block_table: torch.Tensor,
+        max_context_len: int,
+        *,
+        rows_per_request: int) -> torch.Tensor:
+    """Reuse request-local KV with a generic shape-based schedule.
+
+    The grouped reduction remains opt-in and is not bit-exact to native.
+    """
+    return _run_grouped_int8_paged_mqa_logits(
+        q, fused_kv_cache, weights, context_lens, block_table,
+        max_context_len, rows_per_request, False)
+
+
+def paged_mqa_logits_grouped_int8_fused_tail(
+        q: torch.Tensor,
+        fused_kv_cache: torch.Tensor,
+        weights: torch.Tensor,
+        context_lens: torch.Tensor,
+        block_table: torch.Tensor,
+        max_context_len: int,
+        *,
+        rows_per_request: int) -> torch.Tensor:
+    """Initialize unwritten logits suffixes inside grouped MQA.
+
+    Uses the same schedule and logits arithmetic as grouped INT8 MQA.
+    Unwritten and padded columns retain the same negative-infinity mask.
+    """
+    return _run_grouped_int8_paged_mqa_logits(
+        q, fused_kv_cache, weights, context_lens, block_table,
+        max_context_len, rows_per_request, True)
 
 
 def page_mqa_logits_sparse_mask(

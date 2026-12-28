@@ -224,16 +224,18 @@ void combine_topk_swa_indices_hcu(
 }
 
 namespace {
-template<bool Reuse, bool SwaOnly>
+template<bool Reuse, bool SwaOnly, bool Csa2>
 __global__ void interleaved_prefill_indices_kernel(
     const int64_t* selection, const int64_t* positions, const int64_t* request,
     const int64_t* prefix, const bool* valid, const int64_t* floor,
     const int32_t* table, const int32_t* saved, int32_t* output,
     int requests, int columns, int main_base, int swa_base, int scratch_base,
     int cp_rank, int cp_size) {
+  constexpr int SparseN = Csa2 ? 512 : 1024;
+  constexpr int OutW = SwaOnly ? 128 : (128 + SparseN);
   const int row = blockIdx.x;
   const int lane = threadIdx.x;
-  int32_t* dest = output + row * (SwaOnly ? 128 : 1152);
+  int32_t* dest = output + static_cast<int64_t>(row) * OutW;
   const int64_t req = request[row];
   if (lane < 128) {
     const int64_t delta = lane - 127;
@@ -245,11 +247,21 @@ __global__ void interleaved_prefill_indices_kernel(
   }
   if constexpr (SwaOnly) return;
   if constexpr (Reuse) {
-    for (int i = lane; i < 1024; i += blockDim.x)
-      dest[128 + i] = saved[row * 1152 + 128 + i];
+    for (int i = lane; i < SparseN; i += blockDim.x)
+      dest[128 + i] = saved[static_cast<int64_t>(row) * OutW + 128 + i];
+  } else if constexpr (Csa2) {
+    for (int i = lane; i < 512; i += blockDim.x) {
+      const int64_t choice = selection[static_cast<int64_t>(row) * 512 + i];
+      int32_t result = -1;
+      if (valid[row] && req >= 0 && req < requests && choice >= 0 && choice < columns) {
+        const int32_t slot = table[req * columns + choice];
+        if (slot >= 0) result = static_cast<int32_t>(static_cast<int64_t>(slot) + main_base);
+      }
+      dest[128 + i] = result;
+    }
   } else {
     for (int i = lane; i < 1024; i += blockDim.x) {
-      const int64_t choice = selection[row * 256 + i / 4];
+      const int64_t choice = selection[static_cast<int64_t>(row) * 256 + i / 4];
       int32_t result = -1;
       if (valid[row] && req >= 0 && req < requests && choice >= 0 && choice < columns / 4) {
         const int32_t slot = table[req * columns + choice * 4 + (i & 3)];
@@ -266,9 +278,10 @@ at::Tensor build_interleaved_prefill_indices(
     const at::Tensor& prefix, const at::Tensor& valid, const at::Tensor& floor,
     const at::Tensor& table, const std::optional<at::Tensor>& saved,
     int64_t main_base, int64_t swa_base, int64_t scratch_base, int64_t cp_rank, int64_t cp_size) {
+  const auto sel_cols = selection.size(1);
   TORCH_CHECK(selection.is_cuda() && selection.scalar_type() == at::kLong &&
-      selection.dim() == 2 && (selection.size(1) == 256 || selection.size(1) == 0) && selection.is_contiguous(),
-      "expected contiguous int64 selections with 0 or 256 columns");
+      selection.dim() == 2 && (sel_cols == 0 || sel_cols == 256 || sel_cols == 512) && selection.is_contiguous(),
+      "expected contiguous int64 selections with 0, 256 or 512 columns");
   const auto rows = selection.size(0);
   for (const auto* v : {&positions, &request, &prefix, &floor, &valid}) {
     TORCH_CHECK(v->device() == selection.device() && v->dim() == 1 &&
@@ -279,29 +292,37 @@ at::Tensor build_interleaved_prefill_indices(
   TORCH_CHECK(table.device() == selection.device() && table.scalar_type() == at::kInt &&
       table.dim() == 2 && table.is_contiguous() && table.size(0) <= imax &&
       table.size(1) <= imax && table.size(1) % 4 == 0, "invalid physical token table");
-  TORCH_CHECK(rows <= imax / 1152 && cp_size > 0 && cp_size <= imax && cp_rank >= 0 && cp_rank < cp_size &&
+  const bool swa_only = sel_cols == 0;
+  const bool csa2 = sel_cols == 512;
+  const int64_t out_cols = swa_only ? 128 : (csa2 ? 640 : 1152);
+  TORCH_CHECK(rows <= imax / out_cols && cp_size > 0 && cp_size <= imax && cp_rank >= 0 && cp_rank < cp_size &&
       main_base >= 0 && main_base <= imax && swa_base >= 0 && swa_base + table.size(0) * 256 <= imax &&
       scratch_base >= 0 && scratch_base <= imax - rows * cp_size, "invalid physical layout");
-  const bool swa_only = selection.size(1) == 0;
   if (saved) {
     TORCH_CHECK(!swa_only, "SWA-only indices have no shared selection");
     TORCH_CHECK(saved->device() == selection.device() && saved->scalar_type() == at::kInt &&
-        saved->dim() == 2 && saved->size(0) == rows && saved->size(1) == 1152 &&
+        saved->dim() == 2 && saved->size(0) == rows && saved->size(1) == out_cols &&
         saved->is_contiguous(), "invalid shared selection addresses");
   }
   const c10::cuda::CUDAGuard guard(selection.device());
-  auto out = at::empty({rows, swa_only ? 128 : 1152}, table.options());
+  auto out = at::empty({rows, out_cols}, table.options());
   if (!rows) return out;
-  auto launch = [&](auto reuse, auto swa) {
-    interleaved_prefill_indices_kernel<decltype(reuse)::value, decltype(swa)::value><<<rows, swa_only ? 128 : 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+  auto launch = [&](auto reuse, auto swa, auto is_csa2) {
+    interleaved_prefill_indices_kernel<decltype(reuse)::value, decltype(swa)::value, decltype(is_csa2)::value>
+        <<<rows, swa_only ? 128 : 256, 0, at::cuda::getCurrentCUDAStream()>>>(
         selection.data_ptr<int64_t>(), positions.data_ptr<int64_t>(), request.data_ptr<int64_t>(),
         prefix.data_ptr<int64_t>(), valid.data_ptr<bool>(), floor.data_ptr<int64_t>(), table.data_ptr<int32_t>(),
         saved ? saved->data_ptr<int32_t>() : nullptr, out.data_ptr<int32_t>(),
         table.size(0), table.size(1), main_base, swa_base, scratch_base, cp_rank, cp_size);
   };
-  if (swa_only) launch(std::false_type{}, std::true_type{});
-  else if (saved) launch(std::true_type{}, std::false_type{});
-  else launch(std::false_type{}, std::false_type{});
+  if (swa_only) launch(std::false_type{}, std::true_type{}, std::false_type{});
+  else if (csa2) {
+    if (saved) launch(std::true_type{}, std::false_type{}, std::true_type{});
+    else launch(std::false_type{}, std::false_type{}, std::true_type{});
+  } else {
+    if (saved) launch(std::true_type{}, std::false_type{}, std::false_type{});
+    else launch(std::false_type{}, std::false_type{}, std::false_type{});
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }

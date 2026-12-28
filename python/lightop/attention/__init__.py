@@ -20,11 +20,12 @@ from ..dsv4_prefill import (
     dsv41_rope_fake_quant_store,
 )
 from .fused_infer_attention import fused_infer_attention
-from .mhc import (fuse_mhc, mhc_repeat_cp_sglang, prepare_fuse_mhc_weight,
-                  supports_mhc_repeat_cp_sglang)
+from .mhc import (fuse_mhc, mhc_combine_rmsnorm, mhc_repeat_cp_sglang,
+                  prepare_fuse_mhc_weight, supports_mhc_repeat_cp_sglang)
 from .mqa import (
     dsv41_gather_index_k_int8,
     dsv41_indexer_rope_int8,
+    flat_paged_mqa_top256_int8,
     fp8_fp4_paged_sparse_mqa_logits,
     prefill_sparse_mqa_fused,
     sparse_fp8_fp4_paged_mqa_logits,
@@ -34,10 +35,14 @@ from .mqa import (
     get_paged_sparse_mqa_logits_metadata,
     gather_paged_index_rows,
     mqa_logits,
-    x3_filter_paged_top256,
-    x3_paged_mqa_logits_int8,
+    filter_paged_top256,
+    request_paged_mqa_logits_int8,
     mqa_logits_topk_sampled_int8,
+    sampled_mqa_logits_top512_int8,
+    sampled_fp4_mqa_top512,
     paged_mqa_logits,
+    paged_mqa_logits_grouped_int8,
+    paged_mqa_logits_grouped_int8_fused_tail,
     paged_mqa_logits_persisten,
     paged_mqa_topk_sampled_int8,
     ordered_mqa_logits_bf16,
@@ -91,6 +96,8 @@ from .rope import (
     RotaryEmbedding,
     apply_rotary_pos_emb_index_fused,
     fuse_rms_mrope_cuda,
+    INVERSE_ROPE_TAIL_QUANT_LAYOUT_ABI,
+    inverse_rope_tail_quant_int8,
     rotary_embedding_deepseek_fuse,
     rotary_embedding_fuse,
 )
@@ -135,15 +142,22 @@ __all__ = [
     "gammarms_rotary_embedding_fuse_with_kv_store",
     "gammarms_rotary_embedding_fuse_with_kv_store_fake",
     "fuse_mhc",
+    "mhc_combine_rmsnorm",
     "prepare_fuse_mhc_weight",
+    "inverse_rope_tail_quant_int8",
+    "INVERSE_ROPE_TAIL_QUANT_LAYOUT_ABI",
     "mhc_repeat_cp_sglang",
     "mimo_v2_split_rope_vscale_kv_store",
     "gather_paged_index_rows",
     "mqa_logits",
-    "x3_filter_paged_top256",
-    "x3_paged_mqa_logits_int8",
+    "filter_paged_top256",
+    "request_paged_mqa_logits_int8",
     "mqa_logits_topk_sampled_int8",
+    "sampled_mqa_logits_top512_int8",
+    "sampled_fp4_mqa_top512",
     "paged_mqa_logits",
+    "paged_mqa_logits_grouped_int8",
+    "paged_mqa_logits_grouped_int8_fused_tail",
     "paged_mqa_logits_persisten",
     "ordered_mqa_logits_bf16",
     "paged_mqa_logits_fp4",
@@ -177,7 +191,7 @@ from .. import op as _attention_native
 if hasattr(_attention_native, "swa_ring_slots"):
     swa_ring_slots = _attention_native.swa_ring_slots
     __all__.append("swa_ring_slots")
-for _helper in ("adaptive_top256_logical_ids", "ordered_top256_logical_ids", "ordered_mqa_logits_bf16", "dsv41_build_swa_token_ids", "dsv41_remap_indices_to_staging", "dsv41_ragged_topk_postprocess"):
+for _helper in ("mhc_combine_rmsnorm", "inverse_rope_tail_quant_int8", "adaptive_top256_logical_ids", "ordered_top256_logical_ids", "ordered_mqa_logits_bf16", "dsv41_build_swa_token_ids", "dsv41_remap_indices_to_staging", "dsv41_ragged_topk_postprocess"):
     if not hasattr(_attention_native, _helper):
         globals().pop(_helper, None)
         __all__ = [name for name in __all__ if name != _helper]
@@ -198,3 +212,29 @@ for _name in ('spark_mla_rope_cat_store', 'indexer_q_rope_hadamard_quant', 'mla_
     if hasattr(_qkv, _name):
         globals()[_name] = getattr(_qkv, _name)
         __all__.append(_name)
+
+__all__.append("flat_paged_mqa_top256_int8")
+
+from .kda import (
+    kda_causal_conv1d_varlen,
+    kda_decode,
+    kda_decode_verify,
+    kda_prefill,
+    kda_prefill_build_plan,
+    kda_prefill_workspace_bytes,
+    kda_rms_norm_gated,
+    kda_rms_norm_gated_mxfp8,
+    supports_kda,
+)
+
+__all__.extend([
+    "supports_kda",
+    "kda_causal_conv1d_varlen",
+    "kda_prefill_workspace_bytes",
+    "kda_prefill_build_plan",
+    "kda_prefill",
+    "kda_decode_verify",
+    "kda_decode",
+    "kda_rms_norm_gated",
+    "kda_rms_norm_gated_mxfp8",
+])

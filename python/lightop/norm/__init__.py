@@ -5,6 +5,7 @@
 
 from importlib import import_module
 
+from ..mhc_gfx938 import rmsnorm_int8_sinkhorn_out
 from .existing import (
     AddLn,
     add_rms_norm_dynamic_quant,
@@ -56,6 +57,7 @@ def __getattr__(name):
 
 
 __all__ = [
+    "rmsnorm_int8_sinkhorn_out",
     "add_rms_norm_dynamic_quant",
     "addrmsnormdynamicquant",
     "rms_norm_dynamic_per_token_quant_sglang",
@@ -97,7 +99,7 @@ __all__ = [
 
 from .. import op as _native
 
-for _name in ("dsv41_pool_adjacent_rows", "index_max4_norm", "x3_index_rms"):
+for _name in ("dsv41_pool_adjacent_rows", "index_max4_norm", "exact_rms_norm"):
     if hasattr(_native, _name):
         globals()[_name] = getattr(_native, _name)
         __all__.append(_name)

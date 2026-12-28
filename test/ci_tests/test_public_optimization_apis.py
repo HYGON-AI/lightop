@@ -7,9 +7,12 @@ def test_category_exports_preserve_aliases():
     from lightop import attention, kvcache, norm
     from lightop.attention.mqa import mqa_logits_topk_sampled_int8
     from lightop.fused_metadata import dsa_cp_prefill_metadata_plan
+    from lightop.kvcache.dequantize_k_cache_paged import dequantize_paged_kv_dedup_out
 
     assert attention.mqa_logits_topk_sampled_int8 is mqa_logits_topk_sampled_int8
     assert kvcache.dsa_cp_prefill_metadata_plan is dsa_cp_prefill_metadata_plan
+    assert kvcache.dequantize_paged_kv_dedup_out is dequantize_paged_kv_dedup_out
+    assert "dequantize_paged_kv_dedup_out" in kvcache.__all__
     for name in ("rms_norm_dynamic_per_token_quant_sglang",
                  "mla_qkv_a_rms_norm_dynamic_per_token_quant_sglang",
                  "add_rms_norm_dynamic_quant",
@@ -34,7 +37,7 @@ def test_older_native_optional_symbols_do_not_break_imports():
 import lightop
 names = ("spark_mla_rope_cat_store", "indexer_q_rope_hadamard_quant",
          "mla_q_absorb_rope_concat", "indexer_k_norm_rope_hadamard_store",
-         "fill_swa_ring_mapping")
+         "fill_swa_ring_mapping", "dequantize_paged_kv_dedup_out")
 for name in names:
     if hasattr(lightop.op, name):
         delattr(lightop.op, name)
@@ -43,5 +46,7 @@ assert callable(attention.mqa_logits)
 assert callable(norm.rms_norm)
 assert callable(quant.per_token_dynamic_quant_int8)
 assert not hasattr(kvcache, "fill_swa_ring_mapping")
+assert not hasattr(kvcache, "dequantize_paged_kv_dedup_out")
+assert "dequantize_paged_kv_dedup_out" not in kvcache.__all__
 '''
     subprocess.run([sys.executable, "-c", script], check=True)

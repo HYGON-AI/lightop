@@ -56,11 +56,14 @@
 #include <ATen/hip/HIPContext.h>
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
 #include <hip/hip_runtime.h>
+#include <algorithm>
 #include <climits>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 
 namespace lightop::deep_gemm {
 namespace {
@@ -84,39 +87,50 @@ struct Fp4DeviceInfo {
     int physical_cus;
     int logical_sms;
     bool reuse_dense_rows;
+    bool is_gfx938;
 };
 
-const Fp4DeviceInfo& get_fp4_device_info() {
-    static std::once_flag once;
-    static Fp4DeviceInfo info{};
-    std::call_once(once, [] {
-        int device_id = 0;
-        TORCH_CHECK(hipGetDevice(&device_id) == hipSuccess,
-                    "get_paged_mqa_logits_fp4_metadata: failed to get HIP device");
-        hipDeviceProp_t prop;
-        TORCH_CHECK(hipGetDeviceProperties(&prop, device_id) == hipSuccess,
-                    "get_paged_mqa_logits_fp4_metadata: failed to get HIP properties");
-        const std::string arch(prop.gcnArchName);
-        const int cus = prop.multiProcessorCount;
-        info.physical_cus = cus;
-        if (arch.rfind("gfx936", 0) == 0 && cus == 80) {
-            // Long gfx936 walks benefit from eight CTAs per CU; the planner
-            // retains four for short walks and small unpaired batches.
-            info.logical_sms = 640;
-            info.reuse_dense_rows = true;
-        } else if (arch.rfind("gfx938", 0) == 0 && cus == 64) {
-            info.logical_sms = 256;
-            info.reuse_dense_rows = true;
-        } else if (arch.rfind("gfx938", 0) == 0 && cus == 72) {
-            info.logical_sms = 144;
-        } else if ((arch.rfind("gfx928", 0) == 0 || arch.rfind("gfx92a", 0) == 0) && cus == 120) {
-            info.logical_sms = 240;
-        } else {
-            TORCH_CHECK(false, "unsupported device config: ", arch,
-                        ", CU=", cus);
-        }
-    });
+std::optional<Fp4DeviceInfo> try_get_fp4_device_info(int device_id) {
+    static std::mutex mu;
+    static std::unordered_map<int, std::optional<Fp4DeviceInfo>> cache;
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = cache.find(device_id);
+    if (it != cache.end()) return it->second;
+
+    hipDeviceProp_t prop;
+    TORCH_CHECK(hipGetDeviceProperties(&prop, device_id) == hipSuccess,
+                "paged_mqa_logits_fp4: failed to get HIP properties");
+    const std::string arch(prop.gcnArchName);
+    const int cus = prop.multiProcessorCount;
+    std::optional<Fp4DeviceInfo> info;
+    if (arch.rfind("gfx936", 0) == 0 && cus == 80) {
+        // Long gfx936 walks benefit from eight CTAs per CU; the planner
+        // retains four for short walks and small unpaired batches.
+        info = Fp4DeviceInfo{cus, 640, true, false};
+    } else if (arch.substr(0, arch.find(':')) == "gfx938" && cus > 0) {
+        // Only the existing dense row-reuse policy depends on the 64-CU
+        // profile. Req6 partitions by gridDim.x on every gfx938 device.
+        // Keep four CTAs/CU there and the 72-CU policy of two elsewhere.
+        const bool reuse_dense_rows = cus == 64;
+        const int ctas_per_cu = reuse_dense_rows ? 4 : 2;
+        info = Fp4DeviceInfo{cus, cus * ctas_per_cu, reuse_dense_rows, true};
+    } else if ((arch.rfind("gfx928", 0) == 0 || arch.rfind("gfx92a", 0) == 0) && cus == 120) {
+        info = Fp4DeviceInfo{cus, 240, false, false};
+    }
+    cache.emplace(device_id, info);
     return info;
+}
+
+Fp4DeviceInfo get_fp4_device_info(int device_id) {
+    const auto info = try_get_fp4_device_info(device_id);
+    if (!info.has_value()) {
+        hipDeviceProp_t prop{};
+        const hipError_t err = hipGetDeviceProperties(&prop, device_id);
+        const std::string arch = (err == hipSuccess) ? std::string(prop.gcnArchName) : std::string("unknown");
+        const int cus = (err == hipSuccess) ? prop.multiProcessorCount : -1;
+        TORCH_CHECK(false, "unsupported device config: ", arch, ", CU=", cus);
+    }
+    return *info;
 }
 
 __device__ __forceinline__ int fp4_route_split_count(
@@ -917,6 +931,343 @@ __global__ void fp4_paged_logits_row_reuse(const Args a) {
     }
 }
 
+template<int HT>
+__device__ __forceinline__ float head_sum_lds(const floatx4* acc, const float* w_row, int group) {
+    float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+    for (int h = 0; h < HT; ++h) {
+        const int base = h * 16 + group;
+        s0 = fmaf(fmaxf(acc[h][0], 0.0f), w_row[base + 0], s0);
+        s1 = fmaf(fmaxf(acc[h][1], 0.0f), w_row[base + 4], s1);
+        s0 = fmaf(fmaxf(acc[h][2], 0.0f), w_row[base + 8], s0);
+        s1 = fmaf(fmaxf(acc[h][3], 0.0f), w_row[base + 12], s1);
+    }
+    float s = s0 + s1;
+    s += __shfl_xor(s, 16, 64);
+    s += __shfl_xor(s, 32, 64);
+    return s;
+}
+
+// Reuse one decoded KV tile across two groups of three queries (H=32).
+// Self-partitions contiguous split ranges across CTAs (SelfPartition=true) when batch/6 <= 256,
+// independent of host schedule_meta layout, or uses a 2D (split, req) grid for larger batches.
+template<bool SelfPartition>
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+__global__ void fp4_paged_logits_req6_gfx938(const Args a) {
+#if defined(__gfx938__)
+    constexpr int H = 32, R = 6, HT = H / 16, C = 3, G = R / C;
+    __shared__ float s_w[R][H];
+    __shared__ int s_q_pq[R], s_q_smin[R], s_q_smax[R];
+    __shared__ uint8_t s_q_fp8_ok[R];
+    __shared__ uint32_t s_scan[SelfPartition ? 256 : 1];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 6, lane = tid & 63;
+    const int row = lane & 15, group = lane >> 4;
+
+    int r, begin_split, end_r, end_split;
+    if constexpr (SelfPartition) {
+        uint32_t v = 0u;
+        if (tid < a.routes) {
+            const int req_first = tid * R;
+            int req_reach = 0;
+#pragma unroll
+            for (int i = 0; i < R; ++i) {
+                req_reach = max(req_reach, visible_len<64>(a, req_first + i));
+            }
+            v = static_cast<uint32_t>((req_reach + kSplitKV - 1) / kSplitKV);
+        }
+        s_scan[tid] = v;
+        __syncthreads();
+#pragma unroll
+        for (int offset = 1; offset < 256; offset <<= 1) {
+            const uint32_t add = (tid >= offset) ? s_scan[tid - offset] : 0u;
+            __syncthreads();
+            v += add;
+            s_scan[tid] = v;
+            __syncthreads();
+        }
+        const uint32_t total_splits = static_cast<uint32_t>(
+            __builtin_amdgcn_readfirstlane(static_cast<int>(s_scan[a.routes - 1])));
+        if (total_splits == 0u) return;
+        const uint32_t bx = static_cast<uint32_t>(blockIdx.x);
+        const uint32_t gx = static_cast<uint32_t>(gridDim.x);
+        const uint32_t q_splits = total_splits / gx;
+        const uint32_t rem_splits = total_splits % gx;
+        const uint32_t cta_begin = bx * q_splits + min(bx, rem_splits);
+        const uint32_t cta_end = cta_begin + q_splits + (bx < rem_splits ? 1u : 0u);
+        if (cta_begin >= cta_end) return;
+
+        int lo = 0, hi = a.routes - 1;
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            const uint32_t s_mid = static_cast<uint32_t>(
+                __builtin_amdgcn_readfirstlane(static_cast<int>(s_scan[mid])));
+            if (s_mid <= cta_begin) lo = mid + 1;
+            else hi = mid;
+        }
+        r = __builtin_amdgcn_readfirstlane(lo);
+        const uint32_t r_prev = r > 0 ? static_cast<uint32_t>(
+            __builtin_amdgcn_readfirstlane(static_cast<int>(s_scan[r - 1]))) : 0u;
+        begin_split = __builtin_amdgcn_readfirstlane(static_cast<int>(cta_begin - r_prev));
+
+        int elo = r, ehi = a.routes - 1;
+        while (elo < ehi) {
+            const int mid = (elo + ehi) >> 1;
+            const uint32_t s_mid = static_cast<uint32_t>(
+                __builtin_amdgcn_readfirstlane(static_cast<int>(s_scan[mid])));
+            if (s_mid < cta_end) elo = mid + 1;
+            else ehi = mid;
+        }
+        end_r = __builtin_amdgcn_readfirstlane(elo);
+        const uint32_t end_prev = end_r > 0 ? static_cast<uint32_t>(
+            __builtin_amdgcn_readfirstlane(static_cast<int>(s_scan[end_r - 1]))) : 0u;
+        end_split = __builtin_amdgcn_readfirstlane(static_cast<int>(cta_end - end_prev));
+    } else {
+        r = static_cast<int>(blockIdx.y);
+        begin_split = static_cast<int>(blockIdx.x);
+        end_r = r;
+        end_split = begin_split + 1;
+    }
+
+    intx2 reg_qf8[R][HT][4];
+    int loaded = -1, min_q_pq = 0, max_q_pq = 0, q_pq[R];
+    bool all_q_fp8_ok = false;
+
+    for (; r < a.routes && r <= end_r; ++r, begin_split = 0) {
+        const int first = r * R;
+        int visible[R], reach = 0, table_row = first;
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            const int v = visible_len<64>(a, first + i);
+            visible[i] = v;
+            if (v > reach) { reach = v; table_row = first + i; }
+        }
+        const int splits = (reach + kSplitKV - 1) / kSplitKV;
+        const int stop = (r == end_r) ? min(end_split, splits) : splits;
+        if (begin_split >= stop) continue;
+
+        if (loaded != first) {
+            __syncthreads();
+            for (int idx = tid; idx < R * H; idx += 256)
+                s_w[idx / H][idx % H] = a.weights[(first + idx / H) * a.w_stride + (idx % H)];
+            all_q_fp8_ok = true;
+            min_q_pq = 255;
+            max_q_pq = 0;
+#pragma unroll
+            for (int i = 0; i < R; ++i) {
+                const int qr = first + i;
+                uintx4 qb[HT];
+                int sq[HT], smax_i = 0, smin_i = 255;
+#pragma unroll
+                for (int h = 0; h < HT; ++h) {
+                    const int head = h * 16 + row;
+                    qb[h] = *reinterpret_cast<const uintx4*>(
+                        a.q_fp4 + (static_cast<int64_t>(qr) * H + head) * kPayloadBytes + group * 16);
+                    sq[h] = (static_cast<unsigned>(a.q_sf[static_cast<int64_t>(qr) * H + head]) >> (group * 8)) & 255u;
+                    smax_i = max(smax_i, sq[h]);
+                    smin_i = min(smin_i, sq[h]);
+                }
+                smax_i = wave_max(smax_i);
+                smin_i = wave_min(smin_i);
+                const int pq_i = min(smax_i, smin_i + 5);
+                const bool ok_i = (smax_i <= 254) && ((smax_i - smin_i) <= 11);
+                q_pq[i] = pq_i;
+                all_q_fp8_ok &= ok_i;
+                min_q_pq = min(min_q_pq, pq_i);
+                max_q_pq = max(max_q_pq, pq_i);
+                if (wave == 0 && lane == 0) {
+                    s_q_pq[i] = pq_i;
+                    s_q_smin[i] = smin_i;
+                    s_q_smax[i] = smax_i;
+                    s_q_fp8_ok[i] = ok_i ? 1 : 0;
+                }
+#pragma unroll
+                for (int h = 0; h < HT; ++h) {
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) reg_qf8[i][h][k] = fp4_to_fp8(qb[h][k], pq_i - sq[h]);
+                }
+            }
+            __syncthreads();
+            loaded = first;
+        }
+
+        const int* bt = a.block_table + table_row * a.bt_stride;
+        for (int split = begin_split; split < stop; ++split) {
+            const int base = split * kSplitKV + wave * (kTile * kTilesPerWave);
+            if (base >= reach) continue;
+
+            int dense_page = 0;
+            if (lane == 0) dense_page = bt[base >> 6];
+            dense_page = __shfl(dense_page, 0, 64);
+            const uint8_t* page_ptr = a.kv + static_cast<int64_t>(dense_page) * a.kv_page_stride;
+            const uint8_t* scale_base = page_ptr + kPageSlots * kPayloadBytes;
+
+            unsigned sw[kTilesPerWave];
+            uintx4 kb[kTilesPerWave];
+#pragma unroll
+            for (int tile = 0; tile < kTilesPerWave; ++tile) {
+                const int off = tile * kTile + row;
+                sw[tile] = (base + off < reach) ? *reinterpret_cast<const unsigned*>(scale_base + off * 4) : 0x7f7f7f7fu;
+            }
+#pragma unroll
+            for (int tile = 0; tile < kTilesPerWave; ++tile) {
+                const int off = tile * kTile + row;
+                kb[tile] = (base + off < reach)
+                    ? *reinterpret_cast<const uintx4*>(page_ptr + off * kPayloadBytes + group * 16)
+                    : uintx4{0, 0, 0, 0};
+            }
+
+            const auto exponent_fits = [&](int pk) {
+                return (pk <= 254) && (min_q_pq + pk - 127 >= 1) && (max_q_pq + pk - 127 <= 254);
+            };
+            auto run_tile_interleaved = [&](int tile, int delta_k, int pk_for_pow2, float (&my_logit)[R]) {
+                intx2 k8[4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) k8[k] = fp4_to_fp8(kb[tile][k], delta_k);
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    floatx4 acc[C][HT];
+#pragma unroll
+                    for (int ci = 0; ci < C; ++ci) {
+#pragma unroll
+                        for (int h = 0; h < HT; ++h) acc[ci][h] = floatx4{0.0f, 0.0f, 0.0f, 0.0f};
+                    }
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const intx2 k8v = k8[k];
+#pragma unroll
+                        for (int ci = 0; ci < C; ++ci) {
+                            const int ri = g * C + ci;
+#pragma unroll
+                            for (int h = 0; h < HT; ++h) {
+                                acc[ci][h] = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(
+                                    k8v, reg_qf8[ri][h][k], acc[ci][h], false, false);
+                            }
+                        }
+                    }
+#pragma unroll
+                    for (int ci = 0; ci < C; ++ci) {
+                        const int ri = g * C + ci;
+                        const float logit = head_sum_lds<HT>(acc[ci], s_w[ri], group) * pow2(q_pq[ri] + pk_for_pow2 - 127);
+                        if (group == tile) my_logit[ri] = logit;
+                    }
+                }
+            };
+
+            // Fast Path 1: Wave-uniform common K scale
+            const unsigned common = __shfl(sw[0] & 255u, 0, 64);
+            const unsigned expected = common * 0x01010101u;
+            unsigned diff = 0;
+#pragma unroll
+            for (int tile = 0; tile < kTilesPerWave; ++tile) diff |= sw[tile] ^ expected;
+            if (all_q_fp8_ok && exponent_fits(static_cast<int>(common)) && __ballot(diff != 0) == 0) {
+                float my_logit[R];
+#pragma unroll
+                for (int i = 0; i < R; ++i) my_logit[i] = 0.0f;
+#pragma unroll
+                for (int tile = 0; tile < kTilesPerWave; ++tile) {
+                    if (base + tile * kTile >= reach) break;
+                    run_tile_interleaved(tile, 0, static_cast<int>(common), my_logit);
+                }
+                const int out_t = base + group * kTile + row;
+#pragma unroll
+                for (int i = 0; i < R; ++i) {
+                    if (out_t < visible[i]) a.out[(first + i) * a.out_stride + out_t] = my_logit[i];
+                }
+                continue;
+            }
+
+            // Fast Path 2: Mixed K scales within 11-step FP8 window
+            bool invalid = !all_q_fp8_ok;
+            int tile_pk[kTilesPerWave];
+            if (!invalid) {
+#pragma unroll
+                for (int tile = 0; tile < kTilesPerWave; ++tile) {
+                    const unsigned sc = sw[tile];
+                    const int s0 = sc & 255u, s1 = (sc >> 8) & 255u, s2 = (sc >> 16) & 255u, s3 = sc >> 24;
+                    const int lo = min(min(s0, s1), min(s2, s3));
+                    const int hi = max(max(s0, s1), max(s2, s3));
+                    const int pk = min(hi, lo + 5);
+                    tile_pk[tile] = pk;
+                    invalid |= (hi > 254) || (hi - lo > 11) || !exponent_fits(pk);
+                }
+            }
+            if (__ballot(invalid) == 0) {
+                float my_logit[R];
+#pragma unroll
+                for (int i = 0; i < R; ++i) my_logit[i] = 0.0f;
+#pragma unroll
+                for (int tile = 0; tile < kTilesPerWave; ++tile) {
+                    if (base + tile * kTile >= reach) break;
+                    const int pk = tile_pk[tile];
+                    const int sk = (sw[tile] >> (group * 8)) & 255u;
+                    run_tile_interleaved(tile, pk - sk, pk, my_logit);
+                }
+                const int out_t = base + group * kTile + row;
+#pragma unroll
+                for (int i = 0; i < R; ++i) {
+                    if (out_t < visible[i]) a.out[(first + i) * a.out_stride + out_t] = my_logit[i];
+                }
+                continue;
+            }
+
+            // Rare cold fallback: exact per-row FP8 / BF16 + subnormal shift
+            for (int tile = 0; tile < kTilesPerWave; ++tile) {
+                const int start = base + tile * kTile;
+                if (start >= reach) break;
+                const int t = start + row;
+                const unsigned scales = sw[tile];
+                const int s0 = scales & 255u, s1 = (scales >> 8) & 255u, s2 = (scales >> 16) & 255u, s3 = scales >> 24;
+                const int kmax = max(max(s0, s1), max(s2, s3));
+                const int kmin = min(min(s0, s1), min(s2, s3));
+                const int pk = min(kmax, kmin + 5);
+                const int sk = (scales >> (group * 8)) & 255u;
+                for (int i = 0; i < R; ++i) {
+                    if (start >= visible[i]) continue;
+                    const int qr = first + i;
+                    const int ei = q_pq[i] + pk - 127;
+                    const bool ok = t >= visible[i] || (kmax <= 254 && kmax - kmin <= 11 && ei >= 1 && ei <= 254);
+                    const bool row_fp8 = (s_q_fp8_ok[i] != 0) && (__ballot(!ok) == 0);
+                    floatx4 acc[HT];
+                    for (int h = 0; h < HT; ++h) acc[h] = floatx4{0.0f, 0.0f, 0.0f, 0.0f};
+                    float logit;
+                    if (row_fp8) {
+                        for (int k = 0; k < 4; ++k) {
+                            const intx2 k8v = fp4_to_fp8(kb[tile][k], pk - sk);
+                            for (int h = 0; h < HT; ++h) {
+                                acc[h] = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(
+                                    k8v, reg_qf8[i][h][k], acc[h], false, false);
+                            }
+                        }
+                        logit = head_sum_lds<HT>(acc, s_w[i], group) * pow2(ei);
+                    } else {
+                        const int qmin_i = s_q_smin[i], qmax_i = s_q_smax[i], need_i = 130 - qmin_i;
+                        const bool need_shift = (need_i > 128) || (kmin < max(need_i, 2)) || (kmax > 252);
+                        const int shift = need_shift ? max(0, min(max(need_i, 2) - kmin, min(252 - kmax, 368 - qmax_i - kmax))) : 0;
+                        const unsigned sk_eff = (sk == 255) ? 255u : static_cast<unsigned>(sk + shift);
+                        for (int h = 0; h < HT; ++h) {
+                            const int head = h * 16 + row;
+                            const uintx4 qb = *reinterpret_cast<const uintx4*>(
+                                a.q_fp4 + (static_cast<int64_t>(qr) * H + head) * kPayloadBytes + group * 16);
+                            const int sq = (static_cast<unsigned>(a.q_sf[static_cast<int64_t>(qr) * H + head]) >> (group * 8)) & 255u;
+                            for (int k = 0; k < 8; ++k) {
+                                const bf16x4 kbf = decode_fp4x4((kb[tile][k / 2] >> ((k & 1) * 16)) & 0xffffu, sk_eff);
+                                const bf16x4 qbf = decode_fp4x4((qb[k / 2] >> ((k & 1) * 16)) & 0xffffu, sq);
+                                acc[h] = mmac_bf16(kbf, qbf, acc[h]);
+                            }
+                        }
+                        logit = head_sum_lds<HT>(acc, s_w[i], group);
+                        if (shift > 0) logit = ldexpf(logit, -shift);
+                    }
+                    if (group == 0 && t < visible[i]) a.out[qr * a.out_stride + t] = logit;
+                }
+            }
+        }
+    }
+#endif
+}
+
 }  // namespace
 
 torch::Tensor paged_mqa_logits_fp4(
@@ -995,12 +1346,32 @@ torch::Tensor paged_mqa_logits_fp4(
     a.w_stride = weights.stride(0);
     a.bt_stride = block_table.stride(0);
     a.out_stride = out.stride(0);
-    const bool pair = rows_per_request > 1 && batch / rows_per_request >= kPagedMqaLogitsFp4PairMinRequests;
-    const int64_t routes = pair ? batch / rows_per_request * ((rows_per_request + 1) / 2) : batch;
+    const bool pair = rows_per_request > 1 &&
+        batch / rows_per_request >= kPagedMqaLogitsFp4PairMinRequests;
+    const int64_t routes = pair
+        ? batch / rows_per_request * ((rows_per_request + 1) / 2)
+        : batch;
     a.routes = static_cast<int>(routes);
     a.rows_per_request = static_cast<int>(rows_per_request);
     a.table_blocks = static_cast<int>(block_table.size(1));
     a.max_context_len = static_cast<int>(max_context_len);
+
+    // The per-CTA prefix scan and six live queries cost more than row or
+    // pair dispatch on short walks. Inspect only shape metadata on the host.
+    const int64_t context_bound = std::min<int64_t>(max_context_len, block_table.size(1) * table_block_size);
+    const bool req6_candidate =
+        table_block_size == 64 && rows_per_request == 6 && heads == 32 &&
+        context_bound >= 16 * kSplitKV && (batch / 6) * context_bound >= 64 * kSplitKV;
+    std::optional<Fp4DeviceInfo> dev_info;
+    bool dev_queried = false;
+    auto get_dev = [&]() -> const std::optional<Fp4DeviceInfo>& {
+        if (!dev_queried) {
+            dev_info = try_get_fp4_device_info(q.device().index());
+            dev_queried = true;
+        }
+        return dev_info;
+    };
+    const bool use_req6 = req6_candidate && get_dev().has_value() && get_dev()->is_gfx938;
 
     auto stream = at::hip::getCurrentHIPStream();
     dim3 grid;
@@ -1016,6 +1387,22 @@ torch::Tensor paged_mqa_logits_fp4(
     } else {
         grid = dim3(static_cast<unsigned>((max_context_len + kSplitKV - 1) / kSplitKV), static_cast<unsigned>(routes));
     }
+    if (use_req6) {
+        const int64_t req6_routes = batch / 6;
+        a.routes = static_cast<int>(req6_routes);
+        a.schedule = nullptr;
+        if (req6_routes <= 256) {
+            const dim3 req6_grid(static_cast<unsigned>(get_dev()->logical_sms));
+            fp4_paged_logits_req6_gfx938<true><<<req6_grid, 256, 0, stream>>>(a);
+        } else {
+            const dim3 req6_grid(
+                static_cast<unsigned>((max_context_len + kSplitKV - 1) / kSplitKV),
+                static_cast<unsigned>(req6_routes));
+            fp4_paged_logits_req6_gfx938<false><<<req6_grid, 256, 0, stream>>>(a);
+        }
+        TORCH_CHECK(hipGetLastError() == hipSuccess, "paged_mqa_logits_fp4: launch failed");
+        return out;
+    }
 #define FP4_LAUNCH(H, TB, Pair) do {                                                        \
     if (persistent) { fp4_paged_logits_persistent<H, TB, Pair><<<grid, 256, 0, stream>>>(a); } \
     else { fp4_paged_logits_grid<H, TB, Pair><<<grid, 256, 0, stream>>>(a); }                \
@@ -1029,7 +1416,7 @@ torch::Tensor paged_mqa_logits_fp4(
         heads <= 32 &&
         // Draft suffixes alone do not amortize the unpaired query-cache setup.
         max_context_len > 16 * kSplitKV + (pair ? 0 : rows_per_request - 1) &&
-        get_fp4_device_info().reuse_dense_rows;
+        (get_dev().has_value() && get_dev()->reuse_dense_rows);
     switch (heads) {
         case 16:
             if (cached_dense) {
@@ -1079,6 +1466,10 @@ torch::Tensor get_paged_mqa_logits_fp4_metadata(
     TORCH_CHECK(batch64 % rows_per_request == 0,
                 "get_paged_mqa_logits_fp4_metadata: rows_per_request must "
                 "divide batch");
+    const auto& device_info = get_fp4_device_info(context_lens.device().index());
+    TORCH_CHECK(num_sms == device_info.physical_cus,
+                "get_paged_mqa_logits_fp4_metadata: num_sms must match the "
+                "physical CU count (", device_info.physical_cus, ")");
     const bool pair = rows_per_request > 1 &&
         batch64 / rows_per_request >= kPagedMqaLogitsFp4PairMinRequests;
     const int64_t routes64 = pair
@@ -1092,10 +1483,6 @@ torch::Tensor get_paged_mqa_logits_fp4_metadata(
     int scan_size = 1;
     while (scan_size < routes) scan_size <<= 1;
 
-    const auto& device_info = get_fp4_device_info();
-    TORCH_CHECK(num_sms == device_info.physical_cus,
-                "get_paged_mqa_logits_fp4_metadata: num_sms must match the "
-                "physical CU count (", device_info.physical_cus, ")");
     // gfx936 keeps four CTAs per CU for small/unpaired verification batches.
     // Eligible larger batches reserve eight; the device planner selects four
     // for fewer than 8192 live splits. Keep the measured gfx938 policy.

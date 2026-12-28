@@ -29,13 +29,16 @@ __global__ void dsv41_rope_fake_quant_store_kernel(
     uint8_t* __restrict__ cache,
     const Index* __restrict__ indices,
     int64_t page_size,
-    int64_t page_bytes) {
+    int64_t page_bytes,
+    int64_t num_locations) {
   // Two adjacent values per thread; width-8 and width-32 reductions implement
   // the per-16 fake quant and per-64 physical cache quant, respectively.
   const int64_t row = blockIdx.x;
   const int column = threadIdx.x * 2;
   const int64_t loc = indices[row];
-  if (loc < 0) return;
+  // Both ends matter: this kernel stores, so an out-of-range location writes
+  // outside the cache instead of merely reading outside it.
+  if (loc < 0 || loc >= num_locations) return;
   float x = static_cast<float>(input[row * 512 + column]);
   float y = static_cast<float>(input[row * 512 + column + 1]);
   if (column >= 448) {
@@ -123,7 +126,8 @@ void dsv41_rope_fake_quant_store(
   AT_DISPATCH_INDEX_TYPES(indices.scalar_type(), "dsv41_rope_fake_quant_store", [&] {
     dsv41_rope_fake_quant_store_kernel<index_t><<<input.size(0), 256, 0, stream>>>(
         input.data_ptr<at::BFloat16>(), freqs.data_ptr<float>(), cache.data_ptr<uint8_t>(),
-        indices.data_ptr<index_t>(), page_size, cache.size(1));
+        indices.data_ptr<index_t>(), page_size, cache.size(1),
+        cache.size(0) * page_size);
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

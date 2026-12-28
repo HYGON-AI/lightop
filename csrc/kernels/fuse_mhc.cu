@@ -95,6 +95,8 @@ struct Args {
   int rows, hidden, splits, iters;
   bool vendor;
   float gate_eps, pre_eps, post_scale, sink_eps, norm_eps, norm_scale;
+  int8_t *y_quant;
+  float *y_scale;
 };
 
 __device__ inline float widen(uint16_t v) {
@@ -126,7 +128,63 @@ __device__ inline float accumulate_pre(float pre, float z, float sum) {
   return pre * z + sum;
 }
 
-template <int Hidden, int Threads, int Unroll, bool Contract>
+// Each CTA owns a complete row, even when the preceding residual mix was
+// segmented. Quantize the exact BF16 output, not the FP32 intermediate.
+template <int Threads>
+__device__ __forceinline__ void store_norm_int8(Args p, int t, float inv,
+                                                 B4 u0, B4 u1) {
+#pragma clang fp contract(off)
+  using I4 = int8_t __attribute__((ext_vector_type(4)));
+  static_assert(Threads == 640 || Threads == 1024);
+  constexpr int H = 5120;
+  int row = t * H;
+  B4 y[2] = {u0, u1};
+  float peak = 1.e-10f;
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    int h = 4 * (threadIdx.x + i * Threads);
+    if (h < H) {
+      B4 w = *reinterpret_cast<const B4 *>(p.weight + h);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        y[i][j] = round_activation((widen(y[i][j]) * inv) *
+                                   (widen(w[j]) * p.norm_scale));
+        peak = fmaxf(peak, fabsf(widen(y[i][j])));
+      }
+      *reinterpret_cast<B4 *>(p.y + row + h) = y[i];
+    }
+  }
+  __shared__ float peaks[Threads / 64];
+  int lane = threadIdx.x % 64;
+#pragma unroll
+  for (int d = 32; d; d >>= 1)
+    peak = fmaxf(peak, __shfl_down(peak, d));
+  if (!lane)
+    peaks[threadIdx.x / 64] = peak;
+  __syncthreads();
+  peak = lane < Threads / 64 ? peaks[lane] : 0.f;
+#pragma unroll
+  for (int d = 8; d; d >>= 1)
+    peak = fmaxf(peak, __shfl_down(peak, d));
+  peak = __shfl(peak, 0);
+  if (!threadIdx.x)
+    p.y_scale[t] = peak / 127.f;
+  float multiplier = 127.f / peak;
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    int h = 4 * (threadIdx.x + i * Threads);
+    if (h < H) {
+      I4 q;
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        q[j] = static_cast<int8_t>(nearbyintf(widen(y[i][j]) * multiplier));
+      *reinterpret_cast<I4 *>(p.y_quant + row + h) = q;
+    }
+  }
+}
+
+template <int Hidden, int Threads, int Unroll, bool Contract, bool Register = false,
+          bool Xor = false, bool Quant = false>
 __global__ __launch_bounds__(Threads, 1) void mhc_residual_mix_rmsnorm(Args p) {
 #pragma clang fp contract(off)
   constexpr int steps = (Hidden + Threads * 4 - 1) / (Threads * 4);
@@ -141,7 +199,12 @@ __global__ __launch_bounds__(Threads, 1) void mhc_residual_mix_rmsnorm(Args p) {
 #pragma unroll
   for (int i = 0; i < 4; ++i)
     comb[i] = *reinterpret_cast<const F4 *>(p.comb + int64_t(t) * 16 + 4 * i);
-  __shared__ B4 collapse[Hidden / 4];
+  static_assert(!Register || steps == 1);
+  B4 cached = {}, cached_weight = {};
+  if constexpr (Register)
+    cached_weight = *reinterpret_cast<const B4 *>(w_in + 4 * threadIdx.x);
+  __shared__ B4 collapse[(Register || Quant) ? 1 : Hidden / 4];
+  B4 quant_input[2];
   F4 square_z = {}, square_u = {};
 #pragma unroll Unroll
   for (int step = 0; step < steps; ++step) {
@@ -183,14 +246,16 @@ __global__ __launch_bounds__(Threads, 1) void mhc_residual_mix_rmsnorm(Args p) {
       float f = widen(rounded_u[e]);
       square_u[e] = fmaf(f, f, square_u[e]);
     }
-    collapse[h / 4] = rounded_u;
+    if constexpr (Quant) quant_input[step] = rounded_u;
+    else if constexpr (Register) cached = rounded_u;
+    else collapse[h / 4] = rounded_u;
   }
   float sum_z = (square_z[0] + square_z[1]) + (square_z[2] + square_z[3]);
   float sum_u = (square_u[0] + square_u[1]) + (square_u[2] + square_u[3]);
 #pragma unroll
   for (int m = 32; m > 0; m >>= 1) {
-    sum_z += __shfl_down(sum_z, m);
-    sum_u += __shfl_down(sum_u, m);
+    sum_z += (Xor ? __shfl_xor(sum_z, m) : __shfl_down(sum_z, m));
+    sum_u += (Xor ? __shfl_xor(sum_u, m) : __shfl_down(sum_u, m));
   }
   __shared__ float norms[2][Threads / 64];
   if (!lane) {
@@ -207,6 +272,11 @@ __global__ __launch_bounds__(Threads, 1) void mhc_residual_mix_rmsnorm(Args p) {
   if (!threadIdx.x)
     p.sq[t] = rsqrtf(z_total / (4 * Hidden) + p.gate_eps);
   float inv = rsqrtf(u_total / Hidden + p.norm_eps);
+  if constexpr (Quant) {
+    static_assert(Hidden == 5120 && Threads == 640 && steps == 2);
+    store_norm_int8<Threads>(p, t, inv, quant_input[0], quant_input[1]);
+    return;
+  }
 #pragma unroll
   for (int step = 0; step < steps; ++step) {
     int h = 4 * (threadIdx.x + Threads * step);
@@ -214,8 +284,8 @@ __global__ __launch_bounds__(Threads, 1) void mhc_residual_mix_rmsnorm(Args p) {
       if (h >= Hidden)
         continue;
     }
-    B4 w = *reinterpret_cast<const B4 *>(w_in + h), y;
-    B4 u = collapse[h / 4];
+    B4 w = Register ? cached_weight : *reinterpret_cast<const B4 *>(w_in + h), y;
+    B4 u = Register ? cached : collapse[h / 4];
 #pragma unroll
     for (int e = 0; e < 4; ++e)
       y[e] =
@@ -225,11 +295,120 @@ __global__ __launch_bounds__(Threads, 1) void mhc_residual_mix_rmsnorm(Args p) {
 }
 
 __device__ inline F4 mmac(B4 a, B4 b, F4 c) {
-#if defined(__gfx936__)
+#if __has_builtin(__builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts)
+  using I4 = short __attribute__((ext_vector_type(4)));
+  I4 lhs = __builtin_bit_cast(I4, a), rhs = __builtin_bit_cast(I4, b);
+  return __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(lhs, rhs, c, false, false);
+#elif __has_builtin(__builtin_hcu_mmac_f32_16x16x16_bf16)
   return __builtin_hcu_mmac_f32_16x16x16_bf16(a, b, c);
+#elif __has_builtin(__builtin_amdgcn_mmac_f32_16x16x16bf16)
+  using I4 = short __attribute__((ext_vector_type(4)));
+  return __builtin_amdgcn_mmac_f32_16x16x16bf16(
+      __builtin_bit_cast(I4, a), __builtin_bit_cast(I4, b), c);
 #else
-  return c; // Host dispatch checks the device architecture.
+  // Preserve the 16x16 fragment layout on wave64 targets without BF16 MMAC.
+  // Lane 16*g+r owns row r and columns g, g+4, g+8 and g+12.
+  const int lane = threadIdx.x % 64;
+#pragma unroll 1
+  for (int part = 0; part < 4; ++part) {
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      float lhs = __shfl(widen(a[k]), 16 * part + lane % 16, 64);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float rhs = __shfl(widen(b[k]), 16 * part + 4 * j + lane / 16, 64);
+        c[j] = fmaf(lhs, rhs, c[j]);
+      }
+    }
+  }
+  return c;
 #endif
+}
+
+// Consecutive split owners within a workgroup may share adjacent K cache lines.
+// All output layouts retain the same number of partials and MMAC chains.
+__global__ __launch_bounds__(256) void mhc_project_tiles(Args p) {
+  constexpr int Waves = 4, Span = 128, Chains = 2;
+  constexpr int Splits = 16384 / Span;
+  const int lane = threadIdx.x % 64, row = lane % 16, col = lane / 16;
+  const int split = blockIdx.y * Waves + threadIdx.x / 64;
+  const int tile = blockIdx.x;
+  const int t = tile * 16 + row;
+  const auto *b = static_cast<const B4 *>(p.fn) + split * (Span / 16 * 192) + lane;
+  const auto *z = reinterpret_cast<const B4 *>(p.z);
+  F4 acc[Chains][3] = {};
+#pragma unroll
+  for (int k = 0; k < Span / 16; ++k) {
+    B4 a = {};
+    if (t < p.rows)
+      a = z[t * 4096 + split * (Span / 4) + 4 * k + col];
+#pragma unroll
+    for (int i = 0; i < 3; ++i)
+      acc[k % Chains][i] = mmac(a, b[k * 192 + 64 * i], acc[k % Chains][i]);
+  }
+  if (t >= p.rows)
+    return;
+#pragma unroll
+  for (int i = 0; i < 3; ++i)
+    acc[0][i] += acc[1][i];
+  F4 first = {};
+  using F2 = float __attribute__((ext_vector_type(2)));
+  F2 last = {};
+#pragma unroll
+  for (int e = 0; e < 4; ++e)
+    first[e] = acc[0][0][e] + (e < 2 ? acc[0][1][e + 2] : acc[0][2][e - 2]);
+#pragma unroll
+  for (int e = 0; e < 2; ++e)
+    last[e] = acc[0][1][e] + acc[0][2][e + 2];
+  auto *dst = p.partial + (t * Splits + split) * 24;
+  // Store each producing lane's four leading and two trailing columns
+  // contiguously. The gate kernel restores the semantic column indices.
+  *reinterpret_cast<F4 *>(dst + col * 4) = first;
+  *reinterpret_cast<F2 *>(dst + 16 + col * 2) = last;
+}
+
+// One 16-row fragment per wave. Stage contiguous 16-byte vectors once in
+// LDS, then read four BF16 values in the MMAC lane layout.
+template <int Span, int Waves, int Pad>
+__global__ __launch_bounds__(64 * Waves) void mhc_project_lds(Args p) {
+  constexpr int Splits = 16384 / Span;
+  constexpr int Vectors = Span / 8;
+  __shared__ B8 tile[Waves][16][Vectors + Pad];
+  const int wave = threadIdx.x / 64, lane = threadIdx.x % 64;
+  const int row = lane % 16, col = lane / 16;
+  const int first = (blockIdx.x * Waves + wave) * 16;
+  const int split = blockIdx.y;
+  const auto *b = static_cast<const B4 *>(p.fn) + split * (Span / 16 * 192) + lane;
+#pragma unroll
+  for (int q = 0; q < Vectors / 4; ++q) {
+    const int m = (q * 64 + lane) / Vectors, c = lane % Vectors;
+    const int src = min(first + m, p.rows - 1) * 2048 + split * Vectors + c;
+    tile[wave][m][c] = reinterpret_cast<const B8 *>(p.z)[src];
+  }
+  __builtin_amdgcn_wave_barrier();
+  F4 acc[3] = {};
+#pragma unroll
+  for (int k = 0; k < Span / 16; ++k) {
+    B4 a = reinterpret_cast<const B4 *>(&tile[wave][row][0])[k * 4 + col];
+#pragma unroll
+    for (int n = 0; n < 3; ++n)
+      acc[n] = mmac(a, b[k * 192 + n * 64], acc[n]);
+  }
+  const int t = first + row;
+  if (t >= p.rows)
+    return;
+  F4 first_four = {};
+  using F2 = float __attribute__((ext_vector_type(2)));
+  F2 last = {};
+#pragma unroll
+  for (int e = 0; e < 4; ++e)
+    first_four[e] = acc[0][e] + (e < 2 ? acc[1][e + 2] : acc[2][e - 2]);
+#pragma unroll
+  for (int e = 0; e < 2; ++e)
+    last[e] = acc[1][e] + acc[2][e + 2];
+  auto *dst = p.partial + (t * Splits + split) * 24;
+  *reinterpret_cast<F4 *>(dst + col * 4) = first_four;
+  *reinterpret_cast<F2 *>(dst + 16 + col * 2) = last;
 }
 
 template <bool Packed>
@@ -516,13 +695,47 @@ __device__ inline float projection(Args p, int t, int n) {
   return sum;
 }
 
-template <int Threads, bool ParallelSplits = false, bool Segmented = false>
+// A packed projection stores columns 0..15 as four values per producing
+// lane group and columns 16..23 as two. Restore logical lane order before
+// applying the bias, gate and Sinkhorn updates shared by both layouts.
+template <bool ParallelSplits, bool Packed>
+__device__ __forceinline__ void write_mhc_gates(Args p, int t, int lane, float inv,
+                                                const float *reduced) {
+  const int gate_index = Packed ? (lane < 8 ? (lane % 4) * 4 + lane / 4 : 0) : lane;
+  const int comb_index = Packed ? (lane < 8 ? (lane % 4) * 4 + lane / 4 + 2
+                                            : 16 + (lane % 4) * 2 + (lane - 8) / 4)
+                                 : 8 + lane;
+  if (lane < 8) {
+    float val = ParallelSplits ? reduced[gate_index] : projection(p, t, lane);
+    float logit = fmaf(val * inv, p.scale[lane >= 4], p.bias[lane]);
+    float sig = 1.f / (1.f + expf(-logit));
+    if (lane < 4)
+      p.pre_out[int64_t(t) * 4 + lane] = sig + p.pre_eps;
+    else
+      p.post_out[int64_t(t) * 4 + lane - 4] = sig * p.post_scale;
+  }
+  float gv = ParallelSplits ? reduced[comb_index] : projection(p, t, 8 + lane);
+  float g = fmaf(gv * inv, p.scale[2], p.bias[8 + lane]);
+  float mx = fmaxf(g, move_lane<0xb1>(g));
+  mx = fmaxf(mx, move_lane<0x4e>(mx));
+  float v = expf(g - mx);
+  v = divide(v, sum4<true>(v)) + p.sink_eps;
+  v = divide(v, sum4<false>(v) + p.sink_eps);
+  for (int i = 1; i < p.iters; ++i) {
+    v = divide(v, sum4<true>(v) + p.sink_eps);
+    v = divide(v, sum4<false>(v) + p.sink_eps);
+  }
+  p.comb_out[int64_t(t) * 16 + lane] = v;
+}
+
+template <int Threads, bool ParallelSplits = false, bool Segmented = false,
+          bool Quant = false>
 __global__ __launch_bounds__(Threads) void mhc_gate_reduce_sinkhorn(Args p) {
   __shared__ float z_scale;
   if constexpr (Segmented) {
     int parts = p.hidden / 256;
     if (blockIdx.x >= p.rows) {
-      int blocks = (p.hidden + Threads * 4 - 1) / (Threads * 4);
+      int blocks = Quant ? 1 : (p.hidden + Threads * 4 - 1) / (Threads * 4);
       int task = blockIdx.x - p.rows, t = task / blocks,
           h = (task % blocks * Threads + threadIdx.x) * 4;
       float sy = 0;
@@ -533,6 +746,17 @@ __global__ __launch_bounds__(Threads) void mhc_gate_reduce_sinkhorn(Args p) {
       for (int d = 16; d; d >>= 1)
         sy += __shfl_down(sy, d);
       float norm = rsqrtf(__shfl(sy, 0) / p.hidden + p.norm_eps);
+      if constexpr (Quant) {
+        // Keep the original 1024-thread gate reduction order. The first
+        // 256 lanes also handle the remaining 1024 elements of this row.
+        static_assert(Threads == 1024);
+        const auto *u = reinterpret_cast<const B4 *>(p.y + t * 5120 + h);
+        B4 tail = {};
+        if (threadIdx.x < 256)
+          tail = u[Threads];
+        store_norm_int8<Threads>(p, t, norm, *u, tail);
+        return;
+      }
       if (h < p.hidden) {
         B4 *dst = reinterpret_cast<B4 *>(p.y + int64_t(t) * p.hidden + h);
         B4 u = *dst, w = *reinterpret_cast<const B4 *>(p.weight + h), o;
@@ -580,28 +804,98 @@ __global__ __launch_bounds__(Threads) void mhc_gate_reduce_sinkhorn(Args p) {
     if (threadIdx.x >= 16)
       return;
   }
-  float inv = Segmented ? z_scale : p.sq[t];
-  if (lane < 8) {
-    float val = ParallelSplits ? reduced[lane] : projection(p, t, lane);
-    float logit = fmaf(val * inv, p.scale[lane >= 4], p.bias[lane]);
-    float sig = 1.f / (1.f + expf(-logit));
-    if (lane < 4)
-      p.pre_out[int64_t(t) * 4 + lane] = sig + p.pre_eps;
-    else
-      p.post_out[int64_t(t) * 4 + lane - 4] = sig * p.post_scale;
+  write_mhc_gates<ParallelSplits, false>(p, t, lane, Segmented ? z_scale : p.sq[t],
+                                         reduced);
+}
+
+// Pack 24 live columns per split group instead of reserving 32 threads
+// per group. Preserve both levels of the original ordered reductions.
+__global__ __launch_bounds__(512) void mhc_gate_packed(Args p) {
+  constexpr int Parts = 16;
+  constexpr int Splits = 128;
+  __shared__ float reduced[Parts * 24];
+  const int t = blockIdx.x;
+  const int part = threadIdx.x / 24, col = threadIdx.x % 24;
+  float sum = 0;
+  if (part < Parts) {
+#pragma unroll
+    for (int i = 0; i < Splits / Parts; ++i)
+      sum += p.partial[(int64_t(t) * Splits + part + i * Parts) * 24 + col];
+    reduced[threadIdx.x] = sum;
   }
-  float gv = ParallelSplits ? reduced[8 + lane] : projection(p, t, 8 + lane);
-  float g = fmaf(gv * inv, p.scale[2], p.bias[8 + lane]);
-  float mx = fmaxf(g, move_lane<0xb1>(g));
-  mx = fmaxf(mx, move_lane<0x4e>(mx));
-  float v = expf(g - mx);
-  v = divide(v, sum4<true>(v)) + p.sink_eps;
-  v = divide(v, sum4<false>(v) + p.sink_eps);
-  for (int i = 1; i < p.iters; ++i) {
-    v = divide(v, sum4<true>(v) + p.sink_eps);
-    v = divide(v, sum4<false>(v) + p.sink_eps);
+  __syncthreads();
+  if (threadIdx.x >= 64)
+    return;
+  if (threadIdx.x < 24) {
+    sum = reduced[threadIdx.x];
+#pragma unroll
+    for (int r = 1; r < Parts; ++r)
+      sum += reduced[r * 24 + threadIdx.x];
+    reduced[threadIdx.x] = sum;
   }
-  p.comb_out[int64_t(t) * 16 + lane] = v;
+  // All consumers of the final 24 values belong to the first wave.
+  __builtin_amdgcn_wave_barrier();
+  if (threadIdx.x >= 16)
+    return;
+  write_mhc_gates<true, true>(p, t, threadIdx.x, p.sq[t], reduced);
+}
+
+// The original small-M block sums two disjoint partials per lane and
+// then combines all 32 partial sums in order. Read these pairs in 16-byte
+// vectors and reuse the block for independent normalization tiles.
+__global__ __launch_bounds__(1024) void mhc_gate_rms_tiles(Args p) {
+  const int t = blockIdx.x, lane = threadIdx.x % 64;
+  if (t >= p.rows) {
+    int task = t - p.rows;
+    int off = task * 1024 + threadIdx.x;
+    auto *dst = reinterpret_cast<B4 *>(p.y) + off;
+    const B4 u = *dst;
+    const B4 w = reinterpret_cast<const B4 *>(p.weight)[off % 1024];
+    float sy = lane < 16 ? p.sq[task * 32 + 2 * lane + 1] : 0.f;
+#pragma unroll
+    for (int d = 16; d; d >>= 1)
+      sy += __shfl_xor(sy, d);
+    const float norm = rsqrtf(__shfl(sy, 0) * (1.f / 4096) + p.norm_eps);
+    B4 y;
+#pragma unroll
+    for (int e = 0; e < 4; ++e)
+      y[e] = round_activation((widen(u[e]) * norm) * (widen(w[e]) * p.norm_scale));
+    *dst = y;
+    return;
+  }
+  __shared__ float z_scale;
+  __shared__ F4 pairs[32 * 6];
+  const int i = threadIdx.x;
+  const F4 *src = reinterpret_cast<const F4 *>(p.partial) + t * 384;
+  if (i < 192) {
+    F4 sum = {};
+    sum += src[i];
+    sum += src[i + 192];
+    pairs[i] = sum;
+  }
+  if (i < 64) {
+    float sz = lane < 16 ? p.sq[t * 32 + 2 * lane] : 0.f;
+#pragma unroll
+    for (int d = 16; d; d >>= 1)
+      sz += __shfl_xor(sz, d);
+    if (!i)
+      z_scale = rsqrtf(sz * (1.f / 16384) + p.gate_eps);
+  }
+  __syncthreads();
+  if (i >= 64)
+    return;
+  float *reduced = reinterpret_cast<float *>(pairs);
+  if (i < 24) {
+    float v = reduced[i];
+#pragma unroll
+    for (int r = 1; r < 32; ++r)
+      v += reduced[r * 24 + i];
+    reduced[i] = v;
+  }
+  __builtin_amdgcn_wave_barrier();
+  if (i >= 16)
+    return;
+  write_mhc_gates<true, true>(p, t, lane, z_scale, reduced);
 }
 
 template <WeightLayout Layout>
@@ -624,6 +918,9 @@ void launch_mix(Args p, bool segmented, hipStream_t stream) {
     mhc_residual_mix_rms_partials<5120, Contract><<<t * 20, 64, 0, stream>>>(p);
   } else if (h == 4096) {
     mhc_residual_mix_rmsnorm<4096, 1024, 1, Contract><<<t, 1024, 0, stream>>>(p);
+  } else if (p.y_quant) {
+    mhc_residual_mix_rmsnorm<5120, 640, 2, Contract, false, false, true>
+        <<<t, 640, 0, stream>>>(p);
   } else if (t <= 128) {
     mhc_residual_mix_rmsnorm<5120, 640, 1, Contract><<<t, 640, 0, stream>>>(p);
   } else if (t >= 2048) {
@@ -640,12 +937,14 @@ fuse_mhc(const at::Tensor &x, const at::Tensor &residual, const at::Tensor &pre,
          const at::Tensor &scales, const at::Tensor &bases,
          const at::Tensor &weight, int64_t iters, double gate_eps,
          double pre_eps, double post_scale, double sink_eps, double norm_eps,
-         double norm_scale, int64_t solution, bool combine_fma) {
+         double norm_scale, int64_t solution, bool combine_fma, bool return_int8) {
   TORCH_CHECK(x.is_cuda() && x.dim() == 2,
               "fuse_mhc requires a HIP tensor x[T,H]");
   c10::cuda::CUDAGuard guard(x.device());
   int64_t t = x.size(0), h = x.size(1);
   TORCH_CHECK(h == 4096 || h == 5120, "fuse_mhc supports H=4096 or 5120");
+  TORCH_CHECK(!return_int8 || (h == 5120 && t <= 128),
+              "fuse_mhc INT8 output requires H=5120 and T<=128");
   TORCH_CHECK(t <= INT_MAX - 127 && iters >= 1 && iters <= INT_MAX,
               "invalid token count or num_sinkhorn_iters");
   auto check = [&](const at::Tensor &a, at::ScalarType dtype,
@@ -690,14 +989,19 @@ fuse_mhc(const at::Tensor &x, const at::Tensor &residual, const at::Tensor &pre,
     check(fn, at::kBFloat16, {2 * 24 * 4 * h});
   else
     check(fn, at::kFloat, {24, 4 * h});
-  auto props = at::cuda::getCurrentDeviceProperties();
-  TORCH_CHECK(std::string(props->gcnArchName).find("gfx936") == 0,
-              "fuse_mhc requires gfx936");
+  const auto *props = at::cuda::getCurrentDeviceProperties();
+  TORCH_CHECK(props->warpSize == 64,
+              "fuse_mhc requires wave64 for projection and gate reductions");
   auto z = at::empty_like(residual), y = at::empty_like(x);
   auto po = at::empty_like(pre), qo = at::empty_like(post),
        co = at::empty_like(comb);
+  std::vector<at::Tensor> outputs{z, y, po, qo, co};
+  if (return_int8) {
+    outputs.emplace_back(at::empty({t, h}, x.options().dtype(at::kChar)));
+    outputs.emplace_back(at::empty({t, 1}, scales.options()));
+  }
   if (!t)
-    return {z, y, po, qo, co};
+    return outputs;
   TORCH_CHECK(solution >= -1 && solution <= INT_MAX,
               "invalid hipBLASLt solution index");
   const LtProjection *plan = nullptr;
@@ -745,14 +1049,43 @@ fuse_mhc(const at::Tensor &x, const at::Tensor &residual, const at::Tensor &pre,
          float(post_scale),
          float(sink_eps),
          float(norm_eps),
-         float(norm_scale)};
+         float(norm_scale),
+         return_int8 ? outputs[5].data_ptr<int8_t>() : nullptr,
+         return_int8 ? outputs[6].data_ptr<float>() : nullptr};
   auto stream = at::cuda::getCurrentCUDAStream();
-  if (combine_fma)
+  // Projection and reduction must use the same partial layout.
+  const bool packed_projection = compact && !vendor && h == 4096 && p.iters == 20 &&
+                                 t >= 30 && t <= 80 && t % 5 == 0 &&
+                                 s == (segmented ? 64 : 128);
+  if (packed_projection && t == 80) {
+    if (combine_fma)
+      mhc_residual_mix_rmsnorm<4096, 1024, 1, true, true, true>
+          <<<t, 1024, 0, stream>>>(p);
+    else
+      mhc_residual_mix_rmsnorm<4096, 1024, 1, false, true, true>
+          <<<t, 1024, 0, stream>>>(p);
+  } else if (packed_projection && (t == 45 || t == 75)) {
+    if (combine_fma)
+      mhc_residual_mix_rmsnorm<4096, 1024, 1, true, true><<<t, 1024, 0, stream>>>(p);
+    else
+      mhc_residual_mix_rmsnorm<4096, 1024, 1, false, true><<<t, 1024, 0, stream>>>(p);
+  } else if (combine_fma)
     launch_mix<true>(p, segmented, stream);
   else
     launch_mix<false>(p, segmented, stream);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
-  if (vendor) {
+  if (packed_projection) {
+    if (t <= 32)
+      mhc_project_lds<256, 2, 1><<<dim3(1, s), 128, 0, stream>>>(p);
+    else if (t <= 40)
+      mhc_project_lds<256, 3, 1><<<dim3(1, s), 192, 0, stream>>>(p);
+    else if (t <= 48)
+      mhc_project_lds<128, 3, 1><<<dim3(1, s), 192, 0, stream>>>(p);
+    else if (t <= 64)
+      mhc_project_lds<128, 4, 2><<<dim3(1, s), 256, 0, stream>>>(p);
+    else
+      mhc_project_tiles<<<dim3(5, s / 4), 256, 0, stream>>>(p);
+  } else if (vendor) {
     const auto *weights =
         static_cast<const uint16_t *>(fn.data_ptr()) + (compact    ? 48 * 4 * h
                                                         : combined ? 64 * 4 * h
@@ -793,7 +1126,14 @@ fuse_mhc(const at::Tensor &x, const at::Tensor &residual, const at::Tensor &pre,
   else
     launch_projection<WeightLayout::Raw>(p, stream);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
-  if (segmented) {
+  if (packed_projection && segmented) {
+    mhc_gate_rms_tiles<<<t * 2, 1024, 0, stream>>>(p);
+  } else if (packed_projection) {
+    mhc_gate_packed<<<t, 512, 0, stream>>>(p);
+  } else if (segmented && return_int8) {
+    mhc_gate_reduce_sinkhorn<1024, true, true, true>
+        <<<t * 2, 1024, 0, stream>>>(p);
+  } else if (segmented) {
     // Normalization groups share this last dispatch with the gate groups.
     mhc_gate_reduce_sinkhorn<1024, true, true>
         <<<t * (1 + (h + 4095) / 4096), 1024, 0, stream>>>(p);
@@ -805,6 +1145,141 @@ fuse_mhc(const at::Tensor &x, const at::Tensor &residual, const at::Tensor &pre,
     mhc_gate_reduce_sinkhorn<128><<<(t + 7) / 8, 128, 0, stream>>>(p);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
-  return {z, y, po, qo, co};
+  return outputs;
+}
+
+namespace {
+__device__ __forceinline__ float combine_bf16_bits_to_f32(uint16_t v) {
+  return __uint_as_float(static_cast<uint32_t>(v) << 16);
+}
+
+__device__ __forceinline__ uint16_t combine_f32_to_bf16_bits(float x) {
+  const uint32_t bits = __float_as_uint(x);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) return 0x7fc0u;
+  return static_cast<uint16_t>((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+template <bool PreIsF32>
+__global__ __launch_bounds__(256) void mhc_combine_rmsnorm_4x4096_kernel(
+    const uint16_t *__restrict__ x_flat, const void *__restrict__ pre_ptr,
+    const uint16_t *__restrict__ w, uint16_t *__restrict__ y_out,
+    int64_t x_stride_m, int64_t pre_s0, int64_t pre_s1, float eps) {
+  constexpr int H = 4096;
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 63;
+  const int wave = tid >> 6;
+
+  float p0, p1, p2, p3;
+  if constexpr (PreIsF32) {
+    const auto *pf = static_cast<const float *>(pre_ptr) + row * pre_s0;
+    p0 = pf[0 * pre_s1];
+    p1 = pf[1 * pre_s1];
+    p2 = pf[2 * pre_s1];
+    p3 = pf[3 * pre_s1];
+  } else {
+    const auto *pb = static_cast<const uint16_t *>(pre_ptr) + row * pre_s0;
+    p0 = combine_bf16_bits_to_f32(pb[0 * pre_s1]);
+    p1 = combine_bf16_bits_to_f32(pb[1 * pre_s1]);
+    p2 = combine_bf16_bits_to_f32(pb[2 * pre_s1]);
+    p3 = combine_bf16_bits_to_f32(pb[3 * pre_s1]);
+  }
+
+  const uint16_t *xr = x_flat + row * x_stride_m;
+  B8 cy[2];
+  float sq = 0.0f;
+#pragma unroll
+  for (int b = 0; b < 2; ++b) {
+    const int c = b * 2048 + tid * 8;
+    const B8 v0 = *reinterpret_cast<const B8 *>(xr + 0 * H + c);
+    const B8 v1 = *reinterpret_cast<const B8 *>(xr + 1 * H + c);
+    const B8 v2 = *reinterpret_cast<const B8 *>(xr + 2 * H + c);
+    const B8 v3 = *reinterpret_cast<const B8 *>(xr + 3 * H + c);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float acc = fmaf(p0, combine_bf16_bits_to_f32(v0[i]), 0.0f);
+      acc = fmaf(p1, combine_bf16_bits_to_f32(v1[i]), acc);
+      acc = fmaf(p2, combine_bf16_bits_to_f32(v2[i]), acc);
+      acc = fmaf(p3, combine_bf16_bits_to_f32(v3[i]), acc);
+      const uint16_t yb = combine_f32_to_bf16_bits(acc);
+      cy[b][i] = yb;
+      const float yf = combine_bf16_bits_to_f32(yb);
+      sq = fmaf(yf, yf, sq);
+    }
+  }
+
+#pragma unroll
+  for (int d = 32; d > 0; d >>= 1) sq += __shfl_xor(sq, d, 64);
+  __shared__ float smem_sq[4];
+  if (lane == 0) smem_sq[wave] = sq;
+  __syncthreads();
+  const float total_sq = (smem_sq[0] + smem_sq[1]) + (smem_sq[2] + smem_sq[3]);
+  const float inv_rms = rsqrtf(total_sq * (1.0f / static_cast<float>(H)) + eps);
+
+#pragma unroll
+  for (int b = 0; b < 2; ++b) {
+    const int c = b * 2048 + tid * 8;
+    const B8 wv = *reinterpret_cast<const B8 *>(w + c);
+    B8 out_v;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float val = (combine_bf16_bits_to_f32(cy[b][i]) * inv_rms) *
+                        combine_bf16_bits_to_f32(wv[i]);
+      out_v[i] = combine_f32_to_bf16_bits(val);
+    }
+    *reinterpret_cast<B8 *>(y_out + row * H + c) = out_v;
+  }
+}
+} // namespace
+
+at::Tensor mhc_combine_rmsnorm(const at::Tensor &x_flat, const at::Tensor &pre,
+                               const at::Tensor &weight, double rmsnorm_eps) {
+  TORCH_CHECK(x_flat.is_cuda() && x_flat.dim() == 2 &&
+                  x_flat.scalar_type() == at::kBFloat16 && x_flat.size(1) == 16384,
+              "mhc_combine_rmsnorm expects 2D BF16 CUDA/HIP x_flat [rows, 16384]");
+  TORCH_CHECK(x_flat.stride(1) == 1 && x_flat.stride(0) >= 16384 &&
+                  (x_flat.stride(0) & 7) == 0,
+              "x_flat must have unit inner stride and 8-element aligned non-overlapping rows");
+  const int64_t rows = x_flat.size(0);
+  TORCH_CHECK(rows >= 0 && rows <= INT32_MAX, "rows out of supported range");
+  TORCH_CHECK(pre.device() == x_flat.device() &&
+                  (pre.scalar_type() == at::kFloat ||
+                   pre.scalar_type() == at::kBFloat16) &&
+                  ((pre.dim() == 2 && pre.size(0) == rows && pre.size(1) == 4) ||
+                   (pre.dim() == 3 && pre.size(0) == rows && pre.size(1) == 4 &&
+                    pre.size(2) == 1)),
+              "pre must be FP32 or BF16 [rows, 4] or [rows, 4, 1] on x_flat device");
+  TORCH_CHECK(weight.device() == x_flat.device() && weight.dim() == 1 &&
+                  weight.size(0) == 4096 && weight.scalar_type() == at::kBFloat16 &&
+                  weight.is_contiguous(),
+              "weight must be contiguous BF16 [4096] on x_flat device");
+  const float eps = static_cast<float>(rmsnorm_eps);
+  TORCH_CHECK(std::isfinite(rmsnorm_eps) && std::isfinite(eps) && eps > 0.0f,
+              "rmsnorm_eps must be finite and positive in float32");
+  const c10::cuda::CUDAGuard guard(x_flat.device());
+  TORCH_CHECK(at::cuda::getDeviceProperties(x_flat.get_device())->warpSize == 64,
+              "mhc_combine_rmsnorm requires a wave64 HCU/HIP device");
+  auto y = at::empty({rows, 4096}, x_flat.options());
+  if (rows == 0) return y;
+  TORCH_CHECK((reinterpret_cast<uintptr_t>(x_flat.data_ptr()) & 15U) == 0 &&
+                  (reinterpret_cast<uintptr_t>(weight.data_ptr()) & 15U) == 0,
+              "x_flat and weight must be 16-byte aligned");
+  auto stream = at::cuda::getCurrentCUDAStream(x_flat.get_device()).stream();
+  const auto *x_ptr = reinterpret_cast<const uint16_t *>(x_flat.data_ptr());
+  const auto *w_ptr = reinterpret_cast<const uint16_t *>(weight.data_ptr());
+  auto *y_ptr = reinterpret_cast<uint16_t *>(y.data_ptr());
+  if (pre.scalar_type() == at::kFloat) {
+    mhc_combine_rmsnorm_4x4096_kernel<true>
+        <<<dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream>>>(
+            x_ptr, pre.data_ptr(), w_ptr, y_ptr, x_flat.stride(0), pre.stride(0),
+            pre.stride(1), eps);
+  } else {
+    mhc_combine_rmsnorm_4x4096_kernel<false>
+        <<<dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream>>>(
+            x_ptr, pre.data_ptr(), w_ptr, y_ptr, x_flat.stride(0), pre.stride(0),
+            pre.stride(1), eps);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return y;
 }
 } // namespace lightop::mhc

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import csv
+import json
 import random
 
 import pytest
@@ -260,6 +261,53 @@ def test_paged_mqa_logits(use_fp8, use_mixed, use_int8, csv_writer=None):
                         "TFLOPS": f"{tflops / t:.2f}",
                         "Logical BW (GB/s)": f"{(input_bytes + output_bytes) / t / 1e9:.2f}",
                     })
+
+
+def test_paged_mqa_logits_fp8_query_nonzero_all_arch():
+    """Regression: FP8-Q must not silently return all zeros on non-gfx938.
+
+    Only gfx938 implements the native FP8 MMAC builtins used by the FP8-Q
+    kernel; on gfx92a (and gfx936/gfx928) they compiled to no-ops and the
+    kernel returned all-zero logits. The wrapper must fall back to the
+    BF16-Q/FP8-KV path instead of passing FP8 Q straight to the native op.
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("A CUDA/ROCm device is required")
+    torch.manual_seed(20261223)
+    batch, heads, head_dim, block_size = 2, 32, 128, 64
+    pages_per_row, context_len = 4, 256
+    num_blocks = batch * pages_per_row
+    max_context_len = context_len
+
+    q = torch.randn((batch, 1, heads, head_dim), device='cuda', dtype=torch.bfloat16)
+    kv = torch.randn((num_blocks, block_size, 1, head_dim), device='cuda', dtype=torch.bfloat16)
+    weights = torch.randn((batch, heads), device='cuda', dtype=torch.float32)
+    context_lens = torch.full((batch,), context_len, device='cuda', dtype=torch.int32)
+    block_tables = torch.arange(num_blocks, device='cuda', dtype=torch.int32).view(batch, pages_per_row)
+
+    q_fp8 = q.to(torch.float8_e4m3fn)
+    kv_fp8 = kv_cache_cast_to_fp8(kv)
+
+    logits_fp8 = paged_mqa_logits(
+        q_fp8, kv_fp8, weights, context_lens, block_tables, None, max_context_len, clean_logits=True
+    )
+    torch.cuda.synchronize()
+    assert torch.isfinite(logits_fp8).all(), 'FP8-Q paged_mqa_logits returned non-finite logits'
+    assert logits_fp8.abs().max().item() > 0.0, 'FP8-Q paged_mqa_logits returned all-zero logits'
+
+    # Same numeric Query as BF16: wrapper converts FP8->BF16 on non-gfx938, so
+    # the result must match the BF16-Q call (and gfx938's native path closely).
+    logits_bf16 = paged_mqa_logits(
+        q_fp8.to(torch.bfloat16), kv_fp8, weights, context_lens, block_tables, None, max_context_len,
+        clean_logits=True
+    )
+    diff = calc_diff(logits_fp8, logits_bf16)
+    assert diff < 1e-3, f'FP8-Q logits diverge from BF16-Q logits: {diff=}'
+
+    ref_logits = ref_paged_mqa_logits(q_fp8.to(torch.bfloat16), kv, weights, context_lens, block_tables,
+                                      max_context_len)
+    diff_ref = calc_diff(logits_fp8, ref_logits)
+    assert diff_ref < 1.1e-3, f'FP8-Q logits diverge from reference: {diff_ref=}'
 
 
 def pack_int8_fused_cache(kv: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
@@ -615,7 +663,7 @@ def test_ordered_mqa_slot_int8_rows(rows):
     assert torch.equal(before.view(torch.int32), after.view(torch.int32))
 
 @pytest.mark.parametrize("width", [1024, 1152])
-def test_x3_decode_request_table_scores(width):
+def test_decode_request_table_scores(width):
     from lightop import op
 
     if not torch.cuda.is_available() or getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0] != "gfx936":
@@ -630,15 +678,15 @@ def test_x3_decode_request_table_scores(width):
     req = torch.tensor([1, n + 1], device="cuda")
     pos = torch.tensor([width * 4 - 1, width * 3 - 1], device="cuda")
     valid = torch.tensor([True, False], device="cuda")
-    scores, lengths = op.x3_decode_paged_mqa_logits(q, packed, w, pos, req, valid, table, width)
+    scores, lengths = op.decode_request_paged_mqa_logits(q, packed, w, pos, req, valid, table, width)
     assert torch.equal(lengths, torch.tensor([width, 0], device="cuda", dtype=torch.int32))
     slots = (table[req.clamp(0, n), 3 : width * 4 : 4] // 4).int().contiguous()
     reference = op.ordered_mqa_logits_bf16(q, packed, w, lengths, width, slots, None)
     assert torch.equal(scores.view(torch.int32), reference.view(torch.int32))
 
 @pytest.mark.parametrize("bs", [1, 2, 4, 5])
-@pytest.mark.parametrize("layout", ["views", "separate"])
-def test_x3_flat_int8_full_visible_graph(bs, layout, monkeypatch):
+@pytest.mark.parametrize("layout", ["packed", "views", "separate"])
+def test_flat_int8_full_visible_graph(bs, layout, monkeypatch):
     """Compare gfx936 full-range decode to the deployed INT8 P kernel and its sorted Top256."""
     if not torch.cuda.is_available() or not torch.version.hip:
         pytest.skip("requires gfx936")
@@ -646,9 +694,8 @@ def test_x3_flat_int8_full_visible_graph(bs, layout, monkeypatch):
         pytest.skip("requires gfx936")
     monkeypatch.setenv("LIGHTOP_MQA_LOGITS_BETA", "1")
     from lightop import op
-    from lightop.attention import (
-        adaptive_top256_logical_ids, x3_paged_mqa_logits_int8, x3_filter_paged_top256,
-    )
+    from lightop.attention.flat_index import direct_scores
+    from lightop.attention import flat_paged_mqa_top256_int8 as select_flat_int8
     from lightop.gemmopt import mqa_logits
 
     device = torch.device("cuda")
@@ -669,16 +716,14 @@ def test_x3_flat_int8_full_visible_graph(bs, layout, monkeypatch):
     keys, scales = cache[:, :128], cache[:, 128:].view(torch.float32)[:, 0]
     assert keys.data_ptr() == cache.data_ptr() and keys.stride() == (132, 1)
     assert scales.data_ptr() == cache.data_ptr() + 128 and scales.stride() == (33,)
-    if layout == "separate":
-        keys, scales = keys.contiguous(), scales.contiguous()
-    args = (q, keys, scales, gates, positions, requests, valid, table, width)
-    x3_paged_mqa_logits_int8(*args)
+    kv_arg = {"packed": cache, "views": (keys, scales), "separate": (keys.contiguous(), scales.contiguous())}[layout]
+    args = (q, kv_arg, gates, positions, requests, valid, table, width)
+    direct_scores(*args)
+    select_flat_int8(*args)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        scores, lengths = x3_paged_mqa_logits_int8(*args)
-        chosen = x3_filter_paged_top256(
-            adaptive_top256_logical_ids(scores, lengths, sort_indices=True), scores, lengths,
-        )
+        scores, lengths = direct_scores(*args)
+        chosen = select_flat_int8(*args)
     for cycle, length in enumerate((0, 1, 63, 65, 255, 256, 257, width, width)):
         positions.copy_((4 * length - 1 - torch.arange(bs, device=device)).clamp_min(-1))
         requests.copy_((torch.arange(bs, device=device) + cycle) % rows)
@@ -721,7 +766,108 @@ def test_x3_flat_int8_full_visible_graph(bs, layout, monkeypatch):
             assert torch.equal(chosen[row], filtered)
 
 
-def test_x3_native_paged_index_scale_and_last_row():
+@pytest.mark.parametrize(
+    "batch,width,layout,queries,threads",
+    [
+        (5, 4096, "packed", 2, 256),  # partial final pair
+        (10, 4099, "separate", 2, 256),
+        (20, 4099, "packed", 5, 64),
+        (40, 4096, "separate", 5, 64),
+        (60, 4099, "packed", 5, 64),
+        (80, 4099, "packed", 5, 64),
+        (20, 4099, "odd_stride", 5, 256),
+        (20, 4099, "offset_q", 5, 256),
+        (20, 4095, "packed", 1, 256),
+        (15, 4099, "packed", 1, 256),
+    ],
+)
+def test_request_paged_index_shared_k(batch, width, layout, queries, threads, tmp_path):
+    """Check the selected grid and bitwise parity on each query's visible prefix."""
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires ROCm")
+    if torch.cuda.get_device_properties(0).warp_size != 64:
+        pytest.skip("requires wave64")
+    from lightop import op
+    from lightop.attention import request_paged_mqa_logits_int8
+
+    gen = torch.Generator(device="cuda").manual_seed(903 + batch)
+    int8 = {"device": "cuda", "dtype": torch.int8, "generator": gen}
+    slots = 509
+    cache = torch.empty((slots, 132), device="cuda", dtype=torch.int8)
+    keys, scales = cache[:, :128], cache[:, 128:].view(torch.float32)[:, 0]
+    if layout == "odd_stride":
+        keys = torch.empty((slots, 129), device="cuda", dtype=torch.int8)[:, :128]
+    elif layout == "separate":
+        keys, scales = keys.contiguous(), scales.contiguous()
+    keys.random_(-127, 128, generator=gen)
+    scales.uniform_(0.001, 0.03, generator=gen)
+    offset = int(layout == "offset_q")
+    q = torch.randint(-127, 128, (batch * 4096 + offset,), **int8)[offset:].view(batch, 32, 128)
+    weights = torch.randn((batch, 32), device="cuda", generator=gen)
+    dtype = torch.int64 if layout == "packed" else torch.int32
+    table = torch.randint(slots * 4, (3, width * 4 + 7), dtype=dtype, device="cuda", generator=gen)
+    table[:, 3::256] = -1
+    table[:, 7::256] = slots * 4
+    requests = torch.arange(batch, dtype=dtype, device="cuda") // 5 % 3
+    positions = torch.full_like(requests, width * 4 - 1)
+    valid = torch.ones_like(requests, dtype=torch.bool)
+    # Reuse only within the first row's visible prefix. Each group also has
+    # an unrelated request, an invalid row and an independently visible tail.
+    positions[::5] = 259
+    requests[2::5] = (requests[2::5] + 1) % 3
+    valid[3::5] = False
+    args = (q, keys, scales, weights, positions, requests, valid, table, width)
+    # A single query cannot reuse another row's key. Compare each visible
+    # prefix with that path, keeping the same strided cache and request table.
+    rows = []
+    for i in range(batch):
+        row = slice(i, i + 1)
+        rows.append(
+            request_paged_mqa_logits_int8(
+                q[row],
+                keys,
+                scales,
+                weights[row],
+                positions[row],
+                requests[row],
+                valid[row],
+                table,
+                width,
+            )
+        )
+    expected = torch.cat([scores for scores, _ in rows])
+    expected_lengths = torch.cat([lengths for _, lengths in rows])
+    request_paged_mqa_logits_int8(*args)
+    torch.cuda.synchronize()
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
+    ) as prof:
+        actual, lengths = request_paged_mqa_logits_int8(*args)
+        torch.cuda.synchronize()
+    trace = tmp_path / "dispatch.json"
+    prof.export_chrome_trace(str(trace))
+    kernels = [
+        e
+        for e in json.loads(trace.read_text())["traceEvents"]
+        if e.get("cat") == "kernel" and "request_paged_mqa_logits_int8_kernel" in e["name"]
+    ]
+    assert len(kernels) == 1
+    assert kernels[0]["args"]["grid"] == [
+        ceil_div(width, threads // 4),
+        ceil_div(batch, queries),
+        1,
+    ]
+    assert kernels[0]["args"]["block"] == [threads, 1, 1]
+    assert torch.equal(lengths, expected_lengths)
+    visible = torch.arange(width, device="cuda")[None, :] < lengths[:, None]
+    assert torch.equal(actual[visible].view(torch.int32), expected[visible].view(torch.int32))
+    if batch == 20:
+        actual_ids = op.adaptive_top256_logical_ids(actual, lengths, True)
+        expected_ids = op.adaptive_top256_logical_ids(expected, expected_lengths, True)
+        assert torch.equal(actual_ids, expected_ids)
+
+
+def test_native_request_paged_index_scale_and_last_row():
     """Indexed MQA consumes P's per-head scaled weights exactly once."""
     if not torch.cuda.is_available() or getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0] != "gfx936":
         pytest.skip("requires gfx936")
@@ -755,7 +901,7 @@ def test_x3_native_paged_index_scale_and_last_row():
     requests = torch.tensor([0, 1, -1], device=device)
     positions = torch.tensor([width * 4 - 1, 15, 2**62], device=device)
     valid = torch.ones(3, dtype=torch.bool, device=device)
-    scores, lengths = op.x3_paged_mqa_logits_int8(
+    scores, lengths = op.request_paged_mqa_logits_int8(
         quant.view_as(q), keys, k_scale, scaled, positions, requests, valid, table, width
     )
     assert lengths.tolist() == [width, 4, 0]
@@ -768,7 +914,7 @@ def test_x3_native_paged_index_scale_and_last_row():
     assert torch.equal(scores[0].view(torch.int32), reference.view(torch.int32))
     assert scores[0, -1] == 127.0 * keys[-1, 0].float() * 2.25 * k_scale[-1]
     selected = op.adaptive_top256_logical_ids(scores, lengths, True)
-    result = op.x3_filter_paged_top256(selected, scores, lengths)
+    result = op.filter_paged_top256(selected, scores, lengths)
     live = (selected >= 0) & (selected < lengths[:, None])
     live &= scores.gather(1, selected.clamp(0, width - 1)) != -torch.inf
     expected = torch.where(live, selected, -1).sort(dim=1).values
@@ -778,7 +924,7 @@ def test_x3_native_paged_index_scale_and_last_row():
 
 
 @pytest.mark.parametrize("width,dtype", [(32, torch.float32), (128, torch.bfloat16), (4096, torch.bfloat16)])
-def test_x3_native_index_rms(width, dtype):
+def test_native_exact_rms_norm(width, dtype):
     if not torch.cuda.is_available() or getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0] != "gfx936":
         pytest.skip("requires gfx936")
     from lightop import op
@@ -788,7 +934,7 @@ def test_x3_native_index_rms(width, dtype):
     x[2].mul_(1.e-10)
     mean = x.float().square().mean(-1, keepdim=True)
     expected = (x.float() * (1.0 / (mean + 1.e-20).double().sqrt()).float()).to(dtype)
-    assert torch.equal(op.x3_index_rms(x, 1.e-20), expected)
+    assert torch.equal(op.exact_rms_norm(x, 1.e-20), expected)
 
 
 @pytest.mark.parametrize("count", [0, 1, 7, 65])
@@ -819,3 +965,54 @@ def test_gather_paged_index_rows(count, table_dtype):
     index = selected.clamp(0, rows - 1)
     reference = (keys[index].float() * scales[index, None]).masked_fill(~valid[..., None], 0)
     assert torch.equal(out, reference.bfloat16())
+
+
+def test_sparse_paged_mqa_logits_block4_separated_k():
+    if not torch.cuda.is_available():
+        pytest.skip("GPU required")
+    from lightop.attention import sparse_paged_mqa_logits
+
+    torch.manual_seed(123)
+    batch_q, num_heads, head_dim = 64, 32, 128
+    num_blocks = 128
+    cand_blocks = 32
+    page_size = 256
+    block_size = 4
+    total_tokens = num_blocks * block_size
+    num_pages = total_tokens // page_size
+    q = torch.randint(-64, 64, (batch_q, num_heads, head_dim), device="cuda", dtype=torch.int8)
+    k_int8 = torch.randint(-64, 64, (total_tokens, head_dim), device="cuda", dtype=torch.int8)
+    k_scales = torch.rand((total_tokens,), device="cuda", dtype=torch.float32) * 0.05 + 0.01
+    weights = torch.randn((batch_q, num_heads), device="cuda", dtype=torch.float32)
+    context_lens = torch.full((batch_q,), total_tokens, device="cuda", dtype=torch.int32)
+    block_table = torch.arange(total_tokens, device="cuda", dtype=torch.int32).view(1, total_tokens)
+    cand_block_ids = torch.randint(0, num_blocks, (batch_q, cand_blocks), device="cuda", dtype=torch.int32)
+    cand_lens = torch.full((batch_q,), cand_blocks * block_size, device="cuda", dtype=torch.int32)
+    cand_lens[:8] = 20
+    req_indices = torch.zeros((batch_q,), device="cuda", dtype=torch.int32)
+
+    out = sparse_paged_mqa_logits(
+        q,
+        (k_int8, k_scales),
+        weights,
+        context_lens,
+        block_table,
+        cand_blocks * block_size,
+        is_prefill=True,
+        table_block_size=1,
+        candidate_blocks=cand_block_ids,
+        candidate_block_size=block_size,
+        request_indices=req_indices,
+        cand_lens=cand_lens,
+    )
+    assert out.shape == (batch_q, cand_blocks * block_size) and out.dtype == torch.float32
+    for r in range(16):
+        valid_len = int(cand_lens[r].item())
+        blks = cand_block_ids[r].long()
+        tok_ids = (blks[:, None] * block_size + torch.arange(block_size, device="cuda")[None, :]).reshape(-1)
+        k_sel = k_int8[tok_ids].float() * k_scales[tok_ids, None]
+        dots = torch.einsum("hd,kd->hk", q[r].float(), k_sel)
+        ref = (torch.relu(dots) * weights[r, :, None]).sum(dim=0)
+        assert torch.allclose(out[r, :valid_len], ref[:valid_len], rtol=1e-3, atol=1e-3)
+        if valid_len < out.shape[1]:
+            assert torch.all(out[r, valid_len:] == float("-inf"))

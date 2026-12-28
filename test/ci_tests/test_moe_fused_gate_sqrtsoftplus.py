@@ -15,7 +15,7 @@ def reference_moe_fused_gate_sqrtsoftplus(
     num_fused_shared_experts=0,
     renormalize=True,
     routed_scaling_factor=1.0,
-    apply_routed_scaling_factor_on_output=False,
+    apply_routed_scaling_factor_on_output=True,
 ):
     scores = torch.sqrt(torch.log1p(torch.exp(input.float())))
     selection_scores = scores + bias.float()
@@ -53,7 +53,7 @@ def check_case(
     num_fused_shared_experts,
     renormalize=True,
     routed_scaling_factor=2.5,
-    apply_routed_scaling_factor_on_output=False,
+    apply_routed_scaling_factor_on_output=True,
 ):
     torch.manual_seed(0)
     input = torch.randn(num_rows, 256, device="cuda", dtype=torch.float32)
@@ -98,7 +98,7 @@ def test_moe_fused_gate_sqrtsoftplus():
         )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip or torch.cuda.get_device_properties(0).gcnArchName.split(':')[0] != 'gfx936', reason='X3 HCU gate requires gfx936')
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip or torch.cuda.get_device_properties(0).gcnArchName.split(':')[0] != 'gfx936', reason='512-expert sqrtsoftplus gate requires gfx936')
 @pytest.mark.parametrize("count_dtype", [torch.int32, torch.int64])
 def test_sixth_expert_tie_and_padding(count_dtype):
     logits = torch.zeros((3, 512), device="cuda")
@@ -118,7 +118,7 @@ def test_sixth_expert_tie_and_padding(count_dtype):
         assert torch.count_nonzero(ids[2]) == 0 and torch.count_nonzero(w[2]) == 0
 
 
-@pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip or torch.cuda.get_device_properties(0).gcnArchName.split(':')[0] != 'gfx936', reason='X3 HCU gate requires gfx936')
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip or torch.cuda.get_device_properties(0).gcnArchName.split(':')[0] != 'gfx936', reason='512-expert sqrtsoftplus gate requires gfx936')
 def test_special_logits_and_bias_free_weights():
     x = torch.full((2, 512), -100.0, device="cuda")
     x[0, :8] = torch.tensor([4., 3., 2., 1., 0., -1., -2., float('nan')], device="cuda")
@@ -133,7 +133,7 @@ def test_special_logits_and_bias_free_weights():
     assert torch.count_nonzero(w[1]) == 0
 
 
-@pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip or torch.cuda.get_device_properties(0).gcnArchName.split(':')[0] != 'gfx936', reason='X3 HCU gate requires gfx936')
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip or torch.cuda.get_device_properties(0).gcnArchName.split(':')[0] != 'gfx936', reason='512-expert sqrtsoftplus gate requires gfx936')
 def test_empty_batch():
     logits = torch.empty((0, 512), device='cuda')
     w, ids = moe_fused_gate_sqrtsoftplus_v41_hcu_fused(logits, logits.new_zeros(512), 6)
@@ -142,3 +142,50 @@ def test_empty_batch():
 if __name__ == "__main__":
     test_moe_fused_gate_sqrtsoftplus()
     print("moe_fused_gate_sqrtsoftplus passed")
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not torch.version.hip
+    or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx936",
+    reason="512-expert sqrtsoftplus gate requires gfx936",
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("padding_id", [0, -1])
+def test_sqrtsoftplus_512_top6_bf16_eplb_and_padding(dtype, padding_id):
+    from lightop.moe import moe_fused_gate_sqrtsoftplus_v41_hcu_fused
+
+    torch.manual_seed(42)
+    num_tokens = 128
+    valid_tokens = 96
+    logits = torch.randn((num_tokens, 512), device="cuda", dtype=dtype)
+    bias = torch.randn((512,), device="cuda", dtype=torch.float32) * 0.25
+    l2p = torch.randperm(512, device="cuda", dtype=torch.int32)
+    valid = torch.tensor([valid_tokens], device="cuda", dtype=torch.int32)
+
+    w_out, ids_out = moe_fused_gate_sqrtsoftplus_v41_hcu_fused(
+        logits,
+        bias,
+        topk=6,
+        num_fused_shared_experts=0,
+        renormalize=True,
+        routed_scaling_factor=1.5,
+        apply_routed_scaling_factor_on_output=True,
+        num_token_non_padded=valid,
+        int32_ids=True,
+        logical_to_physical_map=l2p,
+        padding_id=padding_id,
+    )
+    assert w_out.shape == (num_tokens, 6) and w_out.dtype == torch.float32
+    assert ids_out.shape == (num_tokens, 6) and ids_out.dtype == torch.int32
+
+    scores = torch.sqrt(torch.nn.functional.softplus(logits.float()))
+    ref_ids_logical = torch.topk(scores + bias, k=6, dim=-1, sorted=True).indices
+    ref_w = scores.gather(1, ref_ids_logical)
+    ref_w = ref_w / ref_w.sum(dim=-1, keepdim=True) * 1.5
+    ref_ids = l2p[ref_ids_logical]
+
+    assert torch.equal(ids_out[:valid_tokens], ref_ids[:valid_tokens])
+    assert torch.allclose(w_out[:valid_tokens], ref_w[:valid_tokens], rtol=1e-5, atol=1e-5)
+    assert torch.all(w_out[valid_tokens:] == 0.0)
+    assert torch.all(ids_out[valid_tokens:] == padding_id)

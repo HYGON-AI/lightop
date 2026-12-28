@@ -11,6 +11,7 @@ from ..hc_mix_stats import (
     split_bf16_hc_weight,
     split_tf32_hc_weight,
 )
+from ..mhc_gfx938 import hc_boundary_partial_wave4_out
 from .core import fused_bmm, gemm, hc_mix_stats
 from .grouped import (
     grougemm_bf16_fp16,
@@ -59,6 +60,7 @@ def __getattr__(name):
     return value
 
 __all__ = [
+    "hc_boundary_partial_wave4_out",
     "hipblaslt_gemm_per_token_per_tensor",
     "awq_gemm_marlin_weight_repack",
     "awq_marlin_repack",

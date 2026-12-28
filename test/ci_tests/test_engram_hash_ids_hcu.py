@@ -358,5 +358,26 @@ def main():
                                       **result, logical_GBs=logical_bytes/result['mean_us']/1000)), flush=True)
 
 
+
+@pytest.mark.parametrize("rows", [1, 5, 20, 40])
+@pytest.mark.parametrize("pre_dtype", [torch.float32, torch.bfloat16])
+def test_engram_gated_residual_combine(rows, pre_dtype):
+    from lightop.engram import engram_gated_residual, engram_gated_residual_combine
+
+    torch.manual_seed(381 + rows)
+    opts = dict(device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(rows, 4, 4096, **opts)
+    kv = torch.randn(rows, 20480, **opts)
+    weights = [torch.randn(16384, **opts) for _ in range(3)]
+    pre = torch.empty((rows, 8), device="cuda", dtype=pre_dtype)[:, ::2]
+    pre[:] = pre.new_tensor([0.5, -0.25, 1.0, 0.125])
+    expected = engram_gated_residual(x, kv, *weights)
+    combined = torch.zeros((rows, 4096), device="cuda", dtype=torch.float32)
+    for head in range(4):
+        combined = torch.addcmul(combined, expected[:, head].float(), pre[:, head:head+1].float())
+    residual, actual = engram_gated_residual_combine(x, kv, *weights, pre)
+    torch.testing.assert_close(residual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(actual, combined.bfloat16(), rtol=0, atol=0)
+
 if __name__ == '__main__':
     main()

@@ -380,6 +380,133 @@ namespace native {
         );
     }
 
+
+template <typename SlotT>
+__global__ void store_paged_index_int8_128_kernel(
+    const uint16_t* __restrict__ src,
+    int8_t* __restrict__ dst_q,
+    float* __restrict__ dst_s,
+    const SlotT* __restrict__ slots,
+    const uint8_t* __restrict__ valid,
+    int rows,
+    int64_t src_stride,
+    int64_t dst_stride) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    const int row = blockIdx.x * 4 + (threadIdx.x >> 6);
+    const int lane = threadIdx.x & 63;
+    if (row >= rows) return;
+    if (!valid[row]) return;
+    const int64_t slot = static_cast<int64_t>(slots[row]);
+    if (slot < 0) return;
+
+    const uint16_t* srow = src + static_cast<int64_t>(row) * src_stride + lane * 2;
+    uint32_t packed = *reinterpret_cast<const uint32_t*>(srow);
+    uint32_t u0 = (packed & 0xFFFFu) << 16;
+    uint32_t u1 = (packed & 0xFFFF0000u);
+    float x0 = __uint_as_float(u0);
+    float x1 = __uint_as_float(u1);
+
+    float amax = fmaxf(fabsf(x0), fabsf(x1));
+    #pragma unroll
+    for (int d = 32; d > 0; d >>= 1) {
+        amax = fmaxf(amax, __shfl_xor(amax, d));
+    }
+    amax = fmaxf(amax, 1.0e-10f);
+    float scale = amax / 127.0f;
+    float inv_scale = 127.0f / amax;
+
+    float v0 = x0 * inv_scale;
+    float v1 = x1 * inv_scale;
+    float r0 = (v0 >= 0.0f) ? floorf(v0 + 0.5f) : ceilf(v0 - 0.5f);
+    float r1 = (v1 >= 0.0f) ? floorf(v1 + 0.5f) : ceilf(v1 - 0.5f);
+    int8_t q0 = static_cast<int8_t>(fminf(fmaxf(r0, -127.0f), 127.0f));
+    int8_t q1 = static_cast<int8_t>(fminf(fmaxf(r1, -127.0f), 127.0f));
+    uint16_t qpack = static_cast<uint16_t>(static_cast<uint8_t>(q0)) |
+                     (static_cast<uint16_t>(static_cast<uint8_t>(q1)) << 8);
+    *reinterpret_cast<uint16_t*>(dst_q + slot * dst_stride + lane * 2) = qpack;
+    if (lane == 0) dst_s[slot] = scale;
+#else
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    if (!valid[row]) return;
+    const int64_t slot = static_cast<int64_t>(slots[row]);
+    if (slot < 0) return;
+    const uint16_t* srow = src + static_cast<int64_t>(row) * src_stride + lane * 4;
+    float vals[4];
+    float amax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint32_t u = static_cast<uint32_t>(srow[i]) << 16;
+        vals[i] = __uint_as_float(u);
+        amax = fmaxf(amax, fabsf(vals[i]));
+    }
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, d));
+    }
+    amax = fmaxf(amax, 1.0e-10f);
+    float scale = amax / 127.0f;
+    float inv_scale = 127.0f / amax;
+    int8_t* drow = dst_q + slot * dst_stride + lane * 4;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float v = vals[i] * inv_scale;
+        float r = (v >= 0.0f) ? floorf(v + 0.5f) : ceilf(v - 0.5f);
+        drow[i] = static_cast<int8_t>(fminf(fmaxf(r, -127.0f), 127.0f));
+    }
+    if (lane == 0) dst_s[slot] = scale;
+#endif
+}
+
+void store_paged_index_int8(
+    const torch::Tensor& values,
+    torch::Tensor& dst_q,
+    torch::Tensor& dst_s,
+    const torch::Tensor& slots,
+    const torch::Tensor& valid) {
+    TORCH_CHECK(values.is_cuda() && dst_q.is_cuda() && dst_s.is_cuda() && slots.is_cuda() && valid.is_cuda(),
+                "all tensors must be CUDA");
+    TORCH_CHECK(values.scalar_type() == at::kBFloat16 && values.dim() == 2 && values.size(1) == 128 && values.stride(1) == 1,
+                "values must be row-contiguous BF16 [M, 128]");
+    TORCH_CHECK(dst_q.scalar_type() == at::kChar && dst_q.dim() == 2 && dst_q.size(1) == 128 && dst_q.stride(1) == 1,
+                "dst_q must be row-contiguous int8 [N, 128]");
+    TORCH_CHECK(dst_s.scalar_type() == at::kFloat && dst_s.dim() == 1 && dst_s.is_contiguous(),
+                "dst_s must be contiguous float32 [N]");
+    const int64_t rows = values.size(0);
+    if (rows == 0) return;
+    TORCH_CHECK(slots.dim() == 1 && slots.size(0) == rows && slots.is_contiguous(),
+                "slots must be contiguous 1D");
+    TORCH_CHECK(valid.dim() == 1 && valid.size(0) == rows && valid.is_contiguous() &&
+                (valid.scalar_type() == at::kBool || valid.scalar_type() == at::kByte),
+                "valid must be contiguous bool/uint8 1D");
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const int grid = static_cast<int>((rows + 3) / 4);
+    const uint8_t* valid_ptr = reinterpret_cast<const uint8_t*>(valid.data_ptr());
+    if (slots.scalar_type() == at::kLong) {
+        store_paged_index_int8_128_kernel<int64_t><<<grid, 256, 0, stream>>>(
+            reinterpret_cast<const uint16_t*>(values.data_ptr()),
+            dst_q.data_ptr<int8_t>(),
+            dst_s.data_ptr<float>(),
+            slots.data_ptr<int64_t>(),
+            valid_ptr,
+            static_cast<int>(rows),
+            values.stride(0),
+            dst_q.stride(0));
+    } else {
+        TORCH_CHECK(slots.scalar_type() == at::kInt, "slots must be int32 or int64");
+        store_paged_index_int8_128_kernel<int32_t><<<grid, 256, 0, stream>>>(
+            reinterpret_cast<const uint16_t*>(values.data_ptr()),
+            dst_q.data_ptr<int8_t>(),
+            dst_s.data_ptr<float>(),
+            slots.data_ptr<int32_t>(),
+            valid_ptr,
+            static_cast<int>(rows),
+            values.stride(0),
+            dst_q.stride(0));
+    }
+}
+
 } // namespace native
 } // namespace at
 

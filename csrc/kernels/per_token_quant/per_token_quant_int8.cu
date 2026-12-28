@@ -227,7 +227,7 @@ void per_token_quant_int8_out(
     const int64_t width = input.size(-1);
 #ifdef USE_ROCM
     const bool wide = input.dim() == 2 &&
-        (width == 1792 || width == 2048 || width == 4096 || width == 14336);
+        (width == 1280 || width == 1792 || width == 2048 || width == 4096 || width == 14336);
     TORCH_CHECK(width == 128 || wide,
                 "input must have width 128 or a supported wide BF16 token layout");
 #else
@@ -283,6 +283,7 @@ void per_token_quant_int8_out(
         TORCH_CHECK(props->warpSize == 64 && arch.substr(0, arch.find(':')) == "gfx936",
                     "wide BF16 per-token INT8 quantization requires gfx936 wave64");
         switch (width) {
+            case 1280: launch_per_token_quant_int8_bf16_wide<1280, 256>(input, out, scales, num_tokens, stream); break;
             case 1792: launch_per_token_quant_int8_bf16_wide<1792, 256>(input, out, scales, num_tokens, stream); break;
             case 2048: launch_per_token_quant_int8_bf16_wide<2048, 256>(input, out, scales, num_tokens, stream); break;
             case 4096: launch_per_token_quant_int8_bf16_wide<4096, 512>(input, out, scales, num_tokens, stream); break;

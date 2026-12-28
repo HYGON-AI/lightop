@@ -90,8 +90,8 @@ ADDITIONAL_ATTENTION_APIS = [
     "minimax_qk_norm_rope_fp8_cache",
     "ordered_mqa_logits_bf16",
     "ordered_top256_logical_ids",
-    "x3_filter_paged_top256",
-    "x3_paged_mqa_logits_int8",
+    "filter_paged_top256",
+    "request_paged_mqa_logits_int8",
 ]
 
 DIRECT_INT8_INDEXER_APIS = [

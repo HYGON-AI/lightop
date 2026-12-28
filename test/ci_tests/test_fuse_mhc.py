@@ -1,6 +1,12 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""Shifted mHC on gfx936, including non-tiled token counts and packed weights."""
+"""Shifted mHC on wave64 HCUs.
+
+Prepared weights automatically use packed projection partials for H=4096,
+20 Sinkhorn steps and 30..80 rows in increments of 5.
+"""
+
+import json
 
 import pytest
 import torch
@@ -9,9 +15,10 @@ import torch
 @pytest.fixture(scope="module")
 def fuse():
     if not torch.version.hip or not torch.cuda.is_available():
-        pytest.skip("requires gfx936")
-    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx936":
-        pytest.skip("requires gfx936")
+        pytest.skip("requires HIP")
+    props = torch.cuda.get_device_properties(0)
+    if props.warp_size != 64:
+        pytest.skip("requires wave64")
     from lightop.attention import fuse_mhc
     return fuse_mhc
 
@@ -57,10 +64,16 @@ def test_shifted_boundary(fuse, t, h):
     assert_close_outputs(actual, expected)
 
 
+def _fma_reference(acc, a, b):
+    # FP32 addcmul may round the product separately on some HIP builds.
+    # Match the kernel's fmaf by rounding to FP32 after each multiply-add.
+    return (acc.double() + a.double() * b.double()).float()
+
+
 def reference(x, r, pre, post, comb, fn, scales, bases, weight, *, iters):
-    z = torch.addcmul(comb[:, 0, :, None] * r[:, 0:1, :].float(), post, x[:, None, :].float())
+    z = _fma_reference(comb[:, 0, :, None] * r[:, 0:1, :].float(), post, x[:, None, :].float())
     for i in range(1, 4):
-        z = torch.addcmul(z, comb[:, i, :, None], r[:, i:i+1, :].float())
+        z = _fma_reference(z, comb[:, i, :, None], r[:, i:i+1, :].float())
     z = z.bfloat16()
     u = pre[:, 0:1] * z[:, 0].float()
     for j in range(1, 4):
@@ -143,7 +156,7 @@ def test_decode_combine_rounding_boundary(fuse):
         for route in range(4):
             coeff = pre[:, route:route + 1]
             stream = r[:, route].float()
-            u = torch.addcmul(u, coeff, stream) if contract else u + coeff * stream
+            u = _fma_reference(u, coeff, stream) if contract else u + coeff * stream
         u = u.bfloat16().float()
         assert u[0, 0].item() == (6.96875 if contract else 7.0)
         y = ((u * torch.rsqrt(u.square().mean(-1, keepdim=True) + 1e-6)) * weight).bfloat16()
@@ -153,3 +166,132 @@ def test_decode_combine_rounding_boundary(fuse):
     differs = expected[0] != expected[1]
     assert differs.any()
     assert ((observed[0] == expected[0]) & (observed[1] == expected[1]) & differs).any()
+
+
+def _assert_bitwise_same(outputs, expected):
+    assert len(outputs) == len(expected) == 5
+    for got, ref in zip(outputs, expected, strict=True):
+        assert got.shape == ref.shape and got.dtype == ref.dtype
+        assert torch.equal(got.view(torch.int16), ref.view(torch.int16))
+
+
+@pytest.mark.parametrize(
+    "rows,projection,gate",
+    [
+        (39, "mhc_linear", "mhc_gate_reduce_sinkhorn"),
+        (40, "mhc_project_lds", "mhc_gate_rms_tiles"),
+        (45, "mhc_project_lds", "mhc_gate_packed"),
+        (80, "mhc_project_tiles", "mhc_gate_packed"),
+        (81, "mhc_linear", "mhc_gate_reduce_sinkhorn"),
+    ],
+)
+def test_packed_projection_dispatch(fuse, tmp_path, rows, projection, gate):
+    """Assert both automatic dispatch and fallback independently of parity."""
+    from lightop.attention import prepare_fuse_mhc_weight
+
+    args = list(inputs(rows, 4096))
+    args[5] = prepare_fuse_mhc_weight(args[5])
+    fuse(*args)
+    torch.cuda.synchronize()
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
+    ) as prof:
+        fuse(*args)
+        torch.cuda.synchronize()
+    trace = tmp_path / "packed_mhc.json"
+    prof.export_chrome_trace(str(trace))
+    names = [
+        event["name"]
+        for event in json.loads(trace.read_text())["traceEvents"]
+        if event.get("cat") == "kernel"
+    ]
+    for kernel in (projection, gate):
+        assert any(kernel in name for name in names), names
+
+
+@pytest.mark.parametrize("rows", range(30, 81, 5))
+@pytest.mark.parametrize("combine_fma", [False, True])
+def test_packed_projection_replay(fuse, rows, combine_fma):
+    """Compare all five outputs with the fallback kernels on changing inputs."""
+    from lightop.attention import prepare_fuse_mhc_weight
+
+    with torch.cuda.stream(torch.cuda.Stream()), torch.inference_mode():
+        args = list(inputs(rows + 1, 4096))
+        args[5] = prepare_fuse_mhc_weight(args[5])
+
+        def run(start, stop):
+            batch = [v[start:stop] for v in args[:5]]
+            return fuse(*batch, *args[5:], combine_fma=combine_fma)
+
+        def fallback():
+            # Rows are independent. An extra row disables specialization while
+            # retaining the K split and reduction order. At the 40-row boundary
+            # split the input in two to stay on the segmented reduction path.
+            if rows == 40:
+                halves = zip(run(0, 20), run(20, 40), strict=True)
+                return tuple(torch.cat(pair) for pair in halves)
+            return tuple(v[:rows] for v in run(0, rows + 1))
+
+        _assert_bitwise_same(run(0, rows), fallback())
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+            outputs = run(0, rows)
+
+        for step in range(3):
+            if step == 1:
+                args[0].zero_()
+                args[1].zero_()
+            elif step == 2:
+                args[0].fill_(-0.125)
+                args[1].fill_(0.25)
+                args[7].neg_()
+            graph.replay()
+            _assert_bitwise_same(outputs, fallback())
+
+
+@pytest.mark.parametrize(
+    "rows,hidden,iters,prepare",
+    [
+        (1, 4096, 20, True),
+        (25, 4096, 20, True),
+        (41, 4096, 20, True),
+        (85, 4096, 20, True),
+        (40, 4096, 3, True),
+        (80, 4096, 3, True),
+        (40, 5120, 20, True),
+        (80, 4096, 20, False),
+    ],
+)
+def test_packed_projection_fallback(fuse, rows, hidden, iters, prepare):
+    from lightop.attention import prepare_fuse_mhc_weight
+
+    args = list(inputs(rows, hidden))
+    expected = reference(*args, iters=iters)
+    if prepare:
+        args[5] = prepare_fuse_mhc_weight(args[5])
+    assert_close_outputs(fuse(*args, num_sinkhorn_iters=iters), expected)
+
+
+@pytest.mark.parametrize("rows", sorted({6 * bs for bs in range(1, 17)} | {0, 1, 40, 41, 128}))
+@pytest.mark.parametrize("combine_fma", [False, True])
+def test_quantized_boundary(fuse, rows, combine_fma):
+    from lightop.attention import prepare_fuse_mhc_weight
+    from lightop.quant import per_token_quant_int8
+
+    args = list(inputs(rows, 5120))
+    args[5] = prepare_fuse_mhc_weight(args[5])
+    if rows:
+        args[0][0].zero_()
+        args[1][0].zero_()
+        # Make the tail beyond the first 4096 elements dominate the scale.
+        args[-1][-1] = 1024
+    before = fuse(*args, combine_fma=combine_fma)
+    after = fuse(*args, combine_fma=combine_fma, return_int8=True)
+    _assert_bitwise_same(after[:5], before)
+    q, scale = after[5:]
+    assert q.shape == (rows, 5120) and q.dtype == torch.int8
+    assert scale.shape == (rows, 1) and scale.dtype == torch.float32
+    if rows:
+        ref_q, ref_scale = per_token_quant_int8(before[1])
+        assert torch.equal(q, ref_q)
+        assert torch.equal(scale.view(torch.int32), ref_scale.view(torch.int32))

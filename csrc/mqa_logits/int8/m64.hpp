@@ -25,7 +25,7 @@ namespace lightop::mqa_int8 {
 // the head loop runs M16-row by M16-row with row r+1's Q read ahead. Keeping all sixteen
 // 16x16 dot tiles live (the BM<=32 order) would exceed 192 VGPRs, i.e. four CTAs per CU.
 template <int Heads, bool EvenM, bool EvenN, bool HasBounds, bool CleanLogits,
-          int FusedMode = 0, int ScoreBits = 32>
+          int FusedMode = 0, int ScoreBits = 32, int EmitCapacity = 16384>
 __global__ __launch_bounds__(256) void m64(
     std::conditional_t<FusedMode == 0, MqaInt8Params, MqaTopKParams> p) {
     constexpr int BM = 64, BN = 256;
@@ -247,10 +247,11 @@ __global__ __launch_bounds__(256) void m64(
                 const float gate = reinterpret_cast<const float *>(p.thresholds)[row];
                 if (isfinite(gate)) {
                     const auto window = tile_full ? Window{0, p.n} : load_window(p.ks, p.ke, p.n, row);
-                    const uint32_t raw_pivot = __float_as_uint(gate);
+                    // DeepSelect compares +0 and -0 equally. Keep both at a zero cutoff.
+                    const uint32_t raw_pivot = gate == 0.f ? 0x80000000u : __float_as_uint(gate);
                     const uint32_t pivot = raw_pivot & 0x80000000u ? ~raw_pivot : raw_pivot | 0x80000000u;
                     uint32_t mask = 0;
-                    int local = 0;
+                    bool invalid = false;
 #pragma unroll
                     for (int t = 0; t < NT; ++t) {
                         const F4 value = accum[r][t] * direct_scale[t];
@@ -259,14 +260,36 @@ __global__ __launch_bounds__(256) void m64(
                         for (int e = 0; e < 4; ++e) {
                             const int col = col_begin + wave * WN + t * 16 + (lane / 16) * 4 + e;
                             const bool valid = window.start <= col && col < window.end;
-                            if (valid && !isfinite(value[e])) atomicOr(p.counts + row, 1 << 28);
+                            invalid |= valid && !isfinite(value[e]);
                             const uint32_t bits = __float_as_uint(value[e]);
                             const uint32_t ordered = bits & 0x80000000u ? ~bits : bits | 0x80000000u;
-                            const bool keep = valid && ordered >= pivot;
-                            mask |= uint32_t(keep) << (t * 4 + e);
-                            local += keep;
+                            mask |= uint32_t(valid && ordered >= pivot) << (t * 4 + e);
                         }
                     }
+                    if (invalid) atomicOr(p.counts + row, 1 << 28);
+                    if constexpr (EmitCapacity < 16384) {
+                        // Sparse candidate sets retain <2% of scores. Reserve only on a hit, without
+                        // shuffling the hit count through all four groups of lanes.
+                        if (mask) {
+                            int slot = atomicAdd(p.counts+row, __popc(mask));
+#pragma unroll
+                            for (int t=0; t<NT; ++t) {
+#pragma unroll
+                                for (int e=0; e<4; ++e) {
+                                    if (mask & (1u << (t*4+e))) {
+                                        if (slot < EmitCapacity) {
+                                            const int dst = row*EmitCapacity+slot;
+                                            static_cast<float*>(p.candidate_keys)[dst] = accum[r][t][e];
+                                            p.candidate_ids[dst] = col_begin+wave*WN+t*16+(lane/16)*4+e;
+                                        }
+                                        ++slot;
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    const int local = __popc(mask);
                     int prefix = local;
                     int previous = __shfl_up(prefix, 16, 64);
                     if (lane >= 16) prefix += previous;
@@ -280,8 +303,8 @@ __global__ __launch_bounds__(256) void m64(
                     for (int t = 0; t < NT; ++t) {
                         const int col = col_begin + wave * WN + t * 16 + (lane / 16) * 4;
                         if (((mask >> (t * 4)) & 15u) == 15u && (offset & 3) == 0) {
-                            if (offset + 3 < 16384) {
-                                const int64_t target = int64_t(row) * 16384 + offset;
+                            if (offset + 3 < EmitCapacity) {
+                                const int64_t target = int64_t(row) * EmitCapacity + offset;
                                 *reinterpret_cast<F4 *>(static_cast<uint32_t *>(p.candidate_keys) + target) = accum[r][t];
                                 *reinterpret_cast<I4 *>(p.candidate_ids + target) = I4{col, col + 1, col + 2, col + 3};
                             }
@@ -291,8 +314,8 @@ __global__ __launch_bounds__(256) void m64(
                             for (int e = 0; e < 4; ++e) {
                                 if (mask & (1u << (t * 4 + e))) {
                                     const int slot = offset++;
-                                    if (slot < 16384) {
-                                        const int64_t target = int64_t(row) * 16384 + slot;
+                                    if (slot < EmitCapacity) {
+                                        const int64_t target = int64_t(row) * EmitCapacity + slot;
                                         static_cast<uint32_t *>(p.candidate_keys)[target] = __float_as_uint(accum[r][t][e]);
                                         p.candidate_ids[target] = col + e;
                                     }

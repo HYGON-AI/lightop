@@ -476,7 +476,7 @@ loadtileB2reg_fp8(intx2 B_reg[4], scalar_t *B_data, const int row, const int col
 #pragma unroll 4
         for (int i = 0; i < 4; i++) {
             //load 8个
-            B_ptr[i] = *(uint64_t*)(&B_data[row * head_dim + col + i * 32]);
+            B_ptr[i] = *(uint64_t*)(&B_data[static_cast<int64_t>(row) * head_dim + col + i * 32]);
         }
     } else {
         if (row >= max_rows) {
@@ -485,7 +485,7 @@ loadtileB2reg_fp8(intx2 B_reg[4], scalar_t *B_data, const int row, const int col
             }
         } else {
             for (int i = 0; i < 4; i++) {
-                B_ptr[i] = *(uint64_t*)(&B_data[row * head_dim + col + i * 32]);
+                B_ptr[i] = *(uint64_t*)(&B_data[static_cast<int64_t>(row) * head_dim + col + i * 32]);
             }
         }
     }
@@ -1449,7 +1449,14 @@ __global__ void _mqa_logits_16x128x64_TN_impl_with_weight_prefetch_i8(
     intx2 B_reg[4];
     intx2 A_reg_move = {0, 0};
 
-    int ldg_row_A = blockIdx_y * BlOCK_M + (tid / 16);
+    // Keep the buffer resource base uniform across the CTA. Only its bounded
+    // tile-local byte offset is passed through the 32-bit buffer operand.
+    const int64_t q_tile_row = static_cast<int64_t>(blockIdx_y) * BlOCK_M;
+    const int8_t* q_tile_base = A_data + q_tile_row * K;
+    const int q_row_in_tile = tid / 16;
+    const int64_t ldg_row_A = q_tile_row + q_row_in_tile;
+    static_assert(static_cast<int64_t>(BlOCK_M) * K <= std::numeric_limits<int>::max(),
+                  "Q tile byte offsets must fit the buffer offset type");
     int ldg_col_A = (tid % 16) * 8;
 
     int ldg_row_B = (lane / 16) * 8;  
@@ -1477,18 +1484,20 @@ __global__ void _mqa_logits_16x128x64_TN_impl_with_weight_prefetch_i8(
 
    // A->reg
     if (ldg_row_A < M) {
-        *(uint64_t*)&A_reg_move = *(uint64_t*)&A_data[ldg_row_A * K + ldg_col_A];
+        const int local_offset = q_row_in_tile * K + ldg_col_A;
+        *(uint64_t*)&A_reg_move =
+            *reinterpret_cast<const uint64_t*>(q_tile_base + local_offset);
     }
     
     *(uint64_t*)&A_Seme[0][sts_row_A * 136 + sts_col_A] = *(uint64_t*)&A_reg_move;
     if constexpr (is_align_m) {
         if (tid < 16) {
-            W_Seme[0][tid] = Weights_data[stg_row * num_heads + start_h];
+            W_Seme[0][tid] = Weights_data[static_cast<int64_t>(stg_row) * num_heads + start_h];
         }
     } else {
         if (tid < 16) {
             if (stg_row < M) {
-                W_Seme[0][tid] = Weights_data[stg_row * num_heads + start_h];
+                W_Seme[0][tid] = Weights_data[static_cast<int64_t>(stg_row) * num_heads + start_h];
             } else {
                 W_Seme[0][tid] = 0.f;
             }
@@ -1501,19 +1510,9 @@ __global__ void _mqa_logits_16x128x64_TN_impl_with_weight_prefetch_i8(
     for (int iter = 0; iter < num_iters; iter++) {
         int i = start_h + iter;
         
-        int offset;
-        if constexpr (is_align_m) {
-            offset = (ldg_row_A * K + ldg_col_A) * 1; 
-        } else {
-            if (ldg_row_A < M) {
-                offset = (ldg_row_A * K + ldg_col_A) * 1;
-            } else {
-                offset = -1; 
-            }
-        }
-        
-        bool is_load = (iter + 1 < num_iters); 
-        cp_async2_vgpr(&A_reg_move, A_data, offset, is_load); 
+        const int local_offset = q_row_in_tile * K + ldg_col_A;
+        const bool is_load = (iter + 1 < num_iters) && (ldg_row_A < M);
+        cp_async2_vgpr(&A_reg_move, q_tile_base, local_offset, is_load);
 
         intx4 C_reg = {0, 0, 0, 0};
         asm volatile("s_waitcnt lgkmcnt(0)");
@@ -1540,10 +1539,10 @@ __global__ void _mqa_logits_16x128x64_TN_impl_with_weight_prefetch_i8(
                 const int next_head_idx = i + 1;
                 const int next_buf_idx = 1 - buf_idx;
                 if constexpr(is_align_m) {
-                    W_Seme[next_buf_idx][tid] = Weights_data[stg_row * num_heads + next_head_idx];
+                    W_Seme[next_buf_idx][tid] = Weights_data[static_cast<int64_t>(stg_row) * num_heads + next_head_idx];
                 } else {
                     if (stg_row < M) {
-                        W_Seme[next_buf_idx][tid] = Weights_data[stg_row * num_heads + next_head_idx];
+                        W_Seme[next_buf_idx][tid] = Weights_data[static_cast<int64_t>(stg_row) * num_heads + next_head_idx];
                     } else {
                         W_Seme[next_buf_idx][tid] = 0.0f;
                     }
@@ -1584,17 +1583,18 @@ __global__ void _mqa_logits_16x128x64_TN_impl_with_weight_prefetch_i8(
         int global_col = blockIdx_x * BLOCK_N + e_col;
 
         if (global_row < M && global_col < N) {
+            const int64_t out_offset = static_cast<int64_t>(global_row) * N + global_col;
             int boundary = boundary_Seme[e_row]; 
             if (global_col < boundary) {
                 float val = C_smem[e_row][e_col];
                 if (use_atomic) {
-                    atomicAdd(&D_data[global_row * N + global_col], val);
+                    atomicAdd(&D_data[out_offset], val);
                 } else {
-                    D_data[global_row * N + global_col] = val;
+                    D_data[out_offset] = val;
                 }
             } else {
                 if (!use_atomic || split_idx == 0) {
-                    D_data[global_row * N + global_col] = neg_inf;
+                    D_data[out_offset] = neg_inf;
                 }
             }
         }

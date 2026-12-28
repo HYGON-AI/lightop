@@ -944,7 +944,8 @@ __global__ void split_opt_rms_rope_qwen3_with_qkv(
     const int num_kv_heads,
     const int threads_per_token, 
     const int tokens_per_block,
-    bool use_fp8_e4m3
+    bool use_fp8_e4m3,
+    int64_t cache_capacity
 ) 
 {
     
@@ -1077,7 +1078,9 @@ __global__ void split_opt_rms_rope_qwen3_with_qkv(
     int loc_offset = 0;
     if constexpr (HAS_CACHE) {
         const int64_t cache_loc = kv_cache_loc[global_token_idx];
-        if (cache_loc < 0) return;
+        // Writes must reject both ends: a negative loc came from an unmapped page
+        // / padding row, and a loc past the cache would overwrite the next buffer.
+        if (cache_loc < 0 || cache_loc >= cache_capacity) return;
         loc_id = cache_loc / page_size;
         loc_offset = cache_loc % page_size;
     }
@@ -1320,7 +1323,8 @@ __global__ void split_opt_rms_rope_qwen3_rotDim64_with_qkv(
     const int num_kv_heads,
     const int threads_per_token, 
     const int tokens_per_block,
-    bool use_fp8_e4m3
+    bool use_fp8_e4m3,
+    int64_t cache_capacity
 ) 
 {
     extern __shared__ char smem_buffer[];
@@ -1353,10 +1357,11 @@ __global__ void split_opt_rms_rope_qwen3_rotDim64_with_qkv(
     int loc_id = 0;
     int loc_offset = 0;
     if constexpr (HAS_CACHE) {
-        const int cache_loc = kv_cache_loc[global_token_idx];
-        if (cache_loc < 0) return;
-        loc_id = cache_loc / page_size;
-        loc_offset = cache_loc % page_size;
+        const int64_t cache_loc = kv_cache_loc[global_token_idx];
+        // Same two-sided rejection as the sibling kernel: writes only to [0, capacity).
+        if (cache_loc < 0 || cache_loc >= cache_capacity) return;
+        loc_id = static_cast<int>(cache_loc / page_size);
+        loc_offset = static_cast<int>(cache_loc % page_size);
     }
     if (lane < total_threads_need_kv) {
         const bool is_query = lane < q_boundary;
@@ -1890,7 +1895,7 @@ void launch_opt_rms_rope(
                                         eps, num_tokens, num_heads, num_kv_heads,
                                         HY3_THREADS_PER_TOKEN,
                                         HY3_TOKENS_PER_BLOCK,
-                                        use_fp8_e4m3);
+                                        use_fp8_e4m3, cache_capacity);
                             });
                         });
                     });
@@ -1926,7 +1931,7 @@ void launch_opt_rms_rope(
                                     gamma_q, gamma_k,
                                     residual_q_ptr, residual_k_ptr,
                                     eps, num_tokens, num_heads, num_kv_heads,
-                                    threads_per_token, tokens_per_block, use_fp8_e4m3
+                                    threads_per_token, tokens_per_block, use_fp8_e4m3, cache_capacity
                                 );
                             });
                         });
@@ -1952,7 +1957,7 @@ void launch_opt_rms_rope(
                                     gamma_q, gamma_k,
                                     residual_q_ptr, residual_k_ptr,
                                     eps, num_tokens, num_heads, num_kv_heads,
-                                    threads_per_token, tokens_per_block, use_fp8_e4m3
+                                    threads_per_token, tokens_per_block, use_fp8_e4m3, cache_capacity
                                 );
                             });
                         });
@@ -2431,7 +2436,8 @@ __global__ void mimo_v2_split_rope_vscale_kv_store_kernel(
     bool has_v_cache_scale,
     bool is_neox,
     bool has_cache,
-    bool use_fp8_e4m3) {
+    bool use_fp8_e4m3,
+    int64_t cache_capacity) {
   constexpr int VEC = 16 / sizeof(scalar_t);
   using LoadT = at::native::memory::aligned_vector<scalar_t, VEC>;
 
@@ -2534,7 +2540,8 @@ __global__ void mimo_v2_split_rope_vscale_kv_store_kernel(
     bool write_cache = has_cache;
     if (has_cache) {
       cache_loc = kv_cache_loc[token_idx];
-      write_cache = cache_loc >= 0;
+      write_cache = cache_loc >= 0 &&
+                    static_cast<int64_t>(cache_loc) < cache_capacity;
     }
     const float inv_k_cache_scale =
         has_k_cache_scale ? 1.0f / k_cache_scale[0] : 1.0f;
@@ -2677,7 +2684,8 @@ __global__ void mimo_v2_split_rope_vscale_kv_store_kernel(
   bool write_cache = has_cache;
   if (has_cache) {
     cache_loc = kv_cache_loc[token_idx];
-    write_cache = cache_loc >= 0;
+    write_cache = cache_loc >= 0 &&
+                  static_cast<int64_t>(cache_loc) < cache_capacity;
   }
 //   const float inv_v_cache_scale =
 //       has_v_cache_scale ? 1.0f / v_cache_scale : 1.0f;
@@ -2811,6 +2819,10 @@ void launch_mimo_v2_split_rope_vscale_kv_store(
     v_stride_d = v_buffer.stride(2);
   }
 
+  // Row-addressed store: loc indexes k_buffer's first dimension directly.
+  const int64_t cache_capacity =
+      has_cache ? static_cast<int64_t>(k_buffer.size(0)) : 0;
+
   const float* k_cache_scale_ptr =
     k_cache_scale.has_value()
         ? k_cache_scale->data_ptr<float>()
@@ -2859,7 +2871,8 @@ void launch_mimo_v2_split_rope_vscale_kv_store(
           v_cache_scale.has_value(),
           is_neox,
           has_cache,
-          use_fp8_e4m3);
+          use_fp8_e4m3,
+          cache_capacity);
 }
 
 void mimo_v2_split_rope_vscale_kv_store(
