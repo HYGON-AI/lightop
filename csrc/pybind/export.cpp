@@ -198,6 +198,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #include <c10/macros/Macros.h>
 #include <c10/hip/HIPStream.h>
 #include <hip/hip_runtime_api.h>
+#include <variant>
 #include <vector>
 #include <optional>
 
@@ -1418,6 +1419,7 @@ std::optional<torch::Tensor> scaled_mm(
 namespace {
 namespace hip_bindings {
 using T = const at::Tensor&;
+using Optional = const std::optional<at::Tensor>&;
 
 hipStream_t stream(T t) {
     TORCH_CHECK(t.is_cuda() && t.get_device() == c10::cuda::current_device(),
@@ -1434,6 +1436,65 @@ U* ptr(T t) {
     TORCH_CHECK(t.is_cuda() && t.get_device() == c10::cuda::current_device() && t.numel(),
                 "Expected nonempty tensors on the current HIP device");
     return static_cast<U*>(t.data_ptr());
+}
+
+void buffer(T t, T ref, at::ScalarType dtype, int64_t size) {
+    TORCH_CHECK(t.device() == ref.device() && t.scalar_type() == dtype &&
+                t.is_contiguous() && t.numel() == size && uintptr_t(t.data_ptr()) % 16 == 0,
+                "Invalid TP communication tensor");
+}
+
+struct FabricContext {
+    lightop::communication::tp::PeerGroup group;
+    int device, rank;
+};
+using Transport = std::variant<at::Tensor, FabricContext>;
+
+lightop::communication::tp::PeerGroup addresses(const Transport& transport, T ref, int rank, int required = 0) {
+    if (const auto* fabric = std::get_if<FabricContext>(&transport)) {
+        TORCH_CHECK(fabric->rank == rank && fabric->device == ref.get_device() &&
+                    (!required || required == fabric->group.world), "Mismatched TP Fabric context");
+        return fabric->group;
+    }
+    T peers = std::get<at::Tensor>(transport);
+    auto world = peers.numel();
+    TORCH_CHECK((world == 2 || world == 4 || world == 8) && rank >= 0 && rank < world &&
+                (!required || required == world), "Invalid TP rank");
+    buffer(peers, ref, at::kLong, world);
+    return {ptr<uintptr_t>(peers), 0, 0, int(world)};
+}
+
+int norm_args(T residual, T weight, T summed, T q, T scales, int ranks) {
+    TORCH_CHECK(residual.dim() == 2 && residual.size(1) == 4096 &&
+                residual.scalar_type() == at::kFloat && residual.stride(1) == 1 &&
+                residual.stride(0) >= 4096 && residual.stride(0) <= INT_MAX &&
+                residual.stride(0) % 4 == 0 && uintptr_t(residual.data_ptr()) % 16 == 0 &&
+                residual.size(0) > 0 && residual.size(0) <= INT_MAX / residual.stride(0),
+                "Invalid TP residual");
+    buffer(weight, residual, at::kFloat, 4096);
+    buffer(summed, residual, at::kFloat, residual.numel());
+    buffer(q, residual, at::kChar, residual.numel() * ranks);
+    buffer(scales, residual, at::kFloat, residual.size(0) * ranks);
+    return residual.size(0);
+}
+
+void* owner_args(T x, T routed, T residual, Optional counters) {
+    buffer(x, residual, at::kBFloat16, residual.numel());
+    buffer(routed, residual, at::kBFloat16, residual.numel());
+    if (!counters) return nullptr;
+    buffer(*counters, residual, at::kInt, 2);
+    return counters->data_ptr();
+}
+
+void rs(const Transport& peers, int rank, T residual, T w, T summed, T norm, T q, T scales,
+        float eps, int offset, bool defer) {
+    auto s = stream(residual);
+    int rows = norm_args(residual, w, summed, q, scales, 1);
+    buffer(norm, residual, at::kBFloat16, residual.numel());
+    lightop::communication::tp::rs_norm_out(s, addresses(peers, residual, rank, 4), rank, residual.data_ptr(),
+        w.data_ptr(), summed.data_ptr(), norm.data_ptr(), q.data_ptr(), scales.data_ptr(),
+        rows, residual.stride(0), eps, offset, defer);
+    check(hipGetLastError());
 }
 
 void bind_step5_packed(pybind11::module_& m) {
@@ -1469,11 +1530,66 @@ void bind_step5_packed(pybind11::module_& m) {
             ptr<u8>(q), ptr<u8>(k), ptr<u8>(v), stream(x)));
     });
 }
+
+void bind_tp_collectives(pybind11::module_& m) {
+    using namespace lightop::communication::tp;
+    pybind11::class_<FabricContext>(m, "_TpFabricContext", pybind11::module_local());
+    m.def("tp_fabric_available", &fabric_available);
+    m.def("tp_fabric_context", [](pybind11::object ar) {
+        auto buffer = ar.attr("_pool")["input"];
+        const int world = ar.attr("world_size").cast<int>();
+        const int rank = ar.attr("rank").cast<int>();
+        const auto handle = ar.attr("_ptr").cast<uintptr_t>();
+        const auto data = buffer.attr("data_ptr").cast<uintptr_t>();
+        const auto device = ar.attr("device").attr("index").cast<int>();
+        TORCH_CHECK(fabric_available() && ar.attr("transport").cast<std::string>() == "fabric" &&
+                    world == 4 && rank >= 0 && rank < world && data && handle &&
+                    buffer.attr("uncached").cast<bool>() && buffer.attr("max_size").cast<size_t>() >= (32 << 20) &&
+                    device == c10::cuda::current_device(), "Invalid TP Fabric transport");
+        return FabricContext{{nullptr, handle, data, world}, device, rank};
+    }, pybind11::keep_alive<0, 1>());
+    m.def("tp_rs_norm", &rs);
+    m.def("tp_quant_gather", [](const Transport& peers, int rank, T out, T scales, int rows) {
+        auto s = stream(out);
+        TORCH_CHECK(out.dim() == 2 && out.size(0) > 0 && out.size(1) > 0 &&
+                    out.numel() <= INT_MAX && rows > 0 && rows <= (4 << 20) / (out.size(1) + 16),
+                    "Invalid TP quant gather shape");
+        buffer(out, out, at::kChar, out.numel());
+        buffer(scales, out, at::kFloat, out.size(0));
+        const auto group = addresses(peers, out, rank);
+        dispatch_quant_gather(
+            s, group, rank, group.world,
+            out.data_ptr(), scales.data_ptr(), rows, out.size(1), out.size(0));
+        check(hipGetLastError());
+    });
+    m.def("tp_owner_add_norm", [](T x, T routed, T r, T w, T summed, T q, T scales,
+                                      Optional counters, float eps) {
+        auto s = stream(r);
+        int rows = norm_args(r, w, summed, q, scales, 1);
+        owner_add_norm_out(
+            s, x.data_ptr(), routed.data_ptr(), r.data_ptr(), w.data_ptr(), summed.data_ptr(),
+            q.data_ptr(), scales.data_ptr(), owner_args(x, routed, r, counters), rows, r.stride(0), eps);
+        check(hipGetLastError());
+    });
+    m.def("tp_owner_gather_release", [](const Transport& peers, int rank, T x, T routed, T r, T w, T summed, T q,
+                                            T scales, Optional counters, float eps, int offset,
+                                            bool defer, int replicas) {
+        auto s = stream(r);
+        TORCH_CHECK(replicas == 1 || replicas == 2, "Invalid TP replicas");
+        int rows = norm_args(r, w, summed, q, scales, 4);
+        owner_gather_release_out(
+            s, addresses(peers, r, rank, 4), rank, x.data_ptr(), routed.data_ptr(),
+            r.data_ptr(), w.data_ptr(), summed.data_ptr(), q.data_ptr(), scales.data_ptr(),
+            owner_args(x, routed, r, counters), rows, r.stride(0), eps, offset, defer, replicas);
+        check(hipGetLastError());
+    });
+}
 }  // namespace hip_bindings
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   hip_bindings::bind_step5_packed(m);
+  hip_bindings::bind_tp_collectives(m);
   m.def("fill_swa_ring_mapping", &lightop::dsv41::fill_swa_ring_mapping,
         py::arg("mapping"), py::arg("requests"), py::arg("prefixes"),
         py::arg("table"), py::arg("positions") = py::none(),

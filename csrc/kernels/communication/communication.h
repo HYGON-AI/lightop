@@ -4,6 +4,7 @@
 #pragma once
 
 #include <ATen/ATen.h>
+#include <hip/hip_runtime_api.h>
 
 #include <cstdint>
 #include <optional>
@@ -63,5 +64,30 @@ void multinode_all_gather(const at::Tensor& output, const at::Tensor& shard,
 void vocab_embedding_scatter(const at::Tensor& ids, const at::Tensor& weight,
                              const at::Tensor& peers, int64_t vocab_start, int64_t vocab_end,
                              int64_t vocab_size, int64_t rank, int64_t waves);
+
+namespace tp {
+// Opaque AITER handle and registered input owned by the TP group.
+// Keep AITER headers out of the public API and ordinary IPC builds.
+struct PeerGroup {
+    const uintptr_t* ipc;
+    uintptr_t handle, input;
+    int world;
+};
+bool fabric_available();
+
+void owner_add_norm_out(
+    hipStream_t stream, void* x, void* routed, void* residual, void* weight, void* summed,
+    void* quant, void* scales, void* counters, int rows, int stride, float eps);
+void owner_gather_release_out(
+    hipStream_t stream, PeerGroup group, int rank, void *shared, void *routed,
+    void *residual, void *weight, void *summed, void *result, void *scales, void *counters,
+    int rows, int stride, float eps, int offset, bool defer_end, int replicas);
+void dispatch_quant_gather(
+    hipStream_t stream, PeerGroup group, int rank, int world, void *output, void *scales,
+    int rows, int width, int tokens);
+void rs_norm_out(hipStream_t stream, PeerGroup group, int rank, void *residual,
+                 void *weight, void *summed, void *norm, void *quant, void *scales, int rows,
+                 int residual_stride, float eps, int offset, bool defer_end);
+}  // namespace tp
 
 }  // namespace lightop::communication
