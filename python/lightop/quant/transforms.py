@@ -14,6 +14,8 @@ from .. import op
 
 _rope = getattr(op, "rope_per_token_quant_out", None)
 _scale = getattr(op, "scale_per_token_quant_int8_out", None)
+_grouped = getattr(op, "grouped_per_token_quant_int8_out", None)
+_int8_major = getattr(op, "rope_per_token_quant_supports_int8_group_major", False)
 
 
 # Shape calibration is independent of model and decode-stage names. Unknown
@@ -53,6 +55,29 @@ def is_transform_quant_available():
     return _rope is not None and _scale is not None
 
 
+def is_grouped_int8_quant_available():
+    """Return whether both group-major INT8 transforms are installed."""
+    return _rope is not None and _int8_major and _grouped is not None
+
+
+def grouped_per_token_quant_int8(input):
+    """Reduce contiguous BF16 [8,T,1024] across all eight groups per token.
+
+    Nonempty inputs require a wave64 device and a 16-byte aligned address.
+    Returns contiguous token-major INT8 [T,8192] and FP32 [T,1]. Same
+    absmax floor (1e-10) and nearest-even rounding as per_token_quant_int8.
+    """
+    if _grouped is None:
+        raise RuntimeError("native grouped INT8 quantization is unavailable")
+    if input.ndim != 3 or input.shape[0] != 8 or input.shape[2] != 1024:
+        raise ValueError("input must be [8,T,1024]")
+    tokens = input.shape[1]
+    quantized = torch.empty((tokens, 8192), device=input.device, dtype=torch.int8)
+    scales = torch.empty((tokens, 1), device=input.device, dtype=torch.float32)
+    _grouped(input, quantized, scales)
+    return quantized, scales
+
+
 def rope_per_token_quant(
     input,
     frequencies,
@@ -75,7 +100,7 @@ def rope_per_token_quant(
     with a 1e-10 absmax floor; E4M3 uses absmax/448, including zero scale for
     zero rows. Supported output dtypes are torch.int8 and torch.float8_e4m3fn.
 
-    Return quantized [T,G,H/G*D] and FP32 [T,G,1]. With FP8, group_major=True
+    Return quantized [T,G,H/G*D] and FP32 [T,G,1]. Setting group_major=True
     instead writes [G,T,H/G*D] and [G,T,1] directly. output_pitch can pad each
     quantized row. Source storage and padding are preserved. Complete group
     widths are at most 16384, with positive/even head and rotary dimensions.
@@ -89,8 +114,8 @@ def rope_per_token_quant(
         raise RuntimeError("native RoPE+quant extension is not installed")
     if dtype not in (torch.int8, torch.float8_e4m3fn):
         raise ValueError("dtype must be torch.int8 or torch.float8_e4m3fn")
-    if group_major and dtype != torch.float8_e4m3fn:
-        raise ValueError("group_major requires FP8 output")
+    if group_major and dtype == torch.int8 and not _int8_major:
+        raise RuntimeError("installed extension lacks INT8 group-major RoPE")
     if input.ndim != 3 or groups <= 0 or input.shape[1] % groups:
         raise ValueError("input must be [T,H,D] with H divisible by groups")
     tokens, heads, dim = input.shape

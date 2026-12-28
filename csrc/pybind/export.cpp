@@ -758,6 +758,9 @@ void ep_fused_smooth_quant_scatter(
 void per_token_dynamic_quant_int8(torch::Tensor& out, torch::Tensor const& input, torch::Tensor& scales, torch::Tensor const& smoothscale, bool round_after_smooth, double limit);
 bool try_stage_moe_int8_out(const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&);
 void per_token_quant_int8_minimax_out(torch::Tensor&, const torch::Tensor&, torch::Tensor&, int64_t);
+#ifdef USE_ROCM
+void grouped_per_token_quant_int8_out(const torch::Tensor &, torch::Tensor &, torch::Tensor &);
+#endif
 void rope_per_token_quant_out(const torch::Tensor &, const torch::Tensor &,
                               const torch::Tensor &, torch::Tensor &,
                               torch::Tensor &, int64_t, int64_t, bool,
@@ -2311,6 +2314,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("round_after_smooth") = false,
       py::arg("limit") = -1.0);
   m.def("rope_per_token_quant_out", &at::native::rope_per_token_quant_out);
+  m.attr("rope_per_token_quant_supports_int8_group_major") = true;
+#ifdef USE_ROCM
+  m.def("grouped_per_token_quant_int8_out", &at::native::grouped_per_token_quant_int8_out);
+#endif
   m.def("scale_per_token_quant_int8_out",
         &at::native::scale_per_token_quant_int8_out);
   m.def("try_stage_moe_int8_out", &at::native::try_stage_moe_int8_out);

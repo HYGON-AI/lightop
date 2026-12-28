@@ -128,6 +128,119 @@ def equal(actual, expected):
         )
 
 
+@pytest.mark.parametrize(
+    "tokens,groups,heads,dim,pad,dtype,inverse",
+    [
+        (0, 8, 64, 512, 0, torch.bfloat16, True),
+        (1, 8, 64, 512, 64, torch.bfloat16, True),
+        (35, 3, 6, 128, 12, torch.bfloat16, True),
+        (35, 3, 6, 128, 12, torch.bfloat16, False),
+        (35, 3, 6, 128, 12, torch.float16, True),
+        (35, 3, 6, 128, 12, torch.float16, False),
+        (4096, 8, 64, 512, 0, torch.bfloat16, True),
+    ],
+)
+@pytest.mark.parametrize("position_dtype", [torch.int32, torch.int64])
+def test_rope_int8_group_major(
+    tokens, groups, heads, dim, pad, dtype, inverse, position_dtype
+):
+    torch.manual_seed(1226)
+    x = torch.randn(tokens, heads + 1, dim + 8, device="cuda", dtype=dtype)
+    x = x[:, :heads, :dim]
+    angles = torch.randn(8192, 32, device="cuda")
+    f = torch.polar(torch.ones_like(angles), angles)
+    p = torch.arange(tokens, device="cuda", dtype=position_dtype) * 2
+    pitch = heads // groups * dim + pad
+    if tokens:
+        # Rotation only touches the last 64 channels. Input quantization
+        # must preserve ties away from zero, including both signs.
+        x[0].zero_()
+        x[0, 0, :3] = torch.tensor([127.0, 0.5, -0.5], device="cuda")
+    ref = rope_per_token_quant(x, f, p, groups, 64, inverse, pitch)
+    actual = rope_per_token_quant(x, f, p, groups, 64, inverse, pitch, group_major=True)
+    equal(actual, tuple(z.transpose(0, 1) for z in ref))
+    if tokens:
+        assert actual[0].stride(1) == pitch
+        assert actual[0][0, 0, :3].tolist() == [127, 1, -1]
+
+
+def test_grouped_int8_quant_rejects_misaligned_buffers():
+    from lightop import op
+
+    if not torch.version.hip:
+        pytest.skip("HCU quantization")
+    # Keep the views contiguous and shift only one buffer by one element.
+    x = torch.empty(8193, device="cuda", dtype=torch.bfloat16)
+    q = torch.empty(8193, device="cuda", dtype=torch.int8)
+    s = torch.empty((1, 1), device="cuda", dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="16-byte"):
+        op.grouped_per_token_quant_int8_out(
+            x[1:].view(8, 1, 1024), q[:-1].view(1, 8192), s
+        )
+    with pytest.raises(RuntimeError, match="8-byte"):
+        op.grouped_per_token_quant_int8_out(
+            x[:-1].view(8, 1, 1024), q[1:].view(1, 8192), s
+        )
+    # Slicing an FP32 tensor preserves 4-byte alignment. Offset its storage instead.
+    raw = torch.empty(5, device="cuda", dtype=torch.uint8)
+    misaligned = s.new_empty(0).set_(raw.untyped_storage()[1:], 0, (1, 1))
+    assert misaligned.data_ptr() % 4 == 1
+    with pytest.raises(RuntimeError, match="scales must be 4-byte aligned"):
+        op.grouped_per_token_quant_int8_out(
+            x[:-1].view(8, 1, 1024), q[:-1].view(1, 8192), misaligned
+        )
+
+
+def test_grouped_int8_quant_layout_and_replay():
+    from lightop import op
+    from lightop.quant import (
+        grouped_per_token_quant_int8,
+        is_grouped_int8_quant_available,
+        per_token_quant_int8,
+    )
+
+    if not torch.version.hip:
+        pytest.skip("HCU quantization")
+    assert is_grouped_int8_quant_available()
+    torch.manual_seed(1227)
+    y = torch.empty((8, 4096, 1024), device="cuda", dtype=torch.bfloat16)
+    q, s = grouped_per_token_quant_int8(y[:, :0, :])
+    assert q.shape == (0, 8192) and s.shape == (0, 1)
+    with pytest.raises(ValueError):
+        grouped_per_token_quant_int8(y.transpose(0, 1))
+    with pytest.raises(RuntimeError):
+        grouped_per_token_quant_int8(y[:, :2])
+    with pytest.raises(RuntimeError):
+        grouped_per_token_quant_int8(y[:, :2].float())
+    with pytest.raises(RuntimeError):
+        op.grouped_per_token_quant_int8_out(y, q, s)
+    if torch.cuda.get_device_properties(y.device).warp_size != 64:
+        with pytest.raises(RuntimeError, match="wave64"):
+            grouped_per_token_quant_int8(y)
+        return
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        y.normal_()
+        grouped_per_token_quant_int8(y)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            output = grouped_per_token_quant_int8(y)
+        for group in (0, 3, 7):
+            y.normal_()
+            y[:, 0:2].zero_()
+            y[group, 1, 0] = 127.0
+            y[(group + 1) % 8, 1, :4] = torch.tensor(
+                [0.5, -0.5, 1.5, -1.5], device="cuda"
+            )
+            ref = per_token_quant_int8(y.transpose(0, 1).contiguous().view(4096, 8192))
+            graph.replay()
+            equal(output, ref)
+            lo = (group + 1) % 8 * 1024
+            assert output[0][1, lo : lo + 4].tolist() == [0, 0, 2, -2]
+    stream.synchronize()
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize(
     "shape,groups,rd,pad",

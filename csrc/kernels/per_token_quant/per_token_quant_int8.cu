@@ -134,7 +134,7 @@ __global__ void per_token_quant_int8_bf16_k128_kernel(
 }
 
 #ifdef USE_ROCM
-template<int Width, int Threads>
+template<int Width, int Threads, int GroupWidth = 0>
 __global__ __launch_bounds__(Threads) void per_token_quant_int8_bf16_wide_kernel(
         const c10::BFloat16* __restrict__ input, int8_t* __restrict__ output,
         float* __restrict__ scales) {
@@ -151,7 +151,15 @@ __global__ __launch_bounds__(Threads) void per_token_quant_int8_bf16_wide_kernel
     for (int i = 0; i < chunks; ++i) {
         const int column = (i * Threads + thread) * vector_width;
         if (column < Width) {
-            const auto packed = *reinterpret_cast<const InputVector*>(input + row_offset + column);
+            int64_t offset = row_offset + column;
+            if constexpr (GroupWidth != 0) {
+                // Read [group, token, channel] directly. All groups in this
+                // block still share a single scale, and stores are token-major.
+                static_assert(Width % GroupWidth == 0 && GroupWidth % vector_width == 0);
+                offset = (int64_t(column / GroupWidth) * gridDim.x + blockIdx.x) *
+                         GroupWidth + column % GroupWidth;
+            }
+            const auto packed = *reinterpret_cast<const InputVector*>(input + offset);
 #pragma unroll
             for (int j = 0; j < vector_width / 2; ++j) {
                 const uint32_t bits = packed.val[j];
@@ -678,12 +686,17 @@ __global__ __launch_bounds__(THREADS) void rope_per_token_quant_int8_kernel(
     const Position *__restrict__ positions, int8_t *__restrict__ quantized,
     float *__restrict__ scales, int groups, int heads_per_group, int head_dim,
     int rope_dim, int64_t token_stride, int64_t head_stride,
-    int64_t frequency_stride, int64_t output_pitch) {
+    int64_t frequency_stride, int64_t output_pitch, int tokens,
+    bool group_major) {
+  const int group_count = GROUPS ? GROUPS : groups;
+  const int row = blockIdx.x;
+  const int output_row =
+      group_major ? (row % group_count) * tokens + row / group_count : row;
   rope_quant_body<Scalar, Position, WIDTH, THREADS, INVERSE, HEAD_DIM, ROPE_DIM,
                   GROUPS>(input, frequencies, positions, quantized, scales,
                           groups, heads_per_group, head_dim, rope_dim,
                           token_stride, head_stride, frequency_stride,
-                          output_pitch, blockIdx.x);
+                          output_pitch, output_row);
 }
 
 template <typename Scalar, typename Position, int WIDTH, int THREADS,
@@ -834,7 +847,8 @@ void launch_rope_quant(const torch::Tensor &input,
             positions.data_ptr<Position>(), quantized.data_ptr<int8_t>(),      \
             scales.data_ptr<float>(), groups, input.size(1) / groups,          \
             input.size(2), rope_dim, input.stride(0), input.stride(1),         \
-            frequencies.stride(0) * 2, quantized.stride(1));                   \
+            frequencies.stride(0) * 2, quantized.stride(1),                    \
+            input.size(0), group_major);                                       \
   }
 
 #define LAUNCH_ROPE(WIDTH) LAUNCH_ROPE_IMPL(WIDTH, 0, 0)
@@ -973,6 +987,43 @@ void launch_scale_quant(const torch::Tensor &accum,
 
 } // namespace
 
+#ifdef USE_ROCM
+void grouped_per_token_quant_int8_out(
+    const torch::Tensor &input, torch::Tensor &quantized, torch::Tensor &scales) {
+  TORCH_CHECK(input.is_cuda() && input.dim() == 3 &&
+                  input.size(0) == 8 && input.size(2) == 1024 &&
+                  input.scalar_type() == at::kBFloat16 && input.is_contiguous(),
+              "input must be contiguous GPU BF16 [8,T,1024]");
+  const int64_t tokens = input.size(1);
+  TORCH_CHECK(tokens <= std::numeric_limits<int>::max(), "too many tokens");
+  check_fusion_tensor(quantized, input, at::kChar, "quantized");
+  check_fusion_tensor(scales, input, at::kFloat, "scales");
+  TORCH_CHECK(quantized.is_contiguous() && quantized.dim() == 2 &&
+                  quantized.size(0) == tokens && quantized.size(1) == 8192,
+              "quantized must be contiguous [T,8192]");
+  TORCH_CHECK(scales.is_contiguous() && scales.dim() == 2 &&
+                  scales.size(0) == tokens && scales.size(1) == 1,
+              "scales must be contiguous [T,1]");
+  if (tokens == 0)
+    return;
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(input.data_ptr()) % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(quantized.data_ptr()) % 8 == 0,
+              "input and quantized need 16-byte and 8-byte alignment");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(scales.data_ptr()) % 4 == 0,
+              "scales must be 4-byte aligned");
+  check_fusion_outputs({input}, {quantized, scales});
+  const at::cuda::OptionalCUDAGuard guard(device_of(input));
+  const auto *props = at::cuda::getDeviceProperties(input.get_device());
+  TORCH_CHECK(props->warpSize == 64,
+              "grouped BF16 per-token INT8 quantization requires wave64");
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  per_token_quant_int8_bf16_wide_kernel<8192, 256, 1024>
+      <<<tokens, 256, 0, stream>>>(input.data_ptr<c10::BFloat16>(),
+                                  quantized.data_ptr<int8_t>(), scales.data_ptr<float>());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+#endif
+
 void rope_per_token_quant_out(
     const torch::Tensor &input, const torch::Tensor &frequencies,
     const torch::Tensor &positions, torch::Tensor &quantized,
@@ -981,7 +1032,6 @@ void rope_per_token_quant_out(
   const bool fp8 = quantized.scalar_type() == at::kFloat8_e4m3fn;
   TORCH_CHECK(fp8 || quantized.scalar_type() == at::kChar,
               "quantized dtype must be INT8 or E4M3");
-  TORCH_CHECK(!group_major || fp8, "group_major requires FP8 output");
   TORCH_CHECK(input.is_cuda() && input.dim() == 3,
               "input must be a GPU [tokens,heads,head_dim] tensor");
   TORCH_CHECK(input.scalar_type() == at::kBFloat16 ||
@@ -1017,7 +1067,7 @@ void rope_per_token_quant_out(
           quantized.size(0) == (group_major ? groups : input.size(0)) &&
           quantized.size(1) == (group_major ? input.size(0) : groups) &&
           quantized.size(2) == width &&
-          ((fp8 && quantized.is_contiguous()) ||
+          (quantized.numel() == 0 || (fp8 && quantized.is_contiguous()) ||
            (quantized.stride(2) == 1 && quantized.stride(1) >= width &&
             quantized.stride(0) == quantized.size(1) * quantized.stride(1))),
       "quantized must match the token/group layout with optional row padding");
