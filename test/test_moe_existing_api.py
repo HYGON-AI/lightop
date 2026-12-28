@@ -159,6 +159,7 @@ ROUTING_APIS = [
 
 EXPERT_PARALLEL_APIS = [
     "ep_permute_int8_small",
+    "shared_gateup_int8_epilogue",
     "ep_build_m_indices",
     "ep_gather",
     "ep_scatter",

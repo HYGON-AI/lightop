@@ -28,6 +28,7 @@ from .expert_parallel import (
     moe_gather_sp_res_range,
     moe_gather_should_apply_residual,
     ep_permute_int8_small,
+    shared_gateup_int8_epilogue,
 )
 from .gemm import (
     moe_gemm_w16a16,
@@ -101,6 +102,7 @@ __all__ = [
     "group_matmul_swiglu_quant",
     "build_src_to_dst",
     "ep_permute_int8_small",
+    "shared_gateup_int8_epilogue",
     "bf16_router_gemm",
     "bf16_mega_gate_hcu",
     "ep_build_m_indices",
