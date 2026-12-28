@@ -193,6 +193,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #include "lmslimquant_native/hipblaslt/blaslt_w8a8_gemm_v2.hpp"
 #include "sampling/sampling.h"
 #include "sampling/markov_gemv_argmax.h"
+#include "mqa_logits/mqa_logits_ext.h"
 namespace lightop::cp_output {
 void interleave_rows_(at::Tensor, int64_t, const at::Tensor&);
 void make_interleave_plan_(at::Tensor, int64_t, int64_t);
@@ -1525,6 +1526,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("KV_scale") = torch::nullopt, 
       py::arg("clean_logits") = true,
       py::arg("D_out") = torch::nullopt);
+  m.def("mqa_logits_ext", &at::native::mqa_logits_ext, "gfx946 FP8/MXFP4 MQA extension",
+      py::arg("q"), py::arg("q_scale"),
+      py::arg("k"), py::arg("k_scale"),
+      py::arg("weights"), py::arg("ks"), py::arg("ke"),
+      py::arg("max_seqlen_k"), py::arg("clean_logits") = false);
   m.def("get_paged_mqa_logits_metadata", &lightop::deep_gemm::get_paged_mqa_logits_metadata,"get_paged_mqa_logits_metadata");
   m.def("dsv41_mqa_query_lens", &lightop::fp4_mqa::dsv41_mqa_query_lens,
         py::arg("extend_start_loc"), py::arg("extend_seq_lens"),
