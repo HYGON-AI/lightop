@@ -71,3 +71,15 @@ def get_CUs():
         raise RuntimeError(f"Get HCU CUs from rocminfo failed {str(e)}")
 CUs = get_CUs()
 os.environ["LIGHTOP_GPU_CUS"] = CUs
+
+
+def check_step5_device(x, *others):
+    """Validate packed Step5 tensors without reading device data during graph capture."""
+    import torch
+
+    if not x.is_cuda or any(t.device != x.device for t in others):
+        raise ValueError("Step5 expects tensors on one HIP device")
+    if x.device.index != torch.cuda.current_device():
+        raise ValueError("Step5 tensors must be on the current device")
+    if not torch.cuda.get_device_properties(x.device).gcnArchName.startswith("gfx938"):
+        raise RuntimeError("Step5 packed kernels require gfx938")

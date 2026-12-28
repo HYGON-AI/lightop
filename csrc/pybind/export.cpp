@@ -196,6 +196,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #include "../mqa_logits/sparse/prefill_sparse_fusion.h"
 #include <ATen/ATen.h>
 #include <c10/macros/Macros.h>
+#include <c10/hip/HIPStream.h>
+#include <hip/hip_runtime_api.h>
 #include <vector>
 #include <optional>
 
@@ -217,6 +219,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #include "../kernels/sampling/sampling.h"
 #include "../kernels/sampling/markov_gemv_argmax.h"
 #include "../kernels/communication/communication.h"
+#include "../kernels/step5.h"
 namespace lightop::cp_output {
 void interleave_rows_(at::Tensor, int64_t, const at::Tensor&);
 void make_interleave_plan_(at::Tensor, int64_t, int64_t);
@@ -1412,7 +1415,39 @@ std::optional<torch::Tensor> scaled_mm(
     int solution);
 }
 
+namespace {
+namespace hip_bindings {
+using T = const at::Tensor&;
+
+hipStream_t stream(T t) {
+    TORCH_CHECK(t.is_cuda() && t.get_device() == c10::cuda::current_device(),
+                "Expected tensors on the current HIP device");
+    return c10::cuda::getCurrentCUDAStream(t.get_device()).stream();
+}
+
+void check(int status) {
+    TORCH_CHECK(!status, "HIP launch: ", hipGetErrorString(static_cast<hipError_t>(status)));
+}
+
+template <typename U>
+U* ptr(T t) {
+    TORCH_CHECK(t.is_cuda() && t.get_device() == c10::cuda::current_device() && t.numel(),
+                "Expected nonempty tensors on the current HIP device");
+    return static_cast<U*>(t.data_ptr());
+}
+
+void bind_step5_packed(pybind11::module_& m) {
+    // Packed tensor layout checks and temporary allocation live in the Python attention and MoE wrappers.
+    m.def("step5_router_shared_gateup", [](T x, T xq, T router, T shared, T parts) {
+        check(step5_router_shared_gateup(ptr<short>(x), ptr<signed char>(xq), ptr<void>(router),
+              ptr<void>(shared), ptr<int>(parts), x.size(0), stream(x)));
+    });
+}
+}  // namespace hip_bindings
+}  // namespace
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  hip_bindings::bind_step5_packed(m);
   m.def("fill_swa_ring_mapping", &lightop::dsv41::fill_swa_ring_mapping,
         py::arg("mapping"), py::arg("requests"), py::arg("prefixes"),
         py::arg("table"), py::arg("positions") = py::none(),
