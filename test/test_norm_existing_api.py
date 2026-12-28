@@ -21,6 +21,7 @@ EXISTING_NORM_APIS = [
     "fused_rms_norm_contiguous",
     "gemma_fused_add_rmsnorm",
     "gemma_rms_norm_per_token_fp8_quant",
+    "gemma_rms_norm_per_token_int8_quant",
     "gemma_rmsnorm",
     "GroupNorm",
     "LayerNorm",
@@ -50,6 +51,9 @@ NATIVE_NORM_APIS = [
     "rms_norm_no_weight",
     "rms_norm_opt",
     "rmsnorm_forward_autograd",
+] + [
+    name for name in ("dsv41_pool_adjacent_rows", "index_max4_norm", "exact_rms_norm")
+    if hasattr(lightop_native, name)
 ]
 
 
@@ -66,4 +70,4 @@ def test_native_norm_api_is_direct_binding(name):
 def test_norm_public_api_inventory():
     assert set(lightop.norm.__all__) == set(
         EXISTING_NORM_APIS + NATIVE_NORM_APIS
-    ) | {"lm_faster_rmsquant"}
+    ) | {"lm_faster_rmsquant", "rmsnorm_int8_sinkhorn_out"}

@@ -5,6 +5,7 @@
 
 from importlib import import_module
 
+from ..step5_router_shared_gateup import step5_router_shared_gateup
 from .mega_gate import bf16_mega_gate_hcu
 from .router import bf16_router_gemm
 
@@ -27,6 +28,8 @@ from .expert_parallel import (
     moe_gather_build_inv_perm,
     moe_gather_sp_res_range,
     moe_gather_should_apply_residual,
+    ep_permute_int8_small,
+    shared_gateup_int8_epilogue,
 )
 from .gemm import (
     moe_gemm_w16a16,
@@ -96,9 +99,12 @@ def __getattr__(name):
 
 
 __all__ = [
+    "step5_router_shared_gateup",
     "group_matmul",
     "group_matmul_swiglu_quant",
     "build_src_to_dst",
+    "ep_permute_int8_small",
+    "shared_gateup_int8_epilogue",
     "bf16_router_gemm",
     "bf16_mega_gate_hcu",
     "ep_build_m_indices",

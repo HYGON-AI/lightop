@@ -7,6 +7,12 @@
 # on it because an installed extension may predate the current ABI.
 PAGED_MQA_LOGITS_FP4_ABI = 3
 
+from ..step5_dsa_sparse_attention import step5_dsa_sparse_attention
+from ..step5_swa_attention import (
+    step5_swa_attention_gate_quant,
+    step5_swa_qk_norm_rope_cache,
+    step5_swa_window_ranges,
+)
 from ..minimax31_decode_lt import minimax31_project_qkv
 from ..minimax_qk_norm_rope import (
     minimax_qk_norm_rope,
@@ -26,6 +32,7 @@ from .mqa import (
     dsv41_gather_index_k_int8,
     dsv41_indexer_rope_int8,
     flat_paged_mqa_top256_int8,
+    spec_indexer_logits,
     fp8_fp4_paged_sparse_mqa_logits,
     prefill_sparse_mqa_fused,
     sparse_fp8_fp4_paged_mqa_logits,
@@ -103,6 +110,10 @@ from .rope import (
 )
 
 __all__ = [
+    "step5_dsa_sparse_attention",
+    "step5_swa_attention_gate_quant",
+    "step5_swa_qk_norm_rope_cache",
+    "step5_swa_window_ranges",
     "fused_infer_attention",
     "dsv41_gather_index_k_int8",
     "dsv41_indexer_rope_int8",
@@ -110,6 +121,7 @@ __all__ = [
     "COMBINE_TOPK_SWA_INDICES_ABI",
     "combine_topk_swa_indices_hcu",
     "minimax31_project_qkv",
+    "spec_indexer_logits",
     "minimax_qk_norm_rope",
     "minimax_qk_norm_rope_fp8_cache",
     "supports_minimax_qk_norm_rope",
