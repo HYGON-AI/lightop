@@ -158,6 +158,7 @@ ROUTING_APIS = [
 
 
 EXPERT_PARALLEL_APIS = [
+    "ep_permute_int8_small",
     "ep_build_m_indices",
     "ep_gather",
     "ep_scatter",
@@ -331,4 +332,9 @@ def test_moe_public_api_inventory():
         + LMSLIM_MIGRATED_W4A16_APIS
         + LMSLIM_OPTIONAL_INT4_CUDA_APIS
     )
-    assert set(lightop.moe.__all__) == set(expected) | {"bf16_router_gemm"}
+    assert set(lightop.moe.__all__) == set(expected) | {
+        "bf16_router_gemm", "minimax31_shared_gate_up_w8a8",
+        "group_matmul", "group_matmul_swiglu_quant", "build_src_to_dst",
+        "group_matmul_gelu_quant", "group_matmul_gelu_quant_fp8",
+        "group_matmul_gelu_quant_int8", "moe_init_routing", "moe_finalize_routing",
+    }
