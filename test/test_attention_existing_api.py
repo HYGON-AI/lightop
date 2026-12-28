@@ -77,6 +77,15 @@ NEW_ATTENTION_APIS = [
 # These exports predate the direct INT8 Indexer path. Keep the inventory
 # explicit so a missing API is not hidden by deriving it from __all__.
 ADDITIONAL_ATTENTION_APIS = [
+    "spec_indexer_logits",
+    "fuse_mhc",
+    "prepare_fuse_mhc_weight",
+    "INVERSE_ROPE_TAIL_QUANT_LAYOUT_ABI",
+    "sampled_mqa_logits_top512_int8",
+    "sampled_fp4_mqa_top512",
+    "flat_paged_mqa_top256_int8",
+    "paged_mqa_logits_grouped_int8",
+    "paged_mqa_logits_grouped_int8_fused_tail",
     "COMBINE_TOPK_SWA_INDICES_ABI",
     "combine_topk_swa_indices_hcu",
     "fast_kpool_topk_transform_fused",
@@ -132,7 +141,11 @@ def test_attention_public_api_inventory():
         + ADDITIONAL_ATTENTION_APIS
         + DIRECT_INT8_INDEXER_APIS
     )
+    for name in ("swa_ring_slots", "mhc_combine_rmsnorm", "inverse_rope_tail_quant_int8"):
+        if hasattr(lightop_native, name):
+            expected.add(name)
     for name in (
+        "adaptive_top256_logical_ids", "ordered_top256_logical_ids", "ordered_mqa_logits_bf16",
         "dsv41_build_swa_token_ids", "dsv41_remap_indices_to_staging",
         "dsv41_ragged_topk_postprocess",
     ):
