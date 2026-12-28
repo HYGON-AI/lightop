@@ -215,3 +215,26 @@ for _name in ('spark_mla_rope_cat_store', 'indexer_q_rope_hadamard_quant', 'mla_
 
 __all__.append("flat_paged_mqa_top256_int8")
 
+from .kda import (
+    kda_causal_conv1d_varlen,
+    kda_decode,
+    kda_decode_verify,
+    kda_prefill,
+    kda_prefill_build_plan,
+    kda_prefill_workspace_bytes,
+    kda_rms_norm_gated,
+    kda_rms_norm_gated_mxfp8,
+    supports_kda,
+)
+
+__all__.extend([
+    "supports_kda",
+    "kda_causal_conv1d_varlen",
+    "kda_prefill_workspace_bytes",
+    "kda_prefill_build_plan",
+    "kda_prefill",
+    "kda_decode_verify",
+    "kda_decode",
+    "kda_rms_norm_gated",
+    "kda_rms_norm_gated_mxfp8",
+])
