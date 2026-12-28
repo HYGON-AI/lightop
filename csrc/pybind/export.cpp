@@ -1442,6 +1442,32 @@ void bind_step5_packed(pybind11::module_& m) {
         check(step5_router_shared_gateup(ptr<short>(x), ptr<signed char>(xq), ptr<void>(router),
               ptr<void>(shared), ptr<int>(parts), x.size(0), stream(x)));
     });
+    m.def("step5_dsa_sparse_attention", [](T q, T k, T v, T ids, T counts, T lens, T parts,
+                                         T scores, T out, T lse, float scale) {
+        auto s = stream(q);
+        check(step5_dsa_sparse_attention_split(q.size(0), parts.size(0), ids.size(1),
+            ptr<short>(q), ptr<u8>(k), ptr<u8>(v), ptr<ID>(ids), ptr<int>(counts),
+            ptr<int>(lens), ptr<float>(parts), ptr<float>(scores), scale * 1.4426950408889634f, s));
+        check(step5_dsa_sparse_attention_merge(parts.size(0), q.size(0) * 16, ptr<float>(parts),
+            ptr<float>(scores), ptr<short>(out), ptr<float>(lse), s));
+    });
+    m.def("step5_swa_window_ranges", [](T cu, T lens, T table, T plan) {
+        check(step5_swa_window_ranges(plan.size(0), cu.numel() - 1, ptr<int>(cu), ptr<int>(lens),
+            ptr<int>(table), table.stride(0), ptr<WindowRange>(plan), stream(cu)));
+    });
+    m.def("step5_swa_attention_gate_quant", [](T q, T k, T v, T cu, T lens, T table, T gate,
+                                              T out, T scales, T plan, double scale) {
+        check(step5_swa_attention_gate_quant(q.size(0), cu.numel() - 1, ptr<u8>(q), ptr<u8>(k),
+            ptr<u8>(v), ptr<int>(cu), ptr<int>(lens), ptr<int>(table), ptr<short>(gate),
+            ptr<signed char>(out), ptr<float>(scales), scale * 1.4426950408889634,
+            q.stride(0), table.stride(0), gate.stride(0), stream(q), ptr<WindowRange>(plan)));
+    });
+    m.def("step5_swa_qk_norm_rope_cache", [](T x, T pos, T qw, T kw, T cs, float eps, T slots,
+                                            T q, T k, T v) {
+        check(step5_swa_qk_norm_rope_cache(x.size(0), slots.numel(), x.stride(0), ptr<short>(x),
+            ptr<long>(pos), ptr<float>(qw), ptr<float>(kw), ptr<short>(cs), eps, ptr<long>(slots),
+            ptr<u8>(q), ptr<u8>(k), ptr<u8>(v), stream(x)));
+    });
 }
 }  // namespace hip_bindings
 }  // namespace

@@ -78,6 +78,10 @@ NEW_ATTENTION_APIS = [
 # explicit so a missing API is not hidden by deriving it from __all__.
 ADDITIONAL_ATTENTION_APIS = [
     "spec_indexer_logits",
+    "step5_dsa_sparse_attention",
+    "step5_swa_window_ranges",
+    "step5_swa_attention_gate_quant",
+    "step5_swa_qk_norm_rope_cache",
     "fuse_mhc",
     "prepare_fuse_mhc_weight",
     "INVERSE_ROPE_TAIL_QUANT_LAYOUT_ABI",
@@ -131,6 +135,20 @@ def test_paged_mqa_api_reuses_existing_wrapper(name):
 @pytest.mark.parametrize("name", NEW_ATTENTION_APIS[:3])
 def test_new_native_attention_api_is_direct_binding(name):
     assert getattr(lightop.attention, name) is getattr(lightop_native, name)
+
+
+def test_step5_attention_reexports():
+    from lightop import step5_dsa_sparse_attention as dsa
+    from lightop import step5_swa_attention as swa
+
+    for name, module in (
+        ("step5_dsa_sparse_attention", dsa),
+        ("step5_swa_window_ranges", swa),
+        ("step5_swa_attention_gate_quant", swa),
+        ("step5_swa_qk_norm_rope_cache", swa),
+    ):
+        assert getattr(lightop.attention, name) is getattr(module, name)
+        assert callable(getattr(lightop_native, name))
 
 
 def test_attention_public_api_inventory():
