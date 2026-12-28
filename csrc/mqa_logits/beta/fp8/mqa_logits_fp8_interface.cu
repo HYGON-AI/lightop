@@ -4,6 +4,7 @@
 #include "mqa_logits_fp8_interface.h"
 #include "mqa_logits_fp8_dispatch.h"
 #include "../memory.h"
+#include "../../ext/fp8/mqa_logits_ext_fp8_interface.h"
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <algorithm>
@@ -45,11 +46,11 @@ void check_disjoint(const ByteRows &out, const ByteRows &input, const char *name
 }
 } // namespace
 
-torch::Tensor mqa_logits_fp8(const torch::Tensor &Q, const torch::Tensor &K,
-                             const torch::Tensor &weights, const torch::Tensor &ks,
-                             const torch::Tensor &ke, int m, int n, int h, int d,
-                             const torch::optional<torch::Tensor> &kv_scale, bool clean_logits,
-                             const torch::optional<torch::Tensor> &out) {
+static torch::Tensor mqa_logits_fp8_impl(
+    const torch::Tensor &Q, const torch::Tensor &K, const torch::Tensor &weights,
+    const torch::Tensor &ks, const torch::Tensor &ke, int m, int n, int h, int d,
+    const torch::optional<torch::Tensor> &kv_scale, bool clean_logits,
+    const torch::optional<torch::Tensor> &out, bool use_causal) {
     using namespace lightop::mqa_fp8;
     TORCH_CHECK(Q.defined() && Q.is_cuda(), "mqa_logits beta FP8 requires CUDA/HIP Q");
     TORCH_CHECK(Q.scalar_type() == at::ScalarType::Float8_e4m3fn,
@@ -83,6 +84,18 @@ torch::Tensor mqa_logits_fp8(const torch::Tensor &Q, const torch::Tensor &K,
     TORCH_CHECK((arch == "gfx938" || arch == "gfx946") && prop.warpSize == 64,
                 "mqa_logits beta FP8 requires gfx938/gfx946 with wave64; unset LIGHTOP_MQA_LOGITS_BETA "
                 "or set it to 0 to use the original FP8 implementation");
+    // At 512x8192 the preparation and TLS launches cost more than the beta
+    // kernel on gfx946. At 1024x8192 the packed path wins for 64 heads.
+    constexpr int64_t min_causal_scores = 1024 * 8192;
+    const int64_t padded_m = (int64_t(m) + 63) / 64 * 64;
+    const int64_t padded_n = (int64_t(n) + 255) / 256 * 256;
+    // The TLS loop processes groups of eight heads. Leave the legacy API
+    // and shapes outside the tile/grid limits on the existing dispatcher.
+    const bool causal = use_causal && arch == "gfx946" && h >= 8 && h <= 64 &&
+                        int64_t(m) * n >= min_causal_scores && m >= 64 &&
+                        padded_m / 64 <= prop.maxGridSize[1] &&
+                        (padded_m / 64) * (padded_n / 256) <= UINT32_MAX;
+    const bool packed = causal && h == 64 && n >= 512 && n % 512 == 0;
     torch::Tensor result;
     if (out.has_value() && out->defined()) {
         check_tensor(*out, Q, at::kFloat, "D_out");
@@ -91,7 +104,9 @@ torch::Tensor mqa_logits_fp8(const torch::Tensor &Q, const torch::Tensor &K,
         result =
             (out->size(0) == m && out->size(1) == n) ? *out : out->slice(0, 0, m).slice(1, 0, n);
     } else {
-        result = torch::empty({m, n}, Q.options().dtype(at::kFloat));
+        // Packed matrix stores write a complete 16-row tile at the tail.
+        result = torch::empty({packed ? padded_m : int64_t(m), int64_t(n)}, Q.options().dtype(at::kFloat));
+        if (packed && padded_m != m) result = result.narrow(0, 0, m);
     }
     if (!m || !n)
         return result;
@@ -139,9 +154,52 @@ torch::Tensor mqa_logits_fp8(const torch::Tensor &Q, const torch::Tensor &K,
     p.ke = ke.data_ptr<int32_t>();
     p.clean_logits = clean_logits;
     const auto stream = at::cuda::getCurrentCUDAStream(Q.get_device());
-    status = launch(p, resolve(p), stream, prop.maxGridSize[0], prop.maxGridSize[1]);
+    if (causal) {
+        // TLS reads whole tiles. Only materialize padding for incomplete inputs.
+        auto pad_rows = [](const torch::Tensor &x, int64_t rows) {
+            if (x.size(0) == rows) return x;
+            auto shape = x.sizes().vec();
+            shape[0] = rows;
+            auto padded = torch::zeros(shape, x.options());
+            padded.narrow(0, 0, x.size(0)).copy_(x);
+            return padded;
+        };
+        auto q_tiles = pad_rows(Q, padded_m);
+        auto k_tiles = pad_rows(K, padded_n);
+        auto scales = scaled ? pad_rows(kv_scale->view({-1}).narrow(0, 0, n), padded_n)
+                             : torch::ones({padded_n}, result.options());
+        auto head_weights = torch::empty({padded_m / 64, int64_t(h) * 64 + 1}, result.options());
+        torch::Tensor packed_q;
+        if (packed)
+            packed_q = torch::empty({padded_m, 64 * 136}, Q.options().dtype(at::kByte));
+        p.q = static_cast<const uint8_t *>(q_tiles.data_ptr());
+        p.kv = static_cast<const uint8_t *>(k_tiles.data_ptr());
+        p.kv_scale = scales.data_ptr<float>();
+        status = launch_causal(p, head_weights.data_ptr<float>(),
+                               packed ? packed_q.data_ptr<uint8_t>() : nullptr, stream);
+    } else {
+        status = launch(p, resolve(p), stream, prop.maxGridSize[0], prop.maxGridSize[1]);
+    }
     TORCH_CHECK(status == hipSuccess,
                 "mqa_logits FP8 launch/configuration failed: ", hipGetErrorString(status));
     return result;
+}
+
+torch::Tensor mqa_logits_fp8(const torch::Tensor &Q, const torch::Tensor &K,
+                             const torch::Tensor &weights, const torch::Tensor &ks,
+                             const torch::Tensor &ke, int m, int n, int h, int d,
+                             const torch::optional<torch::Tensor> &kv_scale, bool clean_logits,
+                             const torch::optional<torch::Tensor> &out) {
+    return mqa_logits_fp8_impl(Q, K, weights, ks, ke, m, n, h, d, kv_scale, clean_logits, out, false);
+}
+
+torch::Tensor mqa_logits_fp8_ext(const torch::Tensor &q, const torch::Tensor &k,
+                                 const torch::Tensor &weights, const torch::Tensor &ks,
+                                 const torch::Tensor &ke,
+                                 const torch::optional<torch::Tensor> &scale, bool clean) {
+    TORCH_CHECK(q.dim() == 3 && k.dim() == 2 && q.size(0) <= INT32_MAX &&
+                    k.size(0) <= INT32_MAX, "Expected FP8 Q [T,H,128] and K [L,128]");
+    return mqa_logits_fp8_impl(q, k, weights, ks, ke, q.size(0), k.size(0), q.size(1),
+                               q.size(2), scale, clean, torch::nullopt, true);
 }
 } // namespace at::native

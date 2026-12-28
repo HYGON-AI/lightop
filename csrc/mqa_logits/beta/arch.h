@@ -72,10 +72,22 @@ template <MLSKind Kind> struct MLSAccessor {
         if constexpr (Kind == MLSKind::B8_64x32_T1_F1)
             asm volatile("s_nop 0\n\tmatrix_load_64x32_b8 %0, %1, moffset:0 t lds"
                          : : "s"(descriptor), "s"(offset) : "memory");
-        else if constexpr (Kind == MLSKind::B8_128x16_T1_F0)
+        else if constexpr (Kind == MLSKind::B8_128x16_T1_F0) {
+#if defined(__gfx946__)
+            // On gfx946 the 128x16 instruction leaves LDS untouched. Two 64-byte
+            // column slices preserve the compact layout and row filter.
+            using Half = MLSAccessor<MLSKind::B8_64x16_T1_F0>;
+            Half::matrix_load(descriptor, destination);
+            const uint64_t base = (uint64_t(uint32_t(descriptor[1])) << 32) |
+                                  uint32_t(descriptor[0]);
+            descriptor[0] = int(base + 64);
+            descriptor[1] = int((base + 64) >> 32);
+            Half::matrix_load(descriptor, destination + 1024);
+#else
             asm volatile("s_nop 0\n\tmatrix_load_128x16_b8 %0, %1, moffset:0 t lds"
                          : : "s"(descriptor), "s"(offset) : "memory");
-        else
+#endif
+        } else
             asm volatile("s_nop 0\n\tmatrix_load_64x16_b8 %0, %1, moffset:0 t lds"
                          : : "s"(descriptor), "s"(offset) : "memory");
     }
