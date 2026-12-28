@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""Reproduce the gfx936 operator timings under HIP PyTorch.
+"""Reproduce gfx936 operator timings and gfx936/gfx938 BF16 SwiGLU timings.
 
 Run this script from the updated checkout with the base package installed:
 
@@ -14,8 +14,9 @@ Then activate the updated package in a separate environment and run:
 
 Use the same HCU, DTK and PyTorch for both runs. Defaults are 24 warm-up calls,
 50 calls per event timing and 9 samples. Pass --case more than once to select
-individual cases. PyTorch references run in the updated environment.
-SwiGLU uses the existing native entry point to reuse both output buffers.
+individual cases. Select wide BF16 SwiGLU explicitly, e.g.
+--case silu_and_mul_1189x9216. PyTorch references run in the updated environment.
+The quantized MoE SwiGLU case reuses both preallocated output buffers.
 In the LayerNorm comparison, the LightOp output is preallocated and
 PyTorch allocates its output.
 """
@@ -31,9 +32,15 @@ import statistics
 import torch
 
 
-LIGHTOP_BASE_CASES = (
+DEFAULT_BASE_CASES = (
     "moe_swiglu_dynamic_quant", "ep_gather", "reduce_sum", "softmax", "rms_norm",
 )
+SILU_MUL_CASES = {
+    "silu_and_mul_64x4104": (64, 4104),
+    "silu_and_mul_1024x5120": (1024, 5120),
+    "silu_and_mul_1189x9216": (1189, 9216),
+}
+LIGHTOP_BASE_CASES = DEFAULT_BASE_CASES + tuple(SILU_MUL_CASES)
 PYTORCH_CASES = (
     "topk", "log", "reduce_max", "reduce_min", "gelu", "silu", "index_select",
     "index_add_", "embedding", "gather_rows", "scatter_rows", "layer_norm",
@@ -54,6 +61,13 @@ def make_existing_case(name, rng):
     from lightop.moe import ep_gather
     from lightop.norm import rms_norm
 
+    if name in SILU_MUL_CASES:
+        from lightop.activation import silu_and_mul_opt
+
+        rows, width = SILU_MUL_CASES[name]
+        x = torch.randn((rows, 2 * width), dtype=torch.bfloat16, device="cuda", generator=rng)
+        out = torch.empty((rows, width), dtype=x.dtype, device=x.device)
+        return Case(f"BF16, out {rows}x{width}", lambda: silu_and_mul_opt(out, x))
     if name == "moe_swiglu_dynamic_quant":
         tokens, width, experts = 131072, 4096, 16
         x = torch.randn((tokens, 2 * width), dtype=torch.bfloat16, device="cuda", generator=rng)
@@ -233,7 +247,7 @@ def main():
     args = parser.parse_args()
     if min(args.warmup, args.iterations, args.repeats) < 1:
         parser.error("warm-up, iterations and repeats must be positive")
-    names = args.case or LIGHTOP_BASE_CASES + (PYTORCH_CASES if args.variant == "updated" else ())
+    names = args.case or DEFAULT_BASE_CASES + (PYTORCH_CASES if args.variant == "updated" else ())
     names = tuple(dict.fromkeys(names))
     needs_base = any(name in LIGHTOP_BASE_CASES for name in names)
     if args.variant == "base" and (set(names) - set(LIGHTOP_BASE_CASES) or not args.json_out):
@@ -241,10 +255,11 @@ def main():
     if args.variant == "updated" and needs_base and not args.baseline_results:
         parser.error("LightOp base cases require --baseline-results")
     if not torch.version.hip or not torch.cuda.is_available():
-        parser.error("HIP PyTorch with an available gfx936 GPU is required")
+        parser.error("HIP PyTorch with an available GPU is required")
     device = torch.cuda.get_device_properties(0)
-    if device.gcnArchName.split(":")[0] != "gfx936":
-        parser.error(f"requires gfx936, found {device.gcnArchName}")
+    arch = device.gcnArchName.split(":")[0]
+    if arch != "gfx936" and not (arch == "gfx938" and set(names) <= SILU_MUL_CASES.keys()):
+        parser.error("requires gfx936 or a selection of BF16 SwiGLU cases on gfx938")
     environment = {
         "device": device.name,
         "arch": device.gcnArchName,
