@@ -390,6 +390,10 @@ class BuildReleaseExtension(BuildExtension):
                 'kda_epilogue',
                 'kda_decode_verify',
                 'kda_prefill',
+                'kda_prefill_v4_prod',
+            }
+            kda_aicc_wdra_stems = {
+                'kda_prefill_v4_wdra',
             }
             aicc_bin = _join_rocm_home('bin', 'aicc') if IS_HIP_EXTENSION else None
             use_aicc_for_kda = (
@@ -403,6 +407,7 @@ class BuildReleaseExtension(BuildExtension):
             marlin_w4a8_sources = []
             marlin_w4fp8_sources = []
             kda_aicc_sources = []
+            kda_aicc_wdra_sources = []
             other_sources = []
 
             for s in sources:
@@ -419,6 +424,12 @@ class BuildReleaseExtension(BuildExtension):
                     and os.path.splitext(os.path.basename(abs_path))[0] in kda_aicc_stems
                 ):
                     kda_aicc_sources.append(s)
+                elif (
+                    use_aicc_for_kda
+                    and os.path.dirname(abs_path) == kda_dir
+                    and os.path.splitext(os.path.basename(abs_path))[0] in kda_aicc_wdra_stems
+                ):
+                    kda_aicc_wdra_sources.append(s)
                 else:
                     other_sources.append(s)
             
@@ -426,6 +437,7 @@ class BuildReleaseExtension(BuildExtension):
             marlin_w4a8_objects = [obj for src, obj in zip(sources, objects) if src in marlin_w4a8_sources]
             marlin_w4fp8_objects = [obj for src, obj in zip(sources, objects) if src in marlin_w4fp8_sources]
             kda_aicc_objects = [obj for src, obj in zip(sources, objects) if src in kda_aicc_sources]
+            kda_aicc_wdra_objects = [obj for src, obj in zip(sources, objects) if src in kda_aicc_wdra_sources]
             other_objects = [obj for src, obj in zip(sources, objects) if src in other_sources]
             
             with_cuda = any(map(_is_cuda_file, sources))
@@ -587,7 +599,45 @@ class BuildReleaseExtension(BuildExtension):
                     cuda_compiler=aicc_bin
                 )
 
-            return other_objects + kda_aicc_objects + marlin_w4a16_objects + marlin_w4a8_objects + marlin_w4fp8_objects
+            # compile gfx946 WDRA kda kernels with AICC local-wave allocator (0-spill 2 CTA/CU)
+            if kda_aicc_wdra_sources:
+                kda_cxx_flags = COMMON_HIP_FLAGS + ['-O3', '-w']
+                append_cxx_std_if_no_std_present(kda_cxx_flags)
+                base_nvcc = extra_postargs['nvcc'] if isinstance(extra_postargs, dict) else list(extra_postargs)
+                kda_define_flags = [
+                    f for f in base_nvcc
+                    if f.startswith('-D') and f != '-DHIP_ENABLE_WARP_SYNC_BUILTINS'
+                ]
+                kda_wdra_cuda_cflags = ['-x', 'hip'] + list(common_cflags)
+                kda_wdra_cuda_post_cflags = (
+                    ['-O2', '-w', '-DHIP_ENABLE_WARP_SYNC_BUILTINS']
+                    + kda_define_flags
+                    + _get_rocm_arch_flags(kda_define_flags)
+                    + ['-mllvm', '-support-512-vgprs=true', '-mllvm', '-vgpr-greedy-alloc-mode=local-wave']
+                )
+                kda_wdra_cuda_post_cflags = COMMON_HIP_FLAGS + COMMON_HIPCC_FLAGS + kda_wdra_cuda_post_cflags
+                append_cxx_std_if_no_std_present(kda_wdra_cuda_post_cflags)
+                _write_ninja_file_and_compile_objects(
+                    sources=kda_aicc_wdra_sources,
+                    objects=kda_aicc_wdra_objects,
+                    cflags=[shlex.quote(f) for f in extra_cc_cflags + common_cflags],
+                    post_cflags=[shlex.quote(f) for f in kda_cxx_flags],
+                    cuda_cflags=[shlex.quote(f) for f in kda_wdra_cuda_cflags],
+                    cuda_post_cflags=[shlex.quote(f) for f in kda_wdra_cuda_post_cflags],
+                    build_directory=output_dir,
+                    verbose=True,
+                    with_cuda=True,
+                    cuda_compiler=aicc_bin
+                )
+
+            return (
+                other_objects
+                + kda_aicc_objects
+                + kda_aicc_wdra_objects
+                + marlin_w4a16_objects
+                + marlin_w4a8_objects
+                + marlin_w4fp8_objects
+            )
 
         self.compiler.compile = unix_wrap_ninja_compile
         build_ext.build_extensions(self)
