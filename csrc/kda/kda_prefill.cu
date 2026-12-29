@@ -6170,6 +6170,40 @@ hipError_t launch_kda_prefill(const KdaPrefillArgs& args, bool has_conv,
     return hipSuccess;
 
   const bool is946 = is_device_gfx946();
+  const bool allow_fused_v4_946 =
+      is946 && has_conv && (mode == 0) && (cp_seg_chunks <= 0) &&
+      (args.mixed_qkv != nullptr) && (args.conv_weights != nullptr) &&
+      (args.track_chunk_to_slot == nullptr) && (args.track_state == nullptr) &&
+      ((args.qkv_stride_t & 3) == 0) && ((args.a_stride_t & 3) == 0) &&
+      ((args.out_stride_t & 3) == 0) &&
+      (args.conv_state == nullptr ||
+       (((args.cs_stride_slot & 3) == 0) && ((args.cs_stride_win & 3) == 0)));
+
+  if (allow_fused_v4_946) {
+    if (cu_seqlens_cpu != nullptr) {
+      return launch_kda_prefill_v4_946(
+          args, cu_seqlens_cpu, ext_workspace, ext_workspace_bytes, stream);
+    }
+    if (args.cu_seqlens == nullptr) {
+      const int64_t single_cu[2] = {0, args.total_tokens};
+      return launch_kda_prefill_v4_946(
+          args, single_cu, ext_workspace, ext_workspace_bytes, stream);
+    }
+    hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
+    const hipError_t cap_err = hipStreamIsCapturing(stream, &cap_status);
+    if (cap_err == hipSuccess && cap_status == hipStreamCaptureStatusNone) {
+      std::vector<int64_t> cu_host(static_cast<size_t>(args.num_seqs) + 1, 0);
+      hipError_t cp_err = hipMemcpyAsync(
+          cu_host.data(), args.cu_seqlens,
+          cu_host.size() * sizeof(int64_t), hipMemcpyDeviceToHost, stream);
+      if (cp_err != hipSuccess) return cp_err;
+      cp_err = hipStreamSynchronize(stream);
+      if (cp_err != hipSuccess) return cp_err;
+      return launch_kda_prefill_v4_946(
+          args, cu_host.data(), ext_workspace, ext_workspace_bytes, stream);
+    }
+  }
+
   const bool allow_fused =
       is946 && (mode == 5) && (!has_conv) &&
       (args.track_chunk_to_slot == nullptr) && (args.track_state == nullptr) &&

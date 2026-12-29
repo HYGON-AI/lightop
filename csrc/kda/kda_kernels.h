@@ -147,6 +147,10 @@ hipError_t launch_kda_prefill_planned(
     int cp_seg_chunks, hipStream_t stream, void* ext_workspace,
     size_t ext_workspace_bytes);
 
+hipError_t launch_kda_prefill_v4_946(
+    const KdaPrefillArgs& args, const int64_t* cu_seqlens_cpu,
+    void* ext_workspace, size_t ext_workspace_bytes, hipStream_t stream);
+
 hipError_t launch_kda_prefill(const KdaPrefillArgs& args, bool has_conv,
                               const int64_t* cu_seqlens_cpu,
                               const int32_t* state_ids_cpu, int mode,
