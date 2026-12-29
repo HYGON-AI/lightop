@@ -990,6 +990,289 @@ __global__ __launch_bounds__(256) void kda_rms_norm_gated_int8_lds_946_kernel(
   return;
 }
 
+// gfx946 Zero-LDS, Zero-Barrier 8-Lane/Head U4 (16B) Per-Token INT8 Packers & Kernels:
+//   - 2wpt (2 tokens/wave, permlane16_swap_b32 32-lane half-wave max reduction): H in {12, 16, 24}
+//   - 1wpt (1 token/wave, permlane16+32_swap 64-lane max reduction): H in {32, 48}
+//   - cta_u4 (1 token/CTA, 8-lane/head U4): H=96
+template <bool kRoundAway>
+__device__ __forceinline__ U4 pack_q16_from_b2s_946(const B2s (&y_pk)[8], float fac) {
+  uint32_t out_w[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const uint32_t u0 = __builtin_bit_cast(uint32_t, y_pk[2 * k + 0]);
+    const uint32_t u1 = __builtin_bit_cast(uint32_t, y_pk[2 * k + 1]);
+    float v0 = bf_lo_u32(u0) * fac, v1 = bf_hi_u32(u0) * fac;
+    float v2 = bf_lo_u32(u1) * fac, v3 = bf_hi_u32(u1) * fac;
+    float r0, r1, r2, r3;
+    if constexpr (kRoundAway) {
+      r0 = copysignf(floorf(fabsf(v0) + 0.5f), v0);
+      r1 = copysignf(floorf(fabsf(v1) + 0.5f), v1);
+      r2 = copysignf(floorf(fabsf(v2) + 0.5f), v2);
+      r3 = copysignf(floorf(fabsf(v3) + 0.5f), v3);
+    } else {
+      r0 = rintf(v0); r1 = rintf(v1); r2 = rintf(v2); r3 = rintf(v3);
+    }
+    const uint32_t p01 = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pk_i16(r0, r1));
+    const uint32_t p23 = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pk_i16(r2, r3));
+    out_w[k] = __builtin_amdgcn_perm(p23, p01, 0x06040200u);
+  }
+  return {out_w[0], out_w[1], out_w[2], out_w[3]};
+}
+
+template <int kThreads, int kPasses, bool kUseSilu, bool kPerHeadWeight, bool kRoundAway>
+__global__ __launch_bounds__(kThreads) void kda_rms_norm_gated_int8_2wpt_946_kernel(
+    const B8* __restrict__ x, const B8* __restrict__ gate,
+    const B8* __restrict__ weight, U4* __restrict__ out_q16,
+    float* __restrict__ out_scale, int64_t num_tokens, float eps, float scale_floor) {
+#if defined(__gfx946__)
+  constexpr int kTokPerCta = (kThreads / 64) * 2;
+  constexpr int H = kPasses * 4;
+  const int w = (kThreads == 64) ? 0 : get_wave_id_uniform();
+  const int wlane = static_cast<int>(threadIdx.x) & 63;
+  const int tok_in_w = wlane >> 5;
+  const int h_in_w = (wlane >> 3) & 3;
+  const int lane8 = wlane & 7;
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * kTokPerCta + w * 2 + tok_in_w;
+  if (row >= num_tokens) return;
+
+  const int64_t row_b8 = row * static_cast<int64_t>(H) * 16;
+  const int64_t row_u4 = row * static_cast<int64_t>(H) * 8;
+  B8 w0_sh{}, w1_sh{};
+  if constexpr (!kPerHeadWeight) {
+    w0_sh = weight[lane8 * 2 + 0];
+    w1_sh = weight[lane8 * 2 + 1];
+  }
+  auto abs_b2 = [](B2s pr) -> B2s {
+    return __builtin_bit_cast(B2s, __builtin_bit_cast(uint32_t, pr) & 0x7FFF7FFFu);
+  };
+
+  B2s y_store[kPasses][8];
+  B2s peak_b2 = {0, 0};
+#pragma unroll
+  for (int p = 0; p < kPasses; ++p) {
+    const int h = p * 4 + h_in_w;
+    const int64_t h_b8 = static_cast<int64_t>(h) * 16 + lane8 * 2;
+    const B8 a0 = x[row_b8 + h_b8 + 0], a1 = x[row_b8 + h_b8 + 1];
+    const B8 g0 = gate[row_b8 + h_b8 + 0], g1 = gate[row_b8 + h_b8 + 1];
+    const B8 w0 = kPerHeadWeight ? weight[h_b8 + 0] : w0_sh;
+    const B8 w1 = kPerHeadWeight ? weight[h_b8 + 1] : w1_sh;
+    float v[16], gv[16];
+    float s0 = 0.f, s1 = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      v[j] = bf_to_f32(a0[j]); v[j + 8] = bf_to_f32(a1[j]);
+      s0 = fmaf(v[j], v[j], s0); s1 = fmaf(v[j + 8], v[j + 8], s1);
+      gv[j] = apply_gate<kUseSilu>(bf_to_f32(g0[j]));
+      gv[j + 8] = apply_gate<kUseSilu>(bf_to_f32(g1[j]));
+    }
+    float s = s0 + s1;
+    s += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(s), 0xb1, 15, 15, true));
+    s += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(s), 0x4e, 15, 15, true));
+    s += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(s), 0x101F));
+    const float var = s * (1.f / 128.f) + eps;
+    const float inv = kRoundAway ? __builtin_amdgcn_rsqf(var) : (1.f / __builtin_amdgcn_sqrtf(var));
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint32_t u0 = pk_bf16_u32(v[2 * j] * inv * bf_to_f32(w0[2 * j]) * gv[2 * j],
+                                      v[2 * j + 1] * inv * bf_to_f32(w0[2 * j + 1]) * gv[2 * j + 1]);
+      const uint32_t u1 = pk_bf16_u32(v[8 + 2 * j] * inv * bf_to_f32(w1[2 * j]) * gv[8 + 2 * j],
+                                      v[8 + 2 * j + 1] * inv * bf_to_f32(w1[2 * j + 1]) * gv[8 + 2 * j + 1]);
+      y_store[p][j]     = __builtin_bit_cast(B2s, u0);
+      y_store[p][4 + j] = __builtin_bit_cast(B2s, u1);
+      peak_b2 = __builtin_hcu_pk_max_bf16(peak_b2, abs_b2(y_store[p][j]), 0, 3);
+      peak_b2 = __builtin_hcu_pk_max_bf16(peak_b2, abs_b2(y_store[p][4 + j]), 0, 3);
+    }
+  }
+  const uint32_t pu = __builtin_bit_cast(uint32_t, peak_b2);
+  int pk = max(static_cast<int>(pu & 0x7fffu), static_cast<int>((pu >> 16) & 0x7fffu));
+  pk = max(pk, __builtin_amdgcn_mov_dpp(pk, 0xb1, 15, 15, true));
+  pk = max(pk, __builtin_amdgcn_mov_dpp(pk, 0x4e, 15, 15, true));
+  pk = max(pk, __builtin_amdgcn_mov_dpp(pk, 0x124, 15, 15, true));
+  pk = max(pk, __builtin_amdgcn_mov_dpp(pk, 0x128, 15, 15, true));
+  const U2 r16 = __builtin_hcu_permlane16_swap_b32(static_cast<uint32_t>(pk), static_cast<uint32_t>(pk), false, false);
+  pk = max(static_cast<int>(r16[0]), static_cast<int>(r16[1]));
+
+  const float mx = fmaxf(bf_to_f32(static_cast<BF>(pk)), scale_floor);
+  const float fac = 127.f / mx;
+  if ((wlane & 31) == 0) out_scale[row] = mx / 127.f;
+#pragma unroll
+  for (int p = 0; p < kPasses; ++p) {
+    const int h = p * 4 + h_in_w;
+    out_q16[row_u4 + static_cast<int64_t>(h) * 8 + lane8] = pack_q16_from_b2s_946<kRoundAway>(y_store[p], fac);
+  }
+#else
+  (void)x; (void)gate; (void)weight; (void)out_q16; (void)out_scale;
+  (void)num_tokens; (void)eps; (void)scale_floor;
+#endif
+  return;
+}
+
+template <int kThreads, int kPasses, bool kUseSilu, bool kPerHeadWeight, bool kRoundAway>
+__global__ __launch_bounds__(kThreads) void kda_rms_norm_gated_int8_1wpt_946_kernel(
+    const B8* __restrict__ x, const B8* __restrict__ gate,
+    const B8* __restrict__ weight, U4* __restrict__ out_q16,
+    float* __restrict__ out_scale, int64_t num_tokens, float eps, float scale_floor) {
+#if defined(__gfx946__)
+  constexpr int kWaves = kThreads / 64;
+  constexpr int H = kPasses * 8;
+  const int w = (kThreads == 64) ? 0 : get_wave_id_uniform();
+  const int wlane = static_cast<int>(threadIdx.x) & 63;
+  const int h_in_w = wlane >> 3;
+  const int lane8 = wlane & 7;
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * kWaves + w;
+  if (row >= num_tokens) return;
+
+  const int64_t row_b8 = row * static_cast<int64_t>(H) * 16;
+  const int64_t row_u4 = row * static_cast<int64_t>(H) * 8;
+  B8 w0_sh{}, w1_sh{};
+  if constexpr (!kPerHeadWeight) {
+    w0_sh = weight[lane8 * 2 + 0];
+    w1_sh = weight[lane8 * 2 + 1];
+  }
+  auto abs_b2 = [](B2s pr) -> B2s {
+    return __builtin_bit_cast(B2s, __builtin_bit_cast(uint32_t, pr) & 0x7FFF7FFFu);
+  };
+
+  B2s y_store[kPasses][8];
+  B2s peak_b2 = {0, 0};
+#pragma unroll
+  for (int p = 0; p < kPasses; ++p) {
+    const int h = p * 8 + h_in_w;
+    const int64_t h_b8 = static_cast<int64_t>(h) * 16 + lane8 * 2;
+    const B8 a0 = x[row_b8 + h_b8 + 0], a1 = x[row_b8 + h_b8 + 1];
+    const B8 g0 = gate[row_b8 + h_b8 + 0], g1 = gate[row_b8 + h_b8 + 1];
+    const B8 w0 = kPerHeadWeight ? weight[h_b8 + 0] : w0_sh;
+    const B8 w1 = kPerHeadWeight ? weight[h_b8 + 1] : w1_sh;
+    float v[16], gv[16];
+    float s0 = 0.f, s1 = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      v[j] = bf_to_f32(a0[j]); v[j + 8] = bf_to_f32(a1[j]);
+      s0 = fmaf(v[j], v[j], s0); s1 = fmaf(v[j + 8], v[j + 8], s1);
+      gv[j] = apply_gate<kUseSilu>(bf_to_f32(g0[j]));
+      gv[j + 8] = apply_gate<kUseSilu>(bf_to_f32(g1[j]));
+    }
+    float s = s0 + s1;
+    s += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(s), 0xb1, 15, 15, true));
+    s += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(s), 0x4e, 15, 15, true));
+    s += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(s), 0x101F));
+    const float var = s * (1.f / 128.f) + eps;
+    const float inv = kRoundAway ? __builtin_amdgcn_rsqf(var) : (1.f / __builtin_amdgcn_sqrtf(var));
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint32_t u0 = pk_bf16_u32(v[2 * j] * inv * bf_to_f32(w0[2 * j]) * gv[2 * j],
+                                      v[2 * j + 1] * inv * bf_to_f32(w0[2 * j + 1]) * gv[2 * j + 1]);
+      const uint32_t u1 = pk_bf16_u32(v[8 + 2 * j] * inv * bf_to_f32(w1[2 * j]) * gv[8 + 2 * j],
+                                      v[8 + 2 * j + 1] * inv * bf_to_f32(w1[2 * j + 1]) * gv[8 + 2 * j + 1]);
+      y_store[p][j]     = __builtin_bit_cast(B2s, u0);
+      y_store[p][4 + j] = __builtin_bit_cast(B2s, u1);
+      peak_b2 = __builtin_hcu_pk_max_bf16(peak_b2, abs_b2(y_store[p][j]), 0, 3);
+      peak_b2 = __builtin_hcu_pk_max_bf16(peak_b2, abs_b2(y_store[p][4 + j]), 0, 3);
+    }
+  }
+  const uint32_t pu = __builtin_bit_cast(uint32_t, peak_b2);
+  int pk = max(static_cast<int>(pu & 0x7fffu), static_cast<int>((pu >> 16) & 0x7fffu));
+  pk = dpp_max64_int(pk);
+  const float mx = fmaxf(bf_to_f32(static_cast<BF>(pk)), scale_floor);
+  const float fac = 127.f / mx;
+  if (wlane == 0) out_scale[row] = mx / 127.f;
+#pragma unroll
+  for (int p = 0; p < kPasses; ++p) {
+    const int h = p * 8 + h_in_w;
+    out_q16[row_u4 + static_cast<int64_t>(h) * 8 + lane8] = pack_q16_from_b2s_946<kRoundAway>(y_store[p], fac);
+  }
+#else
+  (void)x; (void)gate; (void)weight; (void)out_q16; (void)out_scale;
+  (void)num_tokens; (void)eps; (void)scale_floor;
+#endif
+  return;
+}
+
+template <int kThreads, int kPasses, bool kUseSilu, bool kPerHeadWeight, bool kRoundAway>
+__global__ __launch_bounds__(kThreads) void kda_rms_norm_gated_int8_cta_u4_946_kernel(
+    const B8* __restrict__ x, const B8* __restrict__ gate,
+    const B8* __restrict__ weight, U4* __restrict__ out_q16,
+    float* __restrict__ out_scale, int64_t num_tokens, float eps, float scale_floor) {
+#if defined(__gfx946__)
+  __shared__ int wmax[kThreads / 64];
+  const int tid = static_cast<int>(threadIdx.x);
+  const int w = get_wave_id_uniform();
+  const int wlane = tid & 63;
+  const int lane8 = tid & 7;
+  const int h_base = tid >> 3;
+  const int64_t row = blockIdx.x;
+  if (row >= num_tokens) return;
+  constexpr int kHeadsPerPass = kThreads / 8;
+  constexpr int H = kHeadsPerPass * kPasses;
+  const int64_t row_b8 = row * static_cast<int64_t>(H) * 16;
+  const int64_t row_u4 = row * static_cast<int64_t>(H) * 8;
+  B8 w0_sh{}, w1_sh{};
+  if constexpr (!kPerHeadWeight) {
+    w0_sh = weight[lane8 * 2 + 0];
+    w1_sh = weight[lane8 * 2 + 1];
+  }
+  auto abs_b2 = [](B2s pr) -> B2s {
+    return __builtin_bit_cast(B2s, __builtin_bit_cast(uint32_t, pr) & 0x7FFF7FFFu);
+  };
+  B2s y_store[kPasses][8];
+  B2s peak_b2 = {0, 0};
+#pragma unroll
+  for (int p = 0; p < kPasses; ++p) {
+    const int h = p * kHeadsPerPass + h_base;
+    const int64_t h_b8 = static_cast<int64_t>(h) * 16 + lane8 * 2;
+    const B8 a0 = x[row_b8 + h_b8 + 0], a1 = x[row_b8 + h_b8 + 1];
+    const B8 g0 = gate[row_b8 + h_b8 + 0], g1 = gate[row_b8 + h_b8 + 1];
+    const B8 w0 = kPerHeadWeight ? weight[h_b8 + 0] : w0_sh;
+    const B8 w1 = kPerHeadWeight ? weight[h_b8 + 1] : w1_sh;
+    float v[16], gv[16];
+    float s0 = 0.f, s1 = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      v[j] = bf_to_f32(a0[j]); v[j + 8] = bf_to_f32(a1[j]);
+      s0 = fmaf(v[j], v[j], s0); s1 = fmaf(v[j + 8], v[j + 8], s1);
+      gv[j] = apply_gate<kUseSilu>(bf_to_f32(g0[j]));
+      gv[j + 8] = apply_gate<kUseSilu>(bf_to_f32(g1[j]));
+    }
+    float s = s0 + s1;
+    s += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(s), 0xb1, 15, 15, true));
+    s += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(s), 0x4e, 15, 15, true));
+    s += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(s), 0x101F));
+    const float var = s * (1.f / 128.f) + eps;
+    const float inv = kRoundAway ? __builtin_amdgcn_rsqf(var) : (1.f / __builtin_amdgcn_sqrtf(var));
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint32_t u0 = pk_bf16_u32(v[2 * j] * inv * bf_to_f32(w0[2 * j]) * gv[2 * j],
+                                      v[2 * j + 1] * inv * bf_to_f32(w0[2 * j + 1]) * gv[2 * j + 1]);
+      const uint32_t u1 = pk_bf16_u32(v[8 + 2 * j] * inv * bf_to_f32(w1[2 * j]) * gv[8 + 2 * j],
+                                      v[8 + 2 * j + 1] * inv * bf_to_f32(w1[2 * j + 1]) * gv[8 + 2 * j + 1]);
+      y_store[p][j]     = __builtin_bit_cast(B2s, u0);
+      y_store[p][4 + j] = __builtin_bit_cast(B2s, u1);
+      peak_b2 = __builtin_hcu_pk_max_bf16(peak_b2, abs_b2(y_store[p][j]), 0, 3);
+      peak_b2 = __builtin_hcu_pk_max_bf16(peak_b2, abs_b2(y_store[p][4 + j]), 0, 3);
+    }
+  }
+  const uint32_t pu = __builtin_bit_cast(uint32_t, peak_b2);
+  int pk = max(static_cast<int>(pu & 0x7fffu), static_cast<int>((pu >> 16) & 0x7fffu));
+  pk = dpp_max64_int(pk);
+  if (wlane == 0) wmax[w] = pk;
+  __syncthreads();
+#pragma unroll
+  for (int i = 0; i < kThreads / 64; ++i) pk = max(pk, wmax[i]);
+  const float mx = fmaxf(bf_to_f32(static_cast<BF>(pk)), scale_floor);
+  const float fac = 127.f / mx;
+  if (tid == 0) out_scale[row] = mx / 127.f;
+#pragma unroll
+  for (int p = 0; p < kPasses; ++p) {
+    const int h = p * kHeadsPerPass + h_base;
+    out_q16[row_u4 + static_cast<int64_t>(h) * 8 + lane8] = pack_q16_from_b2s_946<kRoundAway>(y_store[p], fac);
+  }
+#else
+  (void)x; (void)gate; (void)weight; (void)out_q16; (void)out_scale;
+  (void)num_tokens; (void)eps; (void)scale_floor;
+#endif
+  return;
+}
+
 template <bool kQuantInt8, bool kUseSilu, bool kPerHeadWeight, bool kRoundAway>
 hipError_t dispatch_epilogue(const B8* x, const B8* gate, const B8* weight,
                              BF* out_bf16, Q8* out_q8, float* out_scale,
@@ -998,7 +1281,8 @@ hipError_t dispatch_epilogue(const B8* x, const B8* gate, const B8* weight,
   if (num_tokens <= 0) return hipSuccess;
   const bool is946 = is_device_gfx946();
 
-  // gfx946 8-lane/head BF16 (2x B8 dwordx4 coalesced R+W -> 1,800-1,914 GB/s!) for ALL H % 4 == 0 at T >= 2048
+  // gfx946 8-lane/head BF16 (2x B8 dwordx4 coalesced R+W) for large-T (T >= 2048: 1,800-1,914 GB/s!)
+  // Small-T (< 2048) uses exact single-CTA-per-token kernels (7.5-8.5 us HIP Graph, at launch floor!).
   if constexpr (!kQuantInt8) {
     if (is946 && (heads & 3) == 0 && num_tokens >= 2048) {
       B8* out_b8 = reinterpret_cast<B8*>(out_bf16);
@@ -1009,8 +1293,44 @@ hipError_t dispatch_epilogue(const B8* x, const B8* gate, const B8* weight,
     }
   }
 
-  // gfx946 LDS-staged 2-pass INT8 (26 KB LDS -> 4 CTAs/CU) for H in [13..24] only (H=48 uses exact<384,2>!)
+  // gfx946 Zero-LDS Zero-Barrier 8-lane/head U4 (16B) INT8 + permlane16_swap_b32 for T >= 512 (1.24-1.27x win!)
+  // Small-T (< 512) or unaligned out_q8 falls through to LDS / wave_tok / exact kernels.
   if constexpr (kQuantInt8) {
+    if (is946 && (heads & 3) == 0 && num_tokens >= 512 &&
+        ((reinterpret_cast<uintptr_t>(out_q8) & 15u) == 0)) {
+      U4* out_q16 = reinterpret_cast<U4*>(out_q8);
+      if (heads == 12) {
+        kda_rms_norm_gated_int8_2wpt_946_kernel<256, 3, kUseSilu, kPerHeadWeight, kRoundAway>
+            <<<static_cast<unsigned int>((num_tokens + 7) / 8), 256, 0, stream>>>(
+                x, gate, weight, out_q16, out_scale, num_tokens, eps, scale_floor);
+        return hipGetLastError();
+      } else if (heads == 24) {
+        kda_rms_norm_gated_int8_2wpt_946_kernel<256, 6, kUseSilu, kPerHeadWeight, kRoundAway>
+            <<<static_cast<unsigned int>((num_tokens + 7) / 8), 256, 0, stream>>>(
+                x, gate, weight, out_q16, out_scale, num_tokens, eps, scale_floor);
+        return hipGetLastError();
+      } else if (heads == 48) {
+        kda_rms_norm_gated_int8_1wpt_946_kernel<256, 6, kUseSilu, kPerHeadWeight, kRoundAway>
+            <<<static_cast<unsigned int>((num_tokens + 3) / 4), 256, 0, stream>>>(
+                x, gate, weight, out_q16, out_scale, num_tokens, eps, scale_floor);
+        return hipGetLastError();
+      } else if (heads == 96) {
+        kda_rms_norm_gated_int8_cta_u4_946_kernel<384, 2, kUseSilu, kPerHeadWeight, kRoundAway>
+            <<<static_cast<unsigned int>(num_tokens), 384, 0, stream>>>(
+                x, gate, weight, out_q16, out_scale, num_tokens, eps, scale_floor);
+        return hipGetLastError();
+      } else if (heads == 16) {
+        kda_rms_norm_gated_int8_2wpt_946_kernel<256, 4, kUseSilu, kPerHeadWeight, kRoundAway>
+            <<<static_cast<unsigned int>((num_tokens + 7) / 8), 256, 0, stream>>>(
+                x, gate, weight, out_q16, out_scale, num_tokens, eps, scale_floor);
+        return hipGetLastError();
+      } else if (heads == 32) {
+        kda_rms_norm_gated_int8_1wpt_946_kernel<256, 4, kUseSilu, kPerHeadWeight, kRoundAway>
+            <<<static_cast<unsigned int>((num_tokens + 3) / 4), 256, 0, stream>>>(
+                x, gate, weight, out_q16, out_scale, num_tokens, eps, scale_floor);
+        return hipGetLastError();
+      }
+    }
     if (is946 && num_tokens >= 256 && heads > 12 && heads <= 24) {
       const unsigned int grid_x = static_cast<unsigned int>((num_tokens + 3) / 4);
       kda_rms_norm_gated_int8_lds_946_kernel<24, kUseSilu, kPerHeadWeight, kRoundAway>
@@ -1064,11 +1384,7 @@ hipError_t dispatch_epilogue(const B8* x, const B8* gate, const B8* weight,
   };
 
   if (heads == 12)      return launch_exact(std::integral_constant<int, 192>{}, std::integral_constant<int, 1>{});
-  else if (heads == 24) {
-    return is946
-        ? launch_exact(std::integral_constant<int, 384>{}, std::integral_constant<int, 1>{})
-        : launch_exact(std::integral_constant<int, 192>{}, std::integral_constant<int, 2>{});
-  }
+  else if (heads == 24) return launch_exact(std::integral_constant<int, 192>{}, std::integral_constant<int, 2>{});
   else if (heads == 48) return launch_exact(std::integral_constant<int, 384>{}, std::integral_constant<int, 2>{});
   else if (heads == 96) return launch_exact(std::integral_constant<int, 768>{}, std::integral_constant<int, 2>{});
   else if (heads == 16) return launch_exact(std::integral_constant<int, 256>{}, std::integral_constant<int, 1>{});

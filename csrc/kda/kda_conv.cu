@@ -124,10 +124,13 @@ __global__ __launch_bounds__(256) void kda_causal_conv1d_varlen_kernel(
   }
 }
 
-// gfx946 High-Occupancy Software-Pipelined Causal Conv1D (B4 49 VGPR / 36W/CU for H=12,
-// B8 16B dwordx4 for wide H>=24; adaptive chunk_t in {8, 16, 32} + 1-cycle v_rcp_f32 SiLU!)
+// gfx946 High-Occupancy Software-Pipelined Causal Conv1D:
+//   - B8 (16B dwordx4) for all H >= 12 (part_c >= 1536, T >= 2048; 192t for H=12, 256t for H>=24)
+//   - Adaptive chunk_t in {64, 32, 16, 8} + 1-cycle v_rcp_f32 SiLU
+//   - Full-sector 128B nontemporal stores for write-only out_q/out_k/out_v (bypasses L2 write-allocate!)
+//   - Race-free fused conv_state commit ONLY when kFuseCommit==true (guaranteed max_chunks == 1 && !has_track!)
 template <typename VecT, int kElems, bool kSilu, bool kHasBias, bool kSplitQKV,
-          bool kHasConvState, bool kSkipZeroSlot>
+          bool kHasConvState, bool kSkipZeroSlot, bool kUseNTStore, bool kFuseCommit>
 __global__ __launch_bounds__(256) void kda_causal_conv1d_varlen_946_kernel(
     const BF* __restrict__ x, const float* __restrict__ weight,
     const float* __restrict__ bias, BF* __restrict__ conv_state,
@@ -236,12 +239,47 @@ __global__ __launch_bounds__(256) void kda_causal_conv1d_varlen_946_kernel(
     if constexpr (kElems == 8) {
       U4 out_u = {pk_bf16_u32(y[0], y[1]), pk_bf16_u32(y[2], y[3]),
                   pk_bf16_u32(y[4], y[5]), pk_bf16_u32(y[6], y[7])};
-      *reinterpret_cast<U4*>(dst_base + gt * out_stride_t) = out_u;
+      U4* dst_u4 = reinterpret_cast<U4*>(dst_base + gt * out_stride_t);
+      if constexpr (kUseNTStore) {
+        __builtin_nontemporal_store(out_u, dst_u4);
+      } else {
+        *dst_u4 = out_u;
+      }
     } else {
       U2 out_u = {pk_bf16_u32(y[0], y[1]), pk_bf16_u32(y[2], y[3])};
-      *reinterpret_cast<U2*>(dst_base + gt * out_stride_t) = out_u;
+      U2* dst_u2 = reinterpret_cast<U2*>(dst_base + gt * out_stride_t);
+      if constexpr (kUseNTStore) {
+        __builtin_nontemporal_store(out_u, dst_u2);
+      } else {
+        *dst_u2 = out_u;
+      }
     }
     cur = nxt;
+  }
+
+  // Race-free fused conv_state commit ONLY when caller guarantees max_chunks == 1 && !has_track!
+  if constexpr (kFuseCommit && kHasConvState) {
+    if (valid_slot) {
+      BF* cs_base = conv_state + static_cast<int64_t>(slot) * cs_stride_slot + c_base;
+      if constexpr (kElems == 8) {
+        U4 c0 = {pk_bf16_u32(f0[0], f0[1]), pk_bf16_u32(f0[2], f0[3]),
+                 pk_bf16_u32(f0[4], f0[5]), pk_bf16_u32(f0[6], f0[7])};
+        U4 c1 = {pk_bf16_u32(f1[0], f1[1]), pk_bf16_u32(f1[2], f1[3]),
+                 pk_bf16_u32(f1[4], f1[5]), pk_bf16_u32(f1[6], f1[7])};
+        U4 c2 = {pk_bf16_u32(f2[0], f2[1]), pk_bf16_u32(f2[2], f2[3]),
+                 pk_bf16_u32(f2[4], f2[5]), pk_bf16_u32(f2[6], f2[7])};
+        *reinterpret_cast<U4*>(cs_base + 0 * cs_stride_win) = c0;
+        *reinterpret_cast<U4*>(cs_base + 1 * cs_stride_win) = c1;
+        *reinterpret_cast<U4*>(cs_base + 2 * cs_stride_win) = c2;
+      } else {
+        U2 c0 = {pk_bf16_u32(f0[0], f0[1]), pk_bf16_u32(f0[2], f0[3])};
+        U2 c1 = {pk_bf16_u32(f1[0], f1[1]), pk_bf16_u32(f1[2], f1[3])};
+        U2 c2 = {pk_bf16_u32(f2[0], f2[1]), pk_bf16_u32(f2[2], f2[3])};
+        *reinterpret_cast<U2*>(cs_base + 0 * cs_stride_win) = c0;
+        *reinterpret_cast<U2*>(cs_base + 1 * cs_stride_win) = c1;
+        *reinterpret_cast<U2*>(cs_base + 2 * cs_stride_win) = c2;
+      }
+    }
   }
 }
 
@@ -529,9 +567,8 @@ hipError_t launch_kda_causal_conv1d_varlen(
   if (is_device_gfx946()) {
     const int part_c = split_qkv ? (C / 3) : C;
     const int64_t est_tokens = static_cast<int64_t>(max_seq_len) * num_seqs;
-    // Adaptive chunk_t in {32, 16, 8} & small-T 64t B4 channel splitting to fill all 96 CUs across short & long T;
-    // B4 keeps VGPR<=49 (36W/CU) best for H=12 & short T<=512, B8 (16B dwordx4) wins for wide part_c >= 3072 (H>=24) & T>512!
-    const bool use_b8 = (part_c >= 3072) && (est_tokens >= 4096) && (part_c % 8 == 0) &&
+    // Enable B8 (16B dwordx4) for H >= 12 (part_c >= 1536) & est_tokens >= 2048 -> doubles coalescing & cuts syncs!
+    const bool use_b8 = (part_c >= 1536) && (est_tokens >= 2048) && (part_c % 8 == 0) &&
                         (x_stride_t % 8 == 0) && (out_stride_t % 8 == 0) &&
                         (!has_cs || ((cs_stride_slot % 8 == 0) && (cs_stride_win % 8 == 0)));
     const int k_elems = use_b8 ? 8 : 4;
@@ -551,13 +588,24 @@ hipError_t launch_kda_causal_conv1d_varlen(
     const int bpp = (n_vec + bs - 1) / bs;
     const int grid_x = split_qkv ? (3 * bpp) : bpp;
 
-    int chunk_t = 32;
+    int chunk_t = 64;
+    if (grid_x * ((max_seq_len + 63) / 64) * num_seqs < 768) chunk_t = 32;
     if (grid_x * ((max_seq_len + 31) / 32) * num_seqs < 384) chunk_t = 16;
     if (grid_x * ((max_seq_len + 15) / 16) * num_seqs < 384) chunk_t = 8;
     const int max_chunks = (max_seq_len + chunk_t - 1) / chunk_t;
+    // Fuse conv_state commit ONLY when max_chunks == 1 && !has_track (sole CTA owns entire seq, no 1D track race!)
+    const bool fuse_commit = has_cs && update_conv_state && !has_track && (max_chunks == 1);
+    // Use 128B full-sector nontemporal stores for large write-only outputs (> 16 MB -> avoids L2 write-allocate!)
+    const bool aligned_out_128b =
+        use_b8 && ((out_stride_t & 63) == 0) && ((part_c & 63) == 0) &&
+        (split_qkv ? (((reinterpret_cast<uintptr_t>(out_q) & 127u) == 0u) &&
+                      ((reinterpret_cast<uintptr_t>(out_k) & 127u) == 0u) &&
+                      ((reinterpret_cast<uintptr_t>(out_v) & 127u) == 0u))
+                   : ((reinterpret_cast<uintptr_t>(out_qkv) & 127u) == 0u));
+    const bool use_nt_store = aligned_out_128b && (est_tokens * static_cast<int64_t>(C) * 2 >= 16ll * 1024 * 1024);
     dim3 grid(grid_x, max_chunks, num_seqs);
 
-    auto launch_946 = [&](auto vec_tag, auto elems_c, auto b_silu, auto b_bias, auto b_split, auto b_cs, auto b_skip0) {
+    auto launch_946 = [&](auto vec_tag, auto elems_c, auto b_silu, auto b_bias, auto b_split, auto b_cs, auto b_skip0, auto b_nt, auto b_fc) {
       using VT = decltype(vec_tag);
       constexpr int kE = decltype(elems_c)::value;
       const BF* xp = static_cast<const BF*>(x);
@@ -582,7 +630,8 @@ hipError_t launch_kda_causal_conv1d_varlen(
             (const void*)kda_causal_conv1d_varlen_946_kernel<
                 VT, kE, decltype(b_silu)::value, decltype(b_bias)::value,
                 decltype(b_split)::value, decltype(b_cs)::value,
-                decltype(b_skip0)::value>,
+                decltype(b_skip0)::value, decltype(b_nt)::value,
+                decltype(b_fc)::value>,
             grid, dim3(bs, 1, 1), kargs, 0, stream, &cfg);
         return;
       }
@@ -590,15 +639,24 @@ hipError_t launch_kda_causal_conv1d_varlen(
       kda_causal_conv1d_varlen_946_kernel<
           VT, kE, decltype(b_silu)::value, decltype(b_bias)::value,
           decltype(b_split)::value, decltype(b_cs)::value,
-          decltype(b_skip0)::value>
+          decltype(b_skip0)::value, decltype(b_nt)::value,
+          decltype(b_fc)::value>
           <<<grid, bs, 0, stream>>>(
               xp, weight, bias, csp, cu_seqlens, cache_indices, has_initial_state,
               oqkv, oq, ok, ov, x_stride_t, out_stride_t, cs_stride_slot,
               cs_stride_win, C, bpp, num_seqs, chunk_t, num_slots);
     };
+    auto d_fc = [&](auto vt, auto ec, auto b_silu, auto b_bias, auto b_split, auto b_cs, auto b_skip0, auto b_nt) {
+      if (fuse_commit) launch_946(vt, ec, b_silu, b_bias, b_split, b_cs, b_skip0, b_nt, std::true_type{});
+      else             launch_946(vt, ec, b_silu, b_bias, b_split, b_cs, b_skip0, b_nt, std::false_type{});
+    };
+    auto d_nt = [&](auto vt, auto ec, auto b_silu, auto b_bias, auto b_split, auto b_cs, auto b_skip0) {
+      if (use_nt_store) d_fc(vt, ec, b_silu, b_bias, b_split, b_cs, b_skip0, std::true_type{});
+      else              d_fc(vt, ec, b_silu, b_bias, b_split, b_cs, b_skip0, std::false_type{});
+    };
     auto d_skip = [&](auto vt, auto ec, auto b_silu, auto b_bias, auto b_split, auto b_cs) {
-      if (skip_zero_slot) launch_946(vt, ec, b_silu, b_bias, b_split, b_cs, std::true_type{});
-      else                launch_946(vt, ec, b_silu, b_bias, b_split, b_cs, std::false_type{});
+      if (skip_zero_slot) d_nt(vt, ec, b_silu, b_bias, b_split, b_cs, std::true_type{});
+      else                d_nt(vt, ec, b_silu, b_bias, b_split, b_cs, std::false_type{});
     };
     auto d_cs = [&](auto vt, auto ec, auto b_silu, auto b_bias, auto b_split) {
       if (has_cs) d_skip(vt, ec, b_silu, b_bias, b_split, std::true_type{});
@@ -621,10 +679,11 @@ hipError_t launch_kda_causal_conv1d_varlen(
 
     hipError_t err = hipGetLastError();
     if (err != hipSuccess) return err;
-    if (has_cs && (update_conv_state || has_track)) {
+    if (has_cs && ((update_conv_state && !fuse_commit) || has_track)) {
       err = launch_kda_conv_state_commit_varlen(
           x, conv_state, cu_seqlens, cache_indices, has_initial_state, x_stride_t,
-          cs_stride_slot, cs_stride_win, 0, C, update_conv_state ? num_seqs : -num_seqs,
+          cs_stride_slot, cs_stride_win, 0, C,
+          (update_conv_state && !fuse_commit) ? num_seqs : -num_seqs,
           num_slots, skip_zero_slot, stream,
           track_conv_indices, track_conv_slots, num_track_conv, track_conv_2d);
     }

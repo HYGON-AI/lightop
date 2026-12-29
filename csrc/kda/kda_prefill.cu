@@ -526,6 +526,7 @@ __device__ __forceinline__ void decode_bid(int b_id, int& I, int& J) {
 struct K1Small256LDS {
   alignas(16) float beta[64];          //   256 B
   alignas(16) float tau[4 * 32];       //   512 B
+  alignas(16) float etau[4 * 32];      //   512 B (precomputed exp2(tau) -> 0 post-barrier v_exp!)
   union {
     struct {
       alignas(16) BF slot_kr[64 * 32]; // 4,096 B (XOR-swizzled)
@@ -892,6 +893,7 @@ __device__ __forceinline__ void kda_prefill_prepare_256t_body(
       for (int i = 0; i < 4; ++i) lam[i][j] += excl;
       if (lg == 3) {
         smem.tau[wave * 32 + k2_loc + j] = inc;
+        smem.etau[wave * 32 + k2_loc + j] = fast_exp2f(inc);
         smem.pa.facd[wave * 32 + k2_loc + j] = fast_exp2f(fminf(-inc, 118.f));
       }
     }
@@ -908,12 +910,12 @@ __device__ __forceinline__ void kda_prefill_prepare_256t_body(
       *reinterpret_cast<B2*>(smem.pa.slot_kr + lds_off) = pk_bf16x2(k0 * e0, k1 * e1);
       *reinterpret_cast<B2*>(smem.pa.slot_ke + lds_off) = pk_bf16x2(k0 * g0, k1 * g1);
     }
-    __syncthreads();  // Barrier 1 of kb: tau, facd, slot_qr/kr/ke ALL published!
+    __syncthreads();  // Barrier 1 of kb: tau, etau, facd, slot_qr/kr/ke ALL published!
 
     if (wave == 0 && lane < 32) {
-      dl_g[kb * 32 + lane] = fast_exp2f(
-          (smem.tau[0 * 32 + lane] + smem.tau[1 * 32 + lane]) +
-          (smem.tau[2 * 32 + lane] + smem.tau[3 * 32 + lane]));
+      dl_g[kb * 32 + lane] =
+          (smem.etau[0 * 32 + lane] * smem.etau[1 * 32 + lane]) *
+          (smem.etau[2 * 32 + lane] * smem.etau[3 * 32 + lane]);
     }
 
     const int wave_m = get_wave_id_uniform();
@@ -937,16 +939,16 @@ __device__ __forceinline__ void kda_prefill_prepare_256t_body(
                                    nullptr, nullptr, 16 * I, 16 * J, lr_m, lg_m,
                                    zinit, acc_kk[m], acc_qk[m]);
       } else if (b_id == 7) {
-        mmac_16x16_k32_dual_acc<2>(smem.pa.slot_kr, smem.pa.slot_qr, smem.pa.slot_ke,
-                                   smem.tau + 1 * 32, nullptr, 32, 0, lr_m, lg_m,
+        mmac_16x16_k32_dual_acc<1>(smem.pa.slot_kr, smem.pa.slot_qr, smem.pa.slot_ke,
+                                   smem.etau + 1 * 32, nullptr, 32, 0, lr_m, lg_m,
                                    zinit, acc_kk[m], acc_qk[m]);
       } else if (b_id == 8) {
-        mmac_16x16_k32_dual_acc<2>(smem.pa.slot_kr, smem.pa.slot_qr, smem.pa.slot_ke,
-                                   smem.tau + 2 * 32, nullptr, 48, 16, lr_m, lg_m,
+        mmac_16x16_k32_dual_acc<1>(smem.pa.slot_kr, smem.pa.slot_qr, smem.pa.slot_ke,
+                                   smem.etau + 2 * 32, nullptr, 48, 16, lr_m, lg_m,
                                    zinit, acc_kk[m], acc_qk[m]);
       } else {
-        mmac_16x16_k32_dual_acc<3>(smem.pa.slot_kr, smem.pa.slot_qr, smem.pa.slot_ke,
-                                   smem.tau + 1 * 32, smem.tau + 2 * 32, 48, 0, lr_m, lg_m,
+        mmac_16x16_k32_dual_acc<5>(smem.pa.slot_kr, smem.pa.slot_qr, smem.pa.slot_ke,
+                                   smem.etau + 1 * 32, smem.etau + 2 * 32, 48, 0, lr_m, lg_m,
                                    zinit, acc_kk[m], acc_qk[m]);
       }
     }
@@ -960,11 +962,11 @@ __device__ __forceinline__ void kda_prefill_prepare_256t_body(
         float ec_g[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-          float carry = 0.f;
-          if (J > 0) carry += smem.tau[0 * 32 + k4 + j];
-          if (J > 1) carry += smem.tau[1 * 32 + k4 + j];
-          if (J > 2) carry += smem.tau[2 * 32 + k4 + j];
-          ec_g[j] = fast_exp2f(carry);
+          float c = 1.f;
+          if (J > 0) c *= smem.etau[0 * 32 + k4 + j];
+          if (J > 1) c *= smem.etau[1 * 32 + k4 + j];
+          if (J > 2) c *= smem.etau[2 * 32 + k4 + j];
+          ec_g[j] = c;
         }
         const int Rq = 16 * J + lr_m;
         const B4 qr = *reinterpret_cast<const B4*>(
@@ -974,12 +976,10 @@ __device__ __forceinline__ void kda_prefill_prepare_256t_body(
         q_g[(J * 8 + kt) * 64 + lane_m] = transpose_4x4_lg_b4s(f4_to_b4s(qsc), lr_m, lg_m);
 
         const int kl = kt2 * 16 + lr_m;
-        const float t0v = smem.tau[0 * 32 + kl], t1v = smem.tau[1 * 32 + kl];
-        const float t2v = smem.tau[2 * 32 + kl], t3v = smem.tau[3 * 32 + kl];
-        const float carry_lr = (J == 0) ? 0.f : ((J == 1) ? t0v : ((J == 2) ? (t0v + t1v) : (t0v + t1v + t2v)));
-        const float tail_lr  = (J < 3 ? t3v : 0.f) + (J < 2 ? t2v : 0.f) + (J < 1 ? t1v : 0.f);
-        const float ec_lr = fast_exp2f(carry_lr);
-        const float ek_lr = fast_exp2f(tail_lr);
+        const float et0 = smem.etau[0 * 32 + kl], et1 = smem.etau[1 * 32 + kl];
+        const float et2 = smem.etau[2 * 32 + kl], et3 = smem.etau[3 * 32 + kl];
+        const float ec_lr = (J == 0) ? 1.f : ((J == 1) ? et0 : ((J == 2) ? (et0 * et1) : ((et0 * et1) * et2)));
+        const float ek_lr = (J == 3) ? 1.f : ((J == 2) ? et3 : ((J == 1) ? (et2 * et3) : ((et1 * et2) * et3)));
         F4 kbf, ktf;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -1799,7 +1799,7 @@ __device__ __forceinline__ void kda_prefill_prepare_256t_body(
 #endif
 
 #if defined(__gfx946__)
-constexpr int kK1MinBlocks = 6;
+constexpr int kK1MinBlocks = 4;
 #else
 constexpr int kK1MinBlocks = 2;
 #endif
@@ -1938,6 +1938,42 @@ __device__ __forceinline__ void commit_16kb_to_lds(
 }
 
 #if defined(__gfx946__)
+using lds_s16_ptr = short __attribute__((address_space(3)))*;
+
+__device__ __forceinline__ int mls_swz_b4s(int lin_idx) {
+  return lin_idx ^ (((lin_idx >> 5) & 0xF) << 1);
+}
+
+// Verified gfx946 hardware MLS_32x32_b16 (bps=true, L1-bypass) 16 KB async HBM->LDS loader.
+// Requires lds_dst to be 4096-byte aligned in LDS (alignas(4096)) so physical Addr[11:8] matches mls_swz_b4s!
+template <int kWaves>
+__device__ __forceinline__ void mls_load_16kb_946(
+    B4s* __restrict__ lds_dst, const B4s* __restrict__ g_src, int wave_id) {
+  if constexpr (kWaves == 8) {
+    const uint64_t a = reinterpret_cast<uint64_t>(g_src + wave_id * 256);
+    const I32x4 rsrc = {static_cast<int>(a & 0xFFFFFFFFu), static_cast<int>(a >> 32), 32, 0};
+    __builtin_hcu_matrix_load_32x32_b16(
+        rsrc, (lds_s16_ptr)&lds_dst[wave_id * 256], 0, true, false, false, false, true);
+  } else if constexpr (kWaves == 4) {
+    const uint64_t a0 = reinterpret_cast<uint64_t>(g_src + wave_id * 256);
+    const uint64_t a1 = reinterpret_cast<uint64_t>(g_src + (wave_id + 4) * 256);
+    const I32x4 r0 = {static_cast<int>(a0 & 0xFFFFFFFFu), static_cast<int>(a0 >> 32), 32, 0};
+    const I32x4 r1 = {static_cast<int>(a1 & 0xFFFFFFFFu), static_cast<int>(a1 >> 32), 32, 0};
+    __builtin_hcu_matrix_load_32x32_b16(
+        r0, (lds_s16_ptr)&lds_dst[wave_id * 256], 0, true, false, false, false, true);
+    __builtin_hcu_matrix_load_32x32_b16(
+        r1, (lds_s16_ptr)&lds_dst[(wave_id + 4) * 256], 0, true, false, false, false, true);
+  } else if constexpr (kWaves == 16) {
+    if (wave_id < 8) {
+      const uint64_t a = reinterpret_cast<uint64_t>(g_src + wave_id * 256);
+      const I32x4 rsrc = {static_cast<int>(a & 0xFFFFFFFFu), static_cast<int>(a >> 32), 32, 0};
+      __builtin_hcu_matrix_load_32x32_b16(
+          rsrc, (lds_s16_ptr)&lds_dst[wave_id * 256], 0, true, false, false, false, true);
+    }
+  }
+  return;
+}
+
 // Zero-LDS direct matrix_store_32x16_b16 (t=true, m_pad=16) for aligned output,
 // with automatic lts=true -> my_lds fallback for odd unaligned out_stride_t.
 __device__ __forceinline__ void store_out_64x16_wave_946(
@@ -1996,7 +2032,6 @@ __global__ __launch_bounds__(kBV * 4, 2) void kda_prefill_recurrence_kernel(
   constexpr int kNumVTiles = kHeadDim / kBV;
   constexpr int kWaves = kBV / 16;
   constexpr int kThreads = kBV * 4;
-  constexpr int kPfVecs = 1024 / kThreads;
 
   const int bid = blockIdx.x;
   const int v_tile = (kNumVTiles == 1) ? 0 : (bid % kNumVTiles);
@@ -2028,7 +2063,7 @@ __global__ __launch_bounds__(kBV * 4, 2) void kda_prefill_recurrence_kernel(
     return;
   }
 
-  alignas(16) __shared__ B4s buf_x[2][32 * 64];      // 32,768 B (Ping-Pong W/Q/K_tail)
+  alignas(4096) __shared__ B4s buf_x[2][32 * 64];    // 32,768 B (4KB-aligned MLS Ping-Pong W/Q/K_tail)
   alignas(16) __shared__ BF wave_buf[kWaves * 1024]; // 16,384 B (BV128) / 8,192 B (BV64)
   alignas(16) __shared__ B4s tri_lds[10 * 64];       //  5,120 B (A_qk, overwritten safely in Phase 3)
   alignas(16) __shared__ float d_lds[2][128];        //  1,024 B (total BV128: 55,296 B <= 64 KB -> 2 CTAs/CU!)
@@ -2050,11 +2085,13 @@ __global__ __launch_bounds__(kBV * 4, 2) void kda_prefill_recurrence_kernel(
   const int num_chunks = static_cast<int>((seq_len + kChunkSize - 1) / kChunkSize);
 
   if (num_chunks > 0) {
+    const int wave0 = get_wave_id_uniform();
     const int tid0 = hide_licm(static_cast<int>(threadIdx.x));
     const uint8_t* ws0 = ws_base + static_cast<size_t>(chunk_base * a.heads + h) * KdaChunkWs::kBytesPerChunk;
-    coop_load_16kb<kThreads>(buf_x[0], KdaChunkWs::w_cptr(ws0), tid0);
+    mls_load_16kb_946<kWaves>(buf_x[0], KdaChunkWs::w_cptr(ws0), wave0);
     coop_load_5kb<kThreads>(tri_lds, KdaChunkWs::aqk_cptr(ws0), tid0);
     if (tid0 < 128) d_lds[0][tid0] = KdaChunkWs::dlast_cptr(ws0)[tid0];
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
     __syncthreads();
   }
 
@@ -2069,29 +2106,23 @@ __global__ __launch_bounds__(kBV * 4, 2) void kda_prefill_recurrence_kernel(
     {
       const int wave_s = get_wave_id_uniform();
       const int lane_s = hide_licm(static_cast<int>(threadIdx.x) & 63);
-      const int tid_s = wave_s * 64 + lane_s;
       const int lg_s = lane_s >> 4, lr_s = lane_s & 15;
       const int vt_idx = (v_tile_base + wave_s * 16) >> 4;
       BF* my_lds = wave_buf + wave_s * 1024;
 
-      B8 pf[kPfVecs];
-      prefetch_16kb_to_reg<kThreads>(pf, KdaChunkWs::q_cptr(ws), tid_s);
-      pin_b8(pf[0]);
+      // Async MLS_32x32_b16(bps=true) prefetch of Q into buf_x[s1] (0 prefetch VGPRs, 0 L1 pollution!)
+      mls_load_16kb_946<kWaves>(buf_x[s1], KdaChunkWs::q_cptr(ws), wave_s);
 
+      // Exact zero-ALU constant-offset swizzle: mls_swz_b4s((I*8+kt)*64 + lane_s) == (I*8+kt)*64 + (lane_base ^ (kt<<2))!
+      const int lane_base = lane_s ^ ((lane_s >> 5) << 1);
       F4 acc[4] = {{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
 #pragma unroll
-      for (int kt = 0; kt < 4; ++kt) {
+      for (int kt = 0; kt < 8; ++kt) {
         const B4s sb = f4_to_b4s(S_w[kt]);
+        const int lswz_kt = lane_base ^ (kt << 2);
 #pragma unroll
-        for (int I = 0; I < 4; ++I) acc[I] = mmac_bf16_16x16x16(buf_x[s0][(I * 8 + kt) * 64 + lane_s], sb, acc[I]);
-      }
-      commit_16kb_to_lds<kThreads>(buf_x[s1], pf, tid_s);
-      pin_f4(acc[0]);
-#pragma unroll
-      for (int kt = 4; kt < 8; ++kt) {
-        const B4s sb = f4_to_b4s(S_w[kt]);
-#pragma unroll
-        for (int I = 0; I < 4; ++I) acc[I] = mmac_bf16_16x16x16(buf_x[s0][(I * 8 + kt) * 64 + lane_s], sb, acc[I]);
+        for (int I = 0; I < 4; ++I)
+          acc[I] = mmac_bf16_16x16x16(buf_x[s0][(I * 8 + kt) * 64 + lswz_kt], sb, acc[I]);
       }
 
       const B4s* u0_g = KdaChunkWs::u0_cptr(ws);
@@ -2102,35 +2133,28 @@ __global__ __launch_bounds__(kBV * 4, 2) void kda_prefill_recurrence_kernel(
         for (int i = 0; i < 4; ++i) acc[I][i] = bf_to_f32(u0_b[i]) - acc[I][i];
       }
       transpose_u_wave_local(my_lds, acc, L, ut, lr_s, lg_s);
+      asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
       __syncthreads();  // Barrier 1/3: buf_x[s1]=Q ready, buf_x[s0] free!
     }
 
     {
       const int wave_s = get_wave_id_uniform();
       const int lane_s = hide_licm(static_cast<int>(threadIdx.x) & 63);
-      const int tid_s = wave_s * 64 + lane_s;
       const int lg_s = lane_s >> 4, lr_s = lane_s & 15;
       const int v_global = v_tile_base + wave_s * 16;
       BF* my_lds = wave_buf + wave_s * 1024;
 
-      B8 pf[kPfVecs];
-      prefetch_16kb_to_reg<kThreads>(pf, KdaChunkWs::ktail_cptr(ws), tid_s);
-      pin_b8(pf[0]);
+      mls_load_16kb_946<kWaves>(buf_x[s0], KdaChunkWs::ktail_cptr(ws), wave_s);
 
+      const int lane_base = lane_s ^ ((lane_s >> 5) << 1);
       F4 acc[4] = {{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
 #pragma unroll
-      for (int kt = 0; kt < 4; ++kt) {
+      for (int kt = 0; kt < 8; ++kt) {
         const B4s sb = f4_to_b4s(S_w[kt]);
+        const int lswz_kt = lane_base ^ (kt << 2);
 #pragma unroll
-        for (int I = 0; I < 4; ++I) acc[I] = mmac_bf16_16x16x16_lts1(buf_x[s1][(I * 8 + kt) * 64 + lane_s], sb, acc[I]);
-      }
-      commit_16kb_to_lds<kThreads>(buf_x[s0], pf, tid_s);
-      pin_f4(acc[0]);
-#pragma unroll
-      for (int kt = 4; kt < 8; ++kt) {
-        const B4s sb = f4_to_b4s(S_w[kt]);
-#pragma unroll
-        for (int I = 0; I < 4; ++I) acc[I] = mmac_bf16_16x16x16_lts1(buf_x[s1][(I * 8 + kt) * 64 + lane_s], sb, acc[I]);
+        for (int I = 0; I < 4; ++I)
+          acc[I] = mmac_bf16_16x16x16_lts1(buf_x[s1][(I * 8 + kt) * 64 + lswz_kt], sb, acc[I]);
       }
       pin_f4(acc[0]);
 #pragma unroll
@@ -2139,6 +2163,8 @@ __global__ __launch_bounds__(kBV * 4, 2) void kda_prefill_recurrence_kernel(
         for (int J = 0; J <= I; ++J)
           acc[I] = mmac_bf16_16x16x16_lts1(tri_lds[tri_blk_id(I, J) * 64 + lane_s], ut[J], acc[I]);
 
+      // Wait for buf_x[s0]=Ktail MLS BEFORE store_out so output matrix_store streams asynchronously in Stage 3!
+      asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
       store_out_64x16_wave_946(
           acc, my_lds, a.out + t0 * a.out_stride_t + h * kHeadDim + v_global,
           a.out_stride_t, L, lane_s, lr_s, lg_s);
@@ -2155,28 +2181,21 @@ __global__ __launch_bounds__(kBV * 4, 2) void kda_prefill_recurrence_kernel(
           ? (ws_base + static_cast<size_t>((chunk_base + c + 1) * a.heads + h) * KdaChunkWs::kBytesPerChunk)
           : nullptr;
 
-      B8 pf[kPfVecs];
       if (has_next) {
-        prefetch_16kb_to_reg<kThreads>(pf, KdaChunkWs::w_cptr(ws_next), tid_s);
-        pin_b8(pf[0]);
+        mls_load_16kb_946<kWaves>(buf_x[s1], KdaChunkWs::w_cptr(ws_next), wave_s);
       }
+      const int lane_base = lane_s ^ ((lane_s >> 5) << 1);
+      int lswz_j[8];
 #pragma unroll
-      for (int kt = 0; kt < 4; ++kt) {
+      for (int m = 0; m < 8; ++m) lswz_j[m] = lane_base ^ (m << 2);
+#pragma unroll
+      for (int kt = 0; kt < 8; ++kt) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) S_w[kt][i] *= d_lds[s0][kt * 16 + i * 4 + lg_s];
+        const int j_base = (kt & 1) << 2;
 #pragma unroll
-        for (int J = 0; J < 4; ++J) S_w[kt] = mmac_bf16_16x16x16(ut[J], buf_x[s0][(kt * 4 + J) * 64 + lane_s], S_w[kt]);
-      }
-      if (has_next) {
-        commit_16kb_to_lds<kThreads>(buf_x[s1], pf, tid_s);
-      }
-      pin_f4(S_w[0]);
-#pragma unroll
-      for (int kt = 4; kt < 8; ++kt) {
-#pragma unroll
-        for (int i = 0; i < 4; ++i) S_w[kt][i] *= d_lds[s0][kt * 16 + i * 4 + lg_s];
-#pragma unroll
-        for (int J = 0; J < 4; ++J) S_w[kt] = mmac_bf16_16x16x16(ut[J], buf_x[s0][(kt * 4 + J) * 64 + lane_s], S_w[kt]);
+        for (int J = 0; J < 4; ++J)
+          S_w[kt] = mmac_bf16_16x16x16(ut[J], buf_x[s0][(kt * 4 + J) * 64 + lswz_j[j_base + J]], S_w[kt]);
       }
       if (c == 0 && a.track_state != nullptr) {
         float* tr_h = a.track_state +
@@ -2197,6 +2216,7 @@ __global__ __launch_bounds__(kBV * 4, 2) void kda_prefill_recurrence_kernel(
       if (has_next) {
         coop_load_5kb<kThreads>(tri_lds, KdaChunkWs::aqk_cptr(ws_next), tid_s);
         if (tid_s < 128) d_lds[s1][tid_s] = KdaChunkWs::dlast_cptr(ws_next)[tid_s];
+        asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
         __syncthreads();  // Barrier 3/3: buf_x[s1]=W_next, tri_lds, d_lds[s1] ready!
       }
     }
@@ -3062,19 +3082,17 @@ __global__ __launch_bounds__(1024, 1) void kda_cp_hr_reduce_946_kernel(
 #if defined(__gfx946__)
   if (plan->total_chunks <= 0 || !plan->use_cp || plan->bv != 128) return;
 
-  union Hr946Smem {
+  union alignas(4096) Hr946Smem {
     struct {
-      struct {
-        alignas(16) B4s buf_x[2][32 * 64];   // 32,768 B
-        alignas(16) BF wave_buf[8 * 1024];   // 16,384 B
-        alignas(16) B4s tri_lds[10 * 64];    //  5,120 B
-        alignas(16) float d_lds[2][128];     //  1,024 B (55,296 B / half)
-      } half[2];                             // 110,592 B <= 128 KB!
+      alignas(4096) B4s buf_x[2][2][32 * 64]; // 65,536 B (ALL 4 buffers strictly 4096B-aligned for MLS!)
+      alignas(16) BF wave_buf[2][8 * 1024];   // 32,768 B
+      alignas(16) B4s tri_lds[2][10 * 64];    // 10,240 B
+      alignas(16) float d_lds[2][2][128];     //  2,048 B (total 110,592 B <= 128 KB!)
     } f;
     struct {
-      alignas(16) B4s buf_x[2][32 * 64];     // 32,768 B
-      alignas(16) BF wave_buf[16 * 1024];    // 32,768 B
-      alignas(16) float d_lds[2][128];       //  1,024 B (66,560 B <= 128 KB!)
+      alignas(4096) B4s buf_x[2][32 * 64];    // 32,768 B (strictly 4096B-aligned for MLS!)
+      alignas(16) BF wave_buf[16 * 1024];     // 32,768 B
+      alignas(16) float d_lds[2][128];        //  1,024 B (66,560 B <= 128 KB!)
     } r;
   };
   static_assert(sizeof(Hr946Smem) <= 131072, "Hr946Smem must fit <= 128 KB LDS on gfx946!");
@@ -3113,7 +3131,10 @@ __global__ __launch_bounds__(1024, 1) void kda_cp_hr_reduce_946_kernel(
       return;
     }
 
-    auto& hs = smem.f.half[half];
+    auto& h_buf = smem.f.buf_x[half];
+    auto& h_wb  = smem.f.wave_buf[half];
+    auto& h_tri = smem.f.tri_lds[half];
+    auto& h_dl  = smem.f.d_lds[half];
     F4 H_w[8];
     {
       const int lane0 = hide_licm(static_cast<int>(threadIdx.x) & 63);
@@ -3127,9 +3148,10 @@ __global__ __launch_bounds__(1024, 1) void kda_cp_hr_reduce_946_kernel(
                 : nullptr;
         load_state_wave(H_w, init_h, w8_0 * 16, lr0, lg0);
         const uint8_t* ws0 = ws_base + static_cast<size_t>(sd.chunk_base * a.heads + h) * KdaChunkWs::kBytesPerChunk;
-        coop_load_16kb<512>(hs.buf_x[0], KdaChunkWs::w_cptr(ws0), tid8);
-        coop_load_5kb<512>(hs.tri_lds, KdaChunkWs::aqk_cptr(ws0), tid8);
-        if (tid8 < 128) hs.d_lds[0][tid8] = KdaChunkWs::dlast_cptr(ws0)[tid8];
+        mls_load_16kb_946<8>(h_buf[0], KdaChunkWs::w_cptr(ws0), w8_0);
+        coop_load_5kb<512>(h_tri, KdaChunkWs::aqk_cptr(ws0), tid8);
+        if (tid8 < 128) h_dl[0][tid8] = KdaChunkWs::dlast_cptr(ws0)[tid8];
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
       }
       __syncthreads();
     }
@@ -3148,28 +3170,20 @@ __global__ __launch_bounds__(1024, 1) void kda_cp_hr_reduce_946_kernel(
         const int wid = get_wave_id_uniform();
         const int w8 = wid & 7;
         const int lane_s = hide_licm(static_cast<int>(threadIdx.x) & 63);
-        const int tid8 = w8 * 64 + lane_s;
         const int lg_s = lane_s >> 4, lr_s = lane_s & 15;
-        BF* my_lds = hs.wave_buf + w8 * 1024;
+        BF* my_lds = h_wb + w8 * 1024;
 
         if (active_h) {
-          B8 pf[2];
-          prefetch_16kb_to_reg<512>(pf, KdaChunkWs::q_cptr(ws), tid8);
-          pin_b8(pf[0]);
+          mls_load_16kb_946<8>(h_buf[s1], KdaChunkWs::q_cptr(ws), w8);
+          const int lane_base = lane_s ^ ((lane_s >> 5) << 1);
           F4 acc[4] = {{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
 #pragma unroll
-          for (int kt = 0; kt < 4; ++kt) {
+          for (int kt = 0; kt < 8; ++kt) {
             const B4s sb = f4_to_b4s(H_w[kt]);
+            const int lswz_kt = lane_base ^ (kt << 2);
 #pragma unroll
-            for (int I = 0; I < 4; ++I) acc[I] = mmac_bf16_16x16x16(hs.buf_x[s0][(I * 8 + kt) * 64 + lane_s], sb, acc[I]);
-          }
-          commit_16kb_to_lds<512>(hs.buf_x[s1], pf, tid8);
-          pin_f4(acc[0]);
-#pragma unroll
-          for (int kt = 4; kt < 8; ++kt) {
-            const B4s sb = f4_to_b4s(H_w[kt]);
-#pragma unroll
-            for (int I = 0; I < 4; ++I) acc[I] = mmac_bf16_16x16x16(hs.buf_x[s0][(I * 8 + kt) * 64 + lane_s], sb, acc[I]);
+            for (int I = 0; I < 4; ++I)
+              acc[I] = mmac_bf16_16x16x16(h_buf[s0][(I * 8 + kt) * 64 + lswz_kt], sb, acc[I]);
           }
           const B4s* u0_g = KdaChunkWs::u0_cptr(ws);
 #pragma unroll
@@ -3179,6 +3193,7 @@ __global__ __launch_bounds__(1024, 1) void kda_cp_hr_reduce_946_kernel(
             for (int i = 0; i < 4; ++i) acc[I][i] = bf_to_f32(u0_b[i]) - acc[I][i];
           }
           transpose_u_wave_local(my_lds, acc, L, ut, lr_s, lg_s);
+          asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
         }
         __syncthreads();
       }
@@ -3187,35 +3202,28 @@ __global__ __launch_bounds__(1024, 1) void kda_cp_hr_reduce_946_kernel(
         const int wid = get_wave_id_uniform();
         const int w8 = wid & 7;
         const int lane_s = hide_licm(static_cast<int>(threadIdx.x) & 63);
-        const int tid8 = w8 * 64 + lane_s;
         const int lg_s = lane_s >> 4, lr_s = lane_s & 15;
-        BF* my_lds = hs.wave_buf + w8 * 1024;
+        BF* my_lds = h_wb + w8 * 1024;
 
         if (active_h) {
-          B8 pf[2];
-          prefetch_16kb_to_reg<512>(pf, KdaChunkWs::ktail_cptr(ws), tid8);
-          pin_b8(pf[0]);
+          mls_load_16kb_946<8>(h_buf[s0], KdaChunkWs::ktail_cptr(ws), w8);
+          const int lane_base = lane_s ^ ((lane_s >> 5) << 1);
           F4 acc[4] = {{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
 #pragma unroll
-          for (int kt = 0; kt < 4; ++kt) {
+          for (int kt = 0; kt < 8; ++kt) {
             const B4s sb = f4_to_b4s(H_w[kt]);
+            const int lswz_kt = lane_base ^ (kt << 2);
 #pragma unroll
-            for (int I = 0; I < 4; ++I) acc[I] = mmac_bf16_16x16x16_lts1(hs.buf_x[s1][(I * 8 + kt) * 64 + lane_s], sb, acc[I]);
-          }
-          commit_16kb_to_lds<512>(hs.buf_x[s0], pf, tid8);
-          pin_f4(acc[0]);
-#pragma unroll
-          for (int kt = 4; kt < 8; ++kt) {
-            const B4s sb = f4_to_b4s(H_w[kt]);
-#pragma unroll
-            for (int I = 0; I < 4; ++I) acc[I] = mmac_bf16_16x16x16_lts1(hs.buf_x[s1][(I * 8 + kt) * 64 + lane_s], sb, acc[I]);
+            for (int I = 0; I < 4; ++I)
+              acc[I] = mmac_bf16_16x16x16_lts1(h_buf[s1][(I * 8 + kt) * 64 + lswz_kt], sb, acc[I]);
           }
           pin_f4(acc[0]);
 #pragma unroll
           for (int I = 0; I < 4; ++I)
 #pragma unroll
             for (int J = 0; J <= I; ++J)
-              acc[I] = mmac_bf16_16x16x16_lts1(hs.tri_lds[tri_blk_id(I, J) * 64 + lane_s], ut[J], acc[I]);
+              acc[I] = mmac_bf16_16x16x16_lts1(h_tri[tri_blk_id(I, J) * 64 + lane_s], ut[J], acc[I]);
+          asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
           store_out_64x16_wave_946(
               acc, my_lds, a.out + t0 * a.out_stride_t + h * kHeadDim + w8 * 16,
               a.out_stride_t, L, lane_s, lr_s, lg_s);
@@ -3235,26 +3243,21 @@ __global__ __launch_bounds__(1024, 1) void kda_cp_hr_reduce_946_kernel(
             : nullptr;
 
         if (active_h) {
-          B8 pf[2];
           if (has_next) {
-            prefetch_16kb_to_reg<512>(pf, KdaChunkWs::w_cptr(ws_next), tid8);
-            pin_b8(pf[0]);
+            mls_load_16kb_946<8>(h_buf[s1], KdaChunkWs::w_cptr(ws_next), w8);
           }
+          const int lane_base = lane_s ^ ((lane_s >> 5) << 1);
+          int lswz_j[8];
 #pragma unroll
-          for (int kt = 0; kt < 4; ++kt) {
+          for (int m = 0; m < 8; ++m) lswz_j[m] = lane_base ^ (m << 2);
 #pragma unroll
-            for (int i = 0; i < 4; ++i) H_w[kt][i] *= hs.d_lds[s0][kt * 16 + i * 4 + lg_s];
+          for (int kt = 0; kt < 8; ++kt) {
 #pragma unroll
-            for (int J = 0; J < 4; ++J) H_w[kt] = mmac_bf16_16x16x16(ut[J], hs.buf_x[s0][(kt * 4 + J) * 64 + lane_s], H_w[kt]);
-          }
-          if (has_next) commit_16kb_to_lds<512>(hs.buf_x[s1], pf, tid8);
-          pin_f4(H_w[0]);
+            for (int i = 0; i < 4; ++i) H_w[kt][i] *= h_dl[s0][kt * 16 + i * 4 + lg_s];
+            const int j_base = (kt & 1) << 2;
 #pragma unroll
-          for (int kt = 4; kt < 8; ++kt) {
-#pragma unroll
-            for (int i = 0; i < 4; ++i) H_w[kt][i] *= hs.d_lds[s0][kt * 16 + i * 4 + lg_s];
-#pragma unroll
-            for (int J = 0; J < 4; ++J) H_w[kt] = mmac_bf16_16x16x16(ut[J], hs.buf_x[s0][(kt * 4 + J) * 64 + lane_s], H_w[kt]);
+            for (int J = 0; J < 4; ++J)
+              H_w[kt] = mmac_bf16_16x16x16(ut[J], h_buf[s0][(kt * 4 + J) * 64 + lswz_j[j_base + J]], H_w[kt]);
           }
           if (c == 0 && a.track_state != nullptr) {
             float* tr_h = a.track_state +
@@ -3273,8 +3276,9 @@ __global__ __launch_bounds__(1024, 1) void kda_cp_hr_reduce_946_kernel(
             }
           }
           if (has_next) {
-            coop_load_5kb<512>(hs.tri_lds, KdaChunkWs::aqk_cptr(ws_next), tid8);
-            if (tid8 < 128) hs.d_lds[s1][tid8] = KdaChunkWs::dlast_cptr(ws_next)[tid8];
+            coop_load_5kb<512>(h_tri, KdaChunkWs::aqk_cptr(ws_next), tid8);
+            if (tid8 < 128) h_dl[s1][tid8] = KdaChunkWs::dlast_cptr(ws_next)[tid8];
+            asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
           }
         }
         if (has_next) __syncthreads();
@@ -3348,8 +3352,9 @@ __global__ __launch_bounds__(1024, 1) void kda_cp_hr_reduce_946_kernel(
       }
     }
     const uint8_t* ws0 = ws_base + static_cast<size_t>(sd.chunk_base * a.heads + h) * KdaChunkWs::kBytesPerChunk;
-    coop_load_16kb<1024>(smem.r.buf_x[0], KdaChunkWs::w_cptr(ws0), tid0);
+    mls_load_16kb_946<16>(smem.r.buf_x[0], KdaChunkWs::w_cptr(ws0), wid0);
     if (tid0 < 128) smem.r.d_lds[0][tid0] = KdaChunkWs::dlast_cptr(ws0)[tid0];
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
     __syncthreads();
   }
 
@@ -3363,30 +3368,22 @@ __global__ __launch_bounds__(1024, 1) void kda_cp_hr_reduce_946_kernel(
     {
       const int wid_s = get_wave_id_uniform();
       const int lane_s = hide_licm(static_cast<int>(threadIdx.x) & 63);
-      const int tid_s = wid_s * 64 + lane_s;
       const int lg_s = lane_s >> 4, lr_s = lane_s & 15;
       const bool is_r = (wid_s >= 8);
       const int vt_idx = wid_s & 7;
       BF* my_lds = smem.r.wave_buf + wid_s * 1024;
 
-      B8 pf[1];
-      prefetch_16kb_to_reg<1024>(pf, KdaChunkWs::ktail_cptr(ws), tid_s);
-      pin_b8(pf[0]);
+      mls_load_16kb_946<16>(smem.r.buf_x[1], KdaChunkWs::ktail_cptr(ws), wid_s);
 
+      const int lane_base = lane_s ^ ((lane_s >> 5) << 1);
       F4 acc[4] = {{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
 #pragma unroll
-      for (int kt = 0; kt < 4; ++kt) {
+      for (int kt = 0; kt < 8; ++kt) {
         const B4s sb = f4_to_b4s(State_w[kt]);
+        const int lswz_kt = lane_base ^ (kt << 2);
 #pragma unroll
-        for (int I = 0; I < 4; ++I) acc[I] = mmac_bf16_16x16x16(smem.r.buf_x[0][(I * 8 + kt) * 64 + lane_s], sb, acc[I]);
-      }
-      commit_16kb_to_lds<1024>(smem.r.buf_x[1], pf, tid_s);
-      pin_f4(acc[0]);
-#pragma unroll
-      for (int kt = 4; kt < 8; ++kt) {
-        const B4s sb = f4_to_b4s(State_w[kt]);
-#pragma unroll
-        for (int I = 0; I < 4; ++I) acc[I] = mmac_bf16_16x16x16(smem.r.buf_x[0][(I * 8 + kt) * 64 + lane_s], sb, acc[I]);
+        for (int I = 0; I < 4; ++I)
+          acc[I] = mmac_bf16_16x16x16(smem.r.buf_x[0][(I * 8 + kt) * 64 + lswz_kt], sb, acc[I]);
       }
 #pragma unroll
       for (int I = 0; I < 4; ++I)
@@ -3403,6 +3400,7 @@ __global__ __launch_bounds__(1024, 1) void kda_cp_hr_reduce_946_kernel(
         }
       }
       transpose_u_wave_local(my_lds, acc, L, ut, lr_s, lg_s);
+      asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
       __syncthreads();  // Barrier 1/2: buf_x[1]=Ktail ready, buf_x[0] free!
     }
 
@@ -3416,29 +3414,25 @@ __global__ __launch_bounds__(1024, 1) void kda_cp_hr_reduce_946_kernel(
           ? (ws_base + static_cast<size_t>((sd.chunk_base + c + 1) * a.heads + h) * KdaChunkWs::kBytesPerChunk)
           : nullptr;
 
-      B8 pf[1];
       if (has_next) {
-        prefetch_16kb_to_reg<1024>(pf, KdaChunkWs::w_cptr(ws_next), tid_s);
-        pin_b8(pf[0]);
+        mls_load_16kb_946<16>(smem.r.buf_x[0], KdaChunkWs::w_cptr(ws_next), wid_s);
       }
+      const int lane_base = lane_s ^ ((lane_s >> 5) << 1);
+      int lswz_j[8];
 #pragma unroll
-      for (int kt = 0; kt < 4; ++kt) {
+      for (int m = 0; m < 8; ++m) lswz_j[m] = lane_base ^ (m << 2);
+#pragma unroll
+      for (int kt = 0; kt < 8; ++kt) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) State_w[kt][i] *= smem.r.d_lds[ds0][kt * 16 + i * 4 + lg_s];
+        const int j_base = (kt & 1) << 2;
 #pragma unroll
-        for (int J = 0; J < 4; ++J) State_w[kt] = mmac_bf16_16x16x16(ut[J], smem.r.buf_x[1][(kt * 4 + J) * 64 + lane_s], State_w[kt]);
-      }
-      if (has_next) commit_16kb_to_lds<1024>(smem.r.buf_x[0], pf, tid_s);
-      pin_f4(State_w[0]);
-#pragma unroll
-      for (int kt = 4; kt < 8; ++kt) {
-#pragma unroll
-        for (int i = 0; i < 4; ++i) State_w[kt][i] *= smem.r.d_lds[ds0][kt * 16 + i * 4 + lg_s];
-#pragma unroll
-        for (int J = 0; J < 4; ++J) State_w[kt] = mmac_bf16_16x16x16(ut[J], smem.r.buf_x[1][(kt * 4 + J) * 64 + lane_s], State_w[kt]);
+        for (int J = 0; J < 4; ++J)
+          State_w[kt] = mmac_bf16_16x16x16(ut[J], smem.r.buf_x[1][(kt * 4 + J) * 64 + lswz_j[j_base + J]], State_w[kt]);
       }
       if (has_next) {
         if (tid_s < 128) smem.r.d_lds[ds1][tid_s] = KdaChunkWs::dlast_cptr(ws_next)[tid_s];
+        asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
         __syncthreads();  // Barrier 2/2: buf_x[0]=W_next & d_lds[ds1] ready!
       }
     }
@@ -4221,6 +4215,7 @@ __global__ __launch_bounds__(64, 3) void kda_cp_seg_scan_kernel(
   const int v_local = v_tile * 16;
 
   const int G = sd0.num_segs_in_seq;
+  if (G <= 0) return;
   const int base = sd0.global_seg_base;
 
   F4 S_w[8];
@@ -4301,6 +4296,190 @@ __global__ __launch_bounds__(64, 3) void kda_cp_seg_scan_kernel(
   }
 }
 
+// =========================================================================
+// gfx946 Coalesced 4-Wave (BV=64, 256t, 64 KB LDS -> 2 CTAs/CU) Segment Prefix Scan!
+//   - Eliminates 8x cache-line amplification on seg_H R+W (100% coalesced F4 via XOR-swizzled s_lds!)
+//   - Eliminates 4x redundant seg_R_packed HBM reads via shared Ping-Pong MLS_32x32_b16(bps=true)!
+//   - Zero-ALU constant-offset lswz[ok] for r_lds reads + full track_chunk_to_slot snapshot support!
+// =========================================================================
+__global__ __launch_bounds__(256, 2) void kda_cp_seg_scan_946_kernel(
+    KdaPrefillArgs a, const KdaDevicePlan* __restrict__ plan,
+    const KdaSegmentDesc* __restrict__ seq_first_segs,
+    const KdaSegmentDesc* __restrict__ all_segs,
+    float* __restrict__ seg_H, const B4s* __restrict__ seg_R_packed) {
+#if defined(__gfx946__)
+  if (plan->total_chunks <= 0 || !plan->use_cp) return;
+  const int bid = blockIdx.x;
+  const int v_tile = bid & 1;   // 0..1 (BV=64: 2 CTAs/head)
+  const int sh = bid >> 1;
+  const int ms_idx = sh / a.heads;
+  const int h = sh % a.heads;
+  if (ms_idx >= plan->num_mseqs) return;
+
+  const KdaSegmentDesc sd0 = seq_first_segs[ms_idx];
+  const int slot = sd0.slot;
+  const bool valid_slot =
+      (a.skip_zero_slot ? (slot > 0) : (slot >= 0)) && (slot < a.num_state_slots);
+  if (!valid_slot && a.state_ids != nullptr) return;
+
+  alignas(4096) __shared__ B4s r_lds[2][32 * 64];  // 32,768 B (2x 16 KB MLS ping-pong!)
+  alignas(16)   __shared__ float s_lds[4][16 * 128]; // 32,768 B (total = 65,536 B = exact 64 KB -> 2 CTAs/CU!)
+
+  const int wave = get_wave_id_uniform();
+  const int lane = hide_licm(static_cast<int>(threadIdx.x) & 63);
+  const int lg = lane >> 4, lr = lane & 15;
+  const int c4 = lane & 31, r_half = lane >> 5;
+  const int v_local = v_tile * 64 + wave * 16;
+  float* my_s = s_lds[wave];
+  F4* my_s_f4 = reinterpret_cast<F4*>(my_s);
+
+  const int G = sd0.num_segs_in_seq;
+  if (G <= 0) return;
+  const int base = sd0.global_seg_base;
+  const int lane_base = lane ^ ((lane >> 5) << 1);
+  int lswz[8];
+#pragma unroll
+  for (int ok = 0; ok < 8; ++ok) lswz[ok] = lane_base ^ (ok << 2);
+
+  // Coalesced F4 load of initial seg_H[base] -> XOR-swizzled s_lds -> S_w[0..7]
+  F4 S_w[8];
+  {
+    const F4* h0_f4 = reinterpret_cast<const F4*>(
+        seg_H + (static_cast<int64_t>(base) * a.heads + h) * kHeadDim * kHeadDim +
+        v_local * 128);
+#pragma unroll
+    for (int rp = 0; rp < 8; ++rp) {
+      const int r = rp * 2 + r_half;
+      my_s_f4[r * 32 + (c4 ^ r)] = h0_f4[r * 32 + c4];
+    }
+    __builtin_amdgcn_wave_barrier();
+#pragma unroll
+    for (int ok = 0; ok < 8; ++ok) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int col_c4 = (ok * 4 + i) ^ lr;
+        S_w[ok][i] = my_s[lr * 128 + col_c4 * 4 + lg];
+      }
+    }
+    __builtin_amdgcn_wave_barrier();
+  }
+
+  for (int g = 1; g < G; ++g) {
+    // Snapshot last chunk of previous r_seg (g >= 2) if tracked in prefix cache
+    if (g >= 2 && a.track_chunk_to_slot != nullptr && a.final_state != nullptr && all_segs != nullptr) {
+      const KdaSegmentDesc prev_sd = all_segs[base + g - 1];
+      const int last_ck = prev_sd.chunk_base + prev_sd.seg_chunks - 1;
+      const int tslot = a.track_chunk_to_slot[last_ck];
+      if ((a.skip_zero_slot ? (tslot > 0) : (tslot >= 0)) && (tslot < a.num_state_slots)) {
+        float* tr_h = a.final_state +
+                      static_cast<int64_t>(tslot) * a.final_state_slot_stride +
+                      static_cast<int64_t>(h) * kHeadDim * kHeadDim;
+        store_state_wave(S_w, tr_h, v_local, lr, lg);
+      }
+    }
+    const int64_t sh_idx = static_cast<int64_t>(base + g) * a.heads + h;
+    const B4s* Rg = seg_R_packed + sh_idx * 64 * 64;
+    F4* hg_f4 = reinterpret_cast<F4*>(
+        seg_H + sh_idx * kHeadDim * kHeadDim + v_local * 128);
+
+    // Overlap first 16KB of Rg (pt=0..3) MLS prefetch with coalesced seg_H <-> S_w swap!
+    mls_load_16kb_946<4>(r_lds[0], Rg, wave);
+
+    B4s sa[8];
+#pragma unroll
+    for (int pt = 0; pt < 8; ++pt) sa[pt] = f4_to_b4s(S_w[pt]);
+
+#pragma unroll
+    for (int ok = 0; ok < 8; ++ok) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int col_c4 = (ok * 4 + i) ^ lr;
+        my_s[lr * 128 + col_c4 * 4 + lg] = S_w[ok][i];
+      }
+    }
+    __builtin_amdgcn_wave_barrier();
+#pragma unroll
+    for (int rp = 0; rp < 8; ++rp) {
+      const int r = rp * 2 + r_half;
+      const F4 h_in = hg_f4[r * 32 + c4];
+      const int s_idx = r * 32 + (c4 ^ r);
+      const F4 s_out = my_s_f4[s_idx];
+      hg_f4[r * 32 + c4] = s_out;
+      my_s_f4[s_idx] = h_in;
+    }
+    __builtin_amdgcn_wave_barrier();
+#pragma unroll
+    for (int ok = 0; ok < 8; ++ok) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int col_c4 = (ok * 4 + i) ^ lr;
+        S_w[ok][i] = my_s[lr * 128 + col_c4 * 4 + lg];
+      }
+    }
+    asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+    __syncthreads();  // r_lds[0] (pt=0..3) ready!
+
+    // Overlap second 16KB of Rg (pt=4..7) MLS prefetch with pt=0..3 MMAC!
+    mls_load_16kb_946<4>(r_lds[1], Rg + 32 * 64, wave);
+#pragma unroll
+    for (int pt = 0; pt < 4; ++pt) {
+      const B4s a_p = sa[pt];
+#pragma unroll
+      for (int ok = 0; ok < 8; ++ok)
+        S_w[ok] = mmac_bf16_16x16x16(a_p, r_lds[0][(pt * 8 + ok) * 64 + lswz[ok]], S_w[ok]);
+    }
+    asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+    __syncthreads();  // r_lds[1] (pt=4..7) ready, r_lds[0] free!
+#pragma unroll
+    for (int pt = 4; pt < 8; ++pt) {
+      const B4s a_p = sa[pt];
+#pragma unroll
+      for (int ok = 0; ok < 8; ++ok)
+        S_w[ok] = mmac_bf16_16x16x16(a_p, r_lds[1][((pt - 4) * 8 + ok) * 64 + lswz[ok]], S_w[ok]);
+    }
+    if (g + 1 < G) {
+      asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+      __syncthreads();  // Ensure all waves finish r_lds[1] before next g overwrites r_lds[0]/r_lds[1]
+    }
+  }
+
+  if (G >= 2 && a.track_chunk_to_slot != nullptr && a.final_state != nullptr && all_segs != nullptr) {
+    const KdaSegmentDesc last_sd = all_segs[base + G - 1];
+    const int last_ck = last_sd.chunk_base + last_sd.seg_chunks - 1;
+    const int tslot = a.track_chunk_to_slot[last_ck];
+    if ((a.skip_zero_slot ? (tslot > 0) : (tslot >= 0)) && (tslot < a.num_state_slots)) {
+      float* tr_h = a.final_state +
+                    static_cast<int64_t>(tslot) * a.final_state_slot_stride +
+                    static_cast<int64_t>(h) * kHeadDim * kHeadDim;
+      store_state_wave(S_w, tr_h, v_local, lr, lg);
+    }
+  }
+
+  if (a.final_state != nullptr && valid_slot) {
+    F4* fin_f4 = reinterpret_cast<F4*>(
+        a.final_state + static_cast<int64_t>(slot) * a.final_state_slot_stride +
+        static_cast<int64_t>(h) * kHeadDim * kHeadDim + v_local * 128);
+#pragma unroll
+    for (int ok = 0; ok < 8; ++ok) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int col_c4 = (ok * 4 + i) ^ lr;
+        my_s[lr * 128 + col_c4 * 4 + lg] = S_w[ok][i];
+      }
+    }
+    __builtin_amdgcn_wave_barrier();
+#pragma unroll
+    for (int rp = 0; rp < 8; ++rp) {
+      const int r = rp * 2 + r_half;
+      fin_f4[r * 32 + c4] = my_s_f4[r * 32 + (c4 ^ r)];
+    }
+  }
+#else
+  (void)a; (void)plan; (void)seq_first_segs; (void)all_segs; (void)seg_H; (void)seg_R_packed;
+#endif
+  return;
+}
+
 #if defined(__gfx946__)
 template <int kBV>
 __global__ __launch_bounds__(kBV * 4, 2) void kda_cp_seg_output_kernel(
@@ -4311,7 +4490,6 @@ __global__ __launch_bounds__(kBV * 4, 2) void kda_cp_seg_output_kernel(
   constexpr int kNumVTiles = kHeadDim / kBV;
   constexpr int kWaves = kBV / 16;
   constexpr int kThreads = kBV * 4;
-  constexpr int kPfVecs = 1024 / kThreads;
 
   const int bid = blockIdx.x;
   const int v_tile = (kNumVTiles == 1) ? 0 : (bid % kNumVTiles);
@@ -4333,7 +4511,7 @@ __global__ __launch_bounds__(kBV * 4, 2) void kda_cp_seg_output_kernel(
   const int last_chunk_len = sd.last_chunk_len;
   const int v_tile_base = v_tile * kBV;
 
-  alignas(16) __shared__ B4s buf_x[2][32 * 64];
+  alignas(4096) __shared__ B4s buf_x[2][32 * 64];
   alignas(16) __shared__ BF wave_buf[kWaves * 1024];
   alignas(16) __shared__ B4s tri_lds[10 * 64];
   alignas(16) __shared__ float d_lds[2][128];
@@ -4349,9 +4527,10 @@ __global__ __launch_bounds__(kBV * 4, 2) void kda_cp_seg_output_kernel(
     load_state_wave(S_w, seg_S_in + seg_off, v_tile_base + wave0 * 16, lr0, lg0);
 
     const uint8_t* ws0 = ws_base + static_cast<size_t>(chunk_base * a.heads + h) * KdaChunkWs::kBytesPerChunk;
-    coop_load_16kb<kThreads>(buf_x[0], KdaChunkWs::w_cptr(ws0), tid0);
+    mls_load_16kb_946<kWaves>(buf_x[0], KdaChunkWs::w_cptr(ws0), wave0);
     coop_load_5kb<kThreads>(tri_lds, KdaChunkWs::aqk_cptr(ws0), tid0);
     if (tid0 < 128) d_lds[0][tid0] = KdaChunkWs::dlast_cptr(ws0)[tid0];
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
     __syncthreads();
   }
 
@@ -4366,30 +4545,22 @@ __global__ __launch_bounds__(kBV * 4, 2) void kda_cp_seg_output_kernel(
     {
       const int wave_s = get_wave_id_uniform();
       const int lane_s = hide_licm(static_cast<int>(threadIdx.x) & 63);
-      const int tid_s = wave_s * 64 + lane_s;
       const int lg_s = lane_s >> 4, lr_s = lane_s & 15;
       const int vt_idx = (v_tile_base + wave_s * 16) >> 4;
       BF* my_lds = wave_buf + wave_s * 1024;
       const uint8_t* ws = ws_base + static_cast<size_t>((chunk_base + c) * a.heads + h) * KdaChunkWs::kBytesPerChunk;
 
-      B8 pf[kPfVecs];
-      prefetch_16kb_to_reg<kThreads>(pf, KdaChunkWs::q_cptr(ws), tid_s);
-      pin_b8(pf[0]);
+      mls_load_16kb_946<kWaves>(buf_x[s1], KdaChunkWs::q_cptr(ws), wave_s);
 
+      const int lane_base = lane_s ^ ((lane_s >> 5) << 1);
       F4 acc[4] = {{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
 #pragma unroll
-      for (int kt = 0; kt < 4; ++kt) {
+      for (int kt = 0; kt < 8; ++kt) {
         const B4s sb = f4_to_b4s(S_w[kt]);
+        const int lswz_kt = lane_base ^ (kt << 2);
 #pragma unroll
-        for (int I = 0; I < 4; ++I) acc[I] = mmac_bf16_16x16x16(buf_x[s0][(I * 8 + kt) * 64 + lane_s], sb, acc[I]);
-      }
-      commit_16kb_to_lds<kThreads>(buf_x[s1], pf, tid_s);
-      pin_f4(acc[0]);
-#pragma unroll
-      for (int kt = 4; kt < 8; ++kt) {
-        const B4s sb = f4_to_b4s(S_w[kt]);
-#pragma unroll
-        for (int I = 0; I < 4; ++I) acc[I] = mmac_bf16_16x16x16(buf_x[s0][(I * 8 + kt) * 64 + lane_s], sb, acc[I]);
+        for (int I = 0; I < 4; ++I)
+          acc[I] = mmac_bf16_16x16x16(buf_x[s0][(I * 8 + kt) * 64 + lswz_kt], sb, acc[I]);
       }
       const B4s* u0_g = KdaChunkWs::u0_cptr(ws);
 #pragma unroll
@@ -4399,38 +4570,31 @@ __global__ __launch_bounds__(kBV * 4, 2) void kda_cp_seg_output_kernel(
         for (int i = 0; i < 4; ++i) acc[I][i] = bf_to_f32(u0_b[i]) - acc[I][i];
       }
       transpose_u_wave_local(my_lds, acc, L, ut, lr_s, lg_s);
+      asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
       __syncthreads();
     }
 
     {
       const int wave_s = get_wave_id_uniform();
       const int lane_s = hide_licm(static_cast<int>(threadIdx.x) & 63);
-      const int tid_s = wave_s * 64 + lane_s;
       const int lg_s = lane_s >> 4, lr_s = lane_s & 15;
       const int v_global = v_tile_base + wave_s * 16;
       BF* my_lds = wave_buf + wave_s * 1024;
       const uint8_t* ws = ws_base + static_cast<size_t>((chunk_base + c) * a.heads + h) * KdaChunkWs::kBytesPerChunk;
 
-      B8 pf[kPfVecs];
       if (has_next) {
-        prefetch_16kb_to_reg<kThreads>(pf, KdaChunkWs::ktail_cptr(ws), tid_s);
-        pin_b8(pf[0]);
+        mls_load_16kb_946<kWaves>(buf_x[s0], KdaChunkWs::ktail_cptr(ws), wave_s);
       }
 
+      const int lane_base = lane_s ^ ((lane_s >> 5) << 1);
       F4 acc[4] = {{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
 #pragma unroll
-      for (int kt = 0; kt < 4; ++kt) {
+      for (int kt = 0; kt < 8; ++kt) {
         const B4s sb = f4_to_b4s(S_w[kt]);
+        const int lswz_kt = lane_base ^ (kt << 2);
 #pragma unroll
-        for (int I = 0; I < 4; ++I) acc[I] = mmac_bf16_16x16x16_lts1(buf_x[s1][(I * 8 + kt) * 64 + lane_s], sb, acc[I]);
-      }
-      if (has_next) commit_16kb_to_lds<kThreads>(buf_x[s0], pf, tid_s);
-      pin_f4(acc[0]);
-#pragma unroll
-      for (int kt = 4; kt < 8; ++kt) {
-        const B4s sb = f4_to_b4s(S_w[kt]);
-#pragma unroll
-        for (int I = 0; I < 4; ++I) acc[I] = mmac_bf16_16x16x16_lts1(buf_x[s1][(I * 8 + kt) * 64 + lane_s], sb, acc[I]);
+        for (int I = 0; I < 4; ++I)
+          acc[I] = mmac_bf16_16x16x16_lts1(buf_x[s1][(I * 8 + kt) * 64 + lswz_kt], sb, acc[I]);
       }
       pin_f4(acc[0]);
 #pragma unroll
@@ -4439,10 +4603,15 @@ __global__ __launch_bounds__(kBV * 4, 2) void kda_cp_seg_output_kernel(
         for (int J = 0; J <= I; ++J)
           acc[I] = mmac_bf16_16x16x16_lts1(tri_lds[tri_blk_id(I, J) * 64 + lane_s], ut[J], acc[I]);
 
+      if (has_next) {
+        asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+      }
       store_out_64x16_wave_946(
           acc, my_lds, a.out + t0 * a.out_stride_t + h * kHeadDim + v_global,
           a.out_stride_t, L, lane_s, lr_s, lg_s);
-      if (has_next) __syncthreads();
+      if (has_next) {
+        __syncthreads();
+      }
     }
 
     if (has_next) {
@@ -4452,28 +4621,24 @@ __global__ __launch_bounds__(kBV * 4, 2) void kda_cp_seg_output_kernel(
       const int lg_s = lane_s >> 4;
       const uint8_t* ws_next =
           ws_base + static_cast<size_t>((chunk_base + c + 1) * a.heads + h) * KdaChunkWs::kBytesPerChunk;
-      B8 pf[kPfVecs];
-      prefetch_16kb_to_reg<kThreads>(pf, KdaChunkWs::w_cptr(ws_next), tid_s);
-      pin_b8(pf[0]);
+      mls_load_16kb_946<kWaves>(buf_x[s1], KdaChunkWs::w_cptr(ws_next), wave_s);
 
+      const int lane_base = lane_s ^ ((lane_s >> 5) << 1);
+      int lswz_j[8];
 #pragma unroll
-      for (int kt = 0; kt < 4; ++kt) {
+      for (int m = 0; m < 8; ++m) lswz_j[m] = lane_base ^ (m << 2);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) S_w[kt][i] *= d_lds[s0][kt * 16 + i * 4 + lg_s];
-#pragma unroll
-        for (int J = 0; J < 4; ++J) S_w[kt] = mmac_bf16_16x16x16(ut[J], buf_x[s0][(kt * 4 + J) * 64 + lane_s], S_w[kt]);
-      }
-      commit_16kb_to_lds<kThreads>(buf_x[s1], pf, tid_s);
-      pin_f4(S_w[0]);
-#pragma unroll
-      for (int kt = 4; kt < 8; ++kt) {
+      for (int kt = 0; kt < 8; ++kt) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) S_w[kt][i] *= d_lds[s0][kt * 16 + i * 4 + lg_s];
+        const int j_base = (kt & 1) << 2;
 #pragma unroll
-        for (int J = 0; J < 4; ++J) S_w[kt] = mmac_bf16_16x16x16(ut[J], buf_x[s0][(kt * 4 + J) * 64 + lane_s], S_w[kt]);
+        for (int J = 0; J < 4; ++J)
+          S_w[kt] = mmac_bf16_16x16x16(ut[J], buf_x[s0][(kt * 4 + J) * 64 + lswz_j[j_base + J]], S_w[kt]);
       }
       coop_load_5kb<kThreads>(tri_lds, KdaChunkWs::aqk_cptr(ws_next), tid_s);
       if (tid_s < 128) d_lds[s1][tid_s] = KdaChunkWs::dlast_cptr(ws_next)[tid_s];
+      asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
       __syncthreads();
       if (a.track_chunk_to_slot != nullptr && a.final_state != nullptr) {
         const int tslot_c = a.track_chunk_to_slot[chunk_base + c];
@@ -4743,23 +4908,8 @@ __global__ __launch_bounds__(kBV * 4, (kBV == 64) ? 2 : 1) void kda_cp_seg_outpu
 // =========================================================================
 __device__ __forceinline__ int choose_direct_bv_dev(int num_seqs, int heads, int effective_cus) {
 #if defined(__gfx946__)
-  // On gfx946 (96 CU, 2 CTAs/CU for both BV128 and BV64 -> 192 slots):
-  // BV128 has half the W/Q/Ktail HBM reads; only split to BV64 if BV128 fills < 75% of CUs (< effective_cus)
-  // AND BV64 fits cleanly in <= 1 full wave (ctas_64 <= effective_cus * 2)!
-  const int ctas_128 = num_seqs * heads;
-  const int slots_128 = effective_cus * 2;
-  const int full_128 = ctas_128 / slots_128;
-  const int rem_128 = ctas_128 % slots_128;
-  const float tail_128 = (rem_128 == 0) ? 0.0f : ((rem_128 <= effective_cus) ? 0.72f : 1.00f);
-  const float c128 = static_cast<float>(full_128) * 1.00f + tail_128;
-
-  const int ctas_64 = ctas_128 * 2;
-  const int slots_64 = effective_cus * 2;
-  const int full_64 = ctas_64 / slots_64;
-  const int rem_64 = ctas_64 % slots_64;
-  const float tail_64 = (rem_64 == 0) ? 0.0f : ((rem_64 <= effective_cus) ? 0.65f : 0.92f);
-  const float c64 = static_cast<float>(full_64) * 1.08f + tail_64;
-  return (ctas_128 < effective_cus && c64 < c128) ? 64 : 128;
+  // Matches choose_direct_bv_host: MLS recurrence<64> beats BV=128 whenever N*H < effective_cus.
+  return (num_seqs * heads < effective_cus) ? 64 : 128;
 #else
   const int ctas_128 = num_seqs * heads;
   const int full_128 = ctas_128 / effective_cus;
@@ -4916,10 +5066,17 @@ __global__ __launch_bounds__(256, 1) void kda_gpu_plan_kernel(
   if (tid < 64) {
     float my_cost = 1e30f;
     int my_seg_c = 32;
+#if defined(__gfx946__)
+    // Exhaustively evaluate every integer seg_c in [cand_min_seg, cand_min_seg + 63] capped by g_max <= max_g.
+    const int seg_c = cand_min_seg + tid;
+    const int g_max = (max_chunks + seg_c - 1) / seg_c;
+    if (g_max >= 2 && g_max <= max_g && seg_c >= cand_min_seg && seg_c <= kMaxCpSegC) {
+#else
     const int g_max = tid + 2;
     if (g_max <= max_g) {
       const int seg_c = (max_chunks + g_max - 1) / g_max;
       if (seg_c >= cand_min_seg && seg_c <= kMaxCpSegC) {
+#endif
         int total_f_segs = 0, total_r_segs = 0, max_sc = 0;
         for (int i = 0; i < N; ++i) {
           int nch;
@@ -4947,7 +5104,9 @@ __global__ __launch_bounds__(256, 1) void kda_gpu_plan_kernel(
         const int slots_out = effective_cus * 2;
         const int waves_out = (out_ctas > 0) ? ((out_ctas + slots_out - 1) / slots_out) : 0;
         my_cost = (waves_hr * 0.85f + waves_out * 1.00f) * static_cast<float>(max_sc) +
-                  static_cast<float>(g_max) * 0.12f;
+                  static_cast<float>(g_max) * 0.08f;
+        my_seg_c = seg_c;
+    }
 #else
         const int hr_ctas = (total_f_segs + 2 * total_r_segs) * a.heads;
         const int out_ctas = total_r_segs * a.heads;
@@ -4957,10 +5116,10 @@ __global__ __launch_bounds__(256, 1) void kda_gpu_plan_kernel(
         const float hr_w = (waves_hr * 0.65f > 1.00f) ? (waves_hr * 0.65f) : 1.00f;
         my_cost = (hr_w + waves_out * 1.00f) * static_cast<float>(max_sc) +
                   static_cast<float>(g_max) * 4.0f;
-#endif
         my_seg_c = seg_c;
       }
     }
+#endif
     cand_cost[tid] = my_cost;
     cand_segc[tid] = my_seg_c;
   }
@@ -5045,10 +5204,10 @@ __global__ __launch_bounds__(256, 1) void kda_gpu_plan_kernel(
       const int slots_64 = effective_cus * 2;
       const int full_64 = ctas_64 / slots_64;
       const int rem_64 = ctas_64 % slots_64;
-      const float tail_64 = (rem_64 == 0) ? 0.0f : ((rem_64 <= effective_cus) ? 0.65f : 0.92f);
-      const float c64 = (static_cast<float>(full_64) * 1.08f + tail_64) * static_cast<float>(max_chunks);
+      const float tail_64 = (rem_64 == 0) ? 0.0f : ((rem_64 <= effective_cus) ? 0.72f : 0.82f);
+      const float c64 = (static_cast<float>(full_64) * 1.06f + tail_64) * static_cast<float>(max_chunks);
       const float best_direct = (bv == 64) ? c64 : c128;
-      if (max_chunks >= 24 && max_segs_cap > 0 && best_cp_cost < best_direct * 0.96f) {
+      if (max_chunks >= 24 && max_segs_cap > 0 && best_cp_cost < best_direct * 0.98f) {
         use_cp = true;
         bv = 128;
         chosen_seg_c = (chosen_seg_c > 0) ? chosen_seg_c : best_seg_c;
@@ -5422,19 +5581,8 @@ FallbackDeviceWs& get_fallback_ws() {
 
 int choose_direct_bv_host(int num_seqs, int heads, int effective_cus, bool is946) {
   if (is946) {
-    const int ctas_128 = num_seqs * heads;
-    const int slots_128 = effective_cus * 2;
-    const int full_128 = ctas_128 / slots_128;
-    const int rem_128 = ctas_128 % slots_128;
-    const float tail_128 = (rem_128 == 0) ? 0.0f : ((rem_128 <= effective_cus) ? 0.72f : 1.00f);
-    const float c128 = static_cast<float>(full_128) * 1.00f + tail_128;
-    const int ctas_64 = ctas_128 * 2;
-    const int slots_64 = effective_cus * 2;
-    const int full_64 = ctas_64 / slots_64;
-    const int rem_64 = ctas_64 % slots_64;
-    const float tail_64 = (rem_64 == 0) ? 0.0f : ((rem_64 <= effective_cus) ? 0.65f : 0.92f);
-    const float c64 = static_cast<float>(full_64) * 1.08f + tail_64;
-    return (ctas_128 < effective_cus && c64 < c128) ? 64 : 128;
+    // On gfx946 with MLS recurrence<64>, BV=64 empirically beats BV=128 whenever N*H < effective_cus.
+    return (num_seqs * heads < effective_cus) ? 64 : 128;
   }
   const int ctas_128 = num_seqs * heads;
   const int full_128 = ctas_128 / effective_cus;
@@ -5550,40 +5698,57 @@ hipError_t build_kda_prefill_plan(
   int best_seg_c = std::max(8, std::min(max_cp_seg_c, max_chunks / 4));
   if (L.cp_possible && max_chunks >= cand_min_seg) {
     const int max_g = std::max(2, std::min(64, max_chunks / cand_min_seg));
-    for (int g_max = 2; g_max <= max_g; ++g_max) {
-      const int seg_c = (max_chunks + g_max - 1) / g_max;
-      if (seg_c < cand_min_seg || seg_c > max_cp_seg_c) continue;
-      int total_f = 0, total_r = 0, max_sc = 0;
-      for (int i = 0; i < num_seqs; ++i) {
-        if (nch[i] <= 0) continue;
-        const int G = std::max(1, (nch[i] + seg_c - 1) / seg_c);
-        total_f += 1;
-        if (G > 1) total_r += (G - 1);
-        const int sc = (nch[i] + G - 1) / G;
-        if (sc > max_sc) max_sc = sc;
-      }
-      float cost;
-      if (is946) {
+    if (is946) {
+      const int seg_c_end = std::min(max_cp_seg_c, cand_min_seg + 63);
+      for (int seg_c = cand_min_seg; seg_c <= seg_c_end; ++seg_c) {
+        const int g_max = (max_chunks + seg_c - 1) / seg_c;
+        if (g_max < 2 || g_max > max_g) continue;
+        int total_f = 0, total_r = 0, max_sc = 0;
+        for (int i = 0; i < num_seqs; ++i) {
+          if (nch[i] <= 0) continue;
+          const int G = std::max(1, (nch[i] + seg_c - 1) / seg_c);
+          total_f += 1;
+          if (G > 1) total_r += (G - 1);
+          const int sc = (nch[i] + G - 1) / G;
+          if (sc > max_sc) max_sc = sc;
+        }
         const int f_pairs = (heads + 1) >> 1;
         const int hr_ctas = total_f * f_pairs + total_r * heads;
         const int out_ctas = total_r * heads;
         const int waves_hr = (hr_ctas + effective_cus - 1) / effective_cus;
         const int slots_out = effective_cus * 2;
         const int waves_out = (out_ctas > 0) ? ((out_ctas + slots_out - 1) / slots_out) : 0;
-        cost = (waves_hr * 0.85f + waves_out * 1.00f) * static_cast<float>(max_sc) +
-               static_cast<float>(g_max) * 0.12f;
-      } else {
+        const float cost = (waves_hr * 0.85f + waves_out * 1.00f) * static_cast<float>(max_sc) +
+                           static_cast<float>(g_max) * 0.08f;
+        if (cost < best_cp_raw) {
+          best_cp_raw = cost;
+          best_seg_c = seg_c;
+        }
+      }
+    } else {
+      for (int g_max = 2; g_max <= max_g; ++g_max) {
+        const int seg_c = (max_chunks + g_max - 1) / g_max;
+        if (seg_c < cand_min_seg || seg_c > max_cp_seg_c) continue;
+        int total_f = 0, total_r = 0, max_sc = 0;
+        for (int i = 0; i < num_seqs; ++i) {
+          if (nch[i] <= 0) continue;
+          const int G = std::max(1, (nch[i] + seg_c - 1) / seg_c);
+          total_f += 1;
+          if (G > 1) total_r += (G - 1);
+          const int sc = (nch[i] + G - 1) / G;
+          if (sc > max_sc) max_sc = sc;
+        }
         const int hr_ctas = (total_f + 2 * total_r) * heads;
         const int out_ctas = total_r * heads;
         const int waves_hr = (hr_ctas + effective_cus - 1) / effective_cus;
         const int waves_out = (out_ctas > 0) ? ((out_ctas + effective_cus - 1) / effective_cus) : 0;
         const float hr_w = std::max(1.00f, waves_hr * 0.65f);
-        cost = (hr_w + waves_out * 1.00f) * static_cast<float>(max_sc) +
-               static_cast<float>(g_max) * 4.0f;
-      }
-      if (cost < best_cp_raw) {
-        best_cp_raw = cost;
-        best_seg_c = seg_c;
+        const float cost = (hr_w + waves_out * 1.00f) * static_cast<float>(max_sc) +
+                           static_cast<float>(g_max) * 4.0f;
+        if (cost < best_cp_raw) {
+          best_cp_raw = cost;
+          best_seg_c = seg_c;
+        }
       }
     }
   }
@@ -5678,8 +5843,8 @@ hipError_t build_kda_prefill_plan(
       const int slots_64 = effective_cus * 2;
       const int full_64 = ctas_64 / slots_64;
       const int rem_64 = ctas_64 % slots_64;
-      const float tail_64 = (rem_64 == 0) ? 0.0f : ((rem_64 <= effective_cus) ? 0.65f : 0.92f);
-      const float c64 = (static_cast<float>(full_64) * 1.08f + tail_64) * static_cast<float>(max_chunks);
+      const float tail_64 = (rem_64 == 0) ? 0.0f : ((rem_64 <= effective_cus) ? 0.72f : 0.82f);
+      const float c64 = (static_cast<float>(full_64) * 1.06f + tail_64) * static_cast<float>(max_chunks);
       best_direct = (bv == 64) ? c64 : c128;
     } else {
       const float c128 = sim_direct_cost_938(128);
@@ -5687,7 +5852,8 @@ hipError_t build_kda_prefill_plan(
       bv = (c64 < c128) ? 64 : 128;
       best_direct = (bv == 64) ? c64 : c128;
     }
-    if (max_chunks >= 24 && L.max_segs > 0 && best_cp_cost < best_direct * 0.96f) {
+    const float cp_margin = is946 ? 0.98f : 0.96f;
+    if (max_chunks >= 24 && L.max_segs > 0 && best_cp_cost < best_direct * cp_margin) {
       use_cp = true;
       bv = 128;
       chosen_seg_c = (chosen_seg_c > 0) ? chosen_seg_c : best_seg_c;
@@ -5908,6 +6074,12 @@ hipError_t launch_kda_prefill_planned(
             args, d_plan, d_fsegs, d_fgids, d_rsegs, d_rgids, d_ws, d_seg_H, d_seg_R);
         err = hipGetLastError(); if (err != hipSuccess) return err;
       }
+      const unsigned int grid_scan_946 = static_cast<unsigned int>(summary.num_mseqs * args.heads * 2);
+      if (grid_scan_946 > 0) {
+        kda_cp_seg_scan_946_kernel<<<grid_scan_946, 256, 0, stream>>>(
+            args, d_plan, d_mseqs, d_segs, d_seg_H, d_seg_R);
+        err = hipGetLastError(); if (err != hipSuccess) return err;
+      }
     } else {
       const int hr_grid = (summary.num_fsegs + 2 * summary.num_rsegs) * args.heads;
       if (hr_grid > 0) {
@@ -5915,11 +6087,11 @@ hipError_t launch_kda_prefill_planned(
             args, d_plan, d_fsegs, d_fgids, d_rsegs, d_rgids, d_ws, d_seg_H, d_seg_R);
         err = hipGetLastError(); if (err != hipSuccess) return err;
       }
-    }
-    if (grid_scan > 0) {
-      kda_cp_seg_scan_kernel<<<grid_scan, 64, 0, stream>>>(
-          args, d_plan, d_mseqs, d_segs, d_seg_H, d_seg_R);
-      err = hipGetLastError(); if (err != hipSuccess) return err;
+      if (grid_scan > 0) {
+        kda_cp_seg_scan_kernel<<<grid_scan, 64, 0, stream>>>(
+            args, d_plan, d_mseqs, d_segs, d_seg_H, d_seg_R);
+        err = hipGetLastError(); if (err != hipSuccess) return err;
+      }
     }
     if (out_grid > 0) {
       kda_cp_seg_output_kernel<128><<<out_grid, 512, 0, stream>>>(
@@ -5942,8 +6114,9 @@ hipError_t launch_kda_prefill_planned(
         err = launch_die_kernel((const void*)kda_cp_r_reduce_bv64_kernel, dim3(r_grid, 1, 1), dim3(256, 1, 1), r_args, stream, false, 2u);
         if (err != hipSuccess) return err;
       }
-      if (grid_scan > 0) {
-        kda_cp_seg_scan_kernel<<<grid_scan, 64, 0, stream>>>(
+      const unsigned int grid_scan_946 = static_cast<unsigned int>(summary.num_mseqs * args.heads * 2);
+      if (grid_scan_946 > 0) {
+        kda_cp_seg_scan_946_kernel<<<grid_scan_946, 256, 0, stream>>>(
             args, d_plan, d_mseqs, d_segs, d_seg_H, d_seg_R);
         err = hipGetLastError(); if (err != hipSuccess) return err;
       }
@@ -6157,15 +6330,19 @@ hipError_t launch_kda_prefill(const KdaPrefillArgs& args, bool has_conv,
       kda_cp_hr_reduce_946_kernel<<<hr_grid_946, 1024, 0, stream>>>(
           args, d_plan, d_fsegs, d_fgids, d_rsegs, d_rgids, d_ws, d_seg_H, d_seg_R);
       err = hipGetLastError(); if (err != hipSuccess) return err;
+      const unsigned int grid_scan_946 = static_cast<unsigned int>(args.num_seqs * args.heads * 2);
+      kda_cp_seg_scan_946_kernel<<<grid_scan_946, 256, 0, stream>>>(
+          args, d_plan, d_mseqs, d_segs, d_seg_H, d_seg_R);
+      err = hipGetLastError(); if (err != hipSuccess) return err;
     } else {
       const int hr_grid = (L.max_segs * 2) * args.heads;
       kda_cp_hr_reduce_kernel<<<hr_grid, 512, 0, stream>>>(
           args, d_plan, d_fsegs, d_fgids, d_rsegs, d_rgids, d_ws, d_seg_H, d_seg_R);
       err = hipGetLastError(); if (err != hipSuccess) return err;
+      kda_cp_seg_scan_kernel<<<grid_scan, 64, 0, stream>>>(
+          args, d_plan, d_mseqs, d_segs, d_seg_H, d_seg_R);
+      err = hipGetLastError(); if (err != hipSuccess) return err;
     }
-    kda_cp_seg_scan_kernel<<<grid_scan, 64, 0, stream>>>(
-        args, d_plan, d_mseqs, d_segs, d_seg_H, d_seg_R);
-    err = hipGetLastError(); if (err != hipSuccess) return err;
     kda_cp_seg_output_kernel<128><<<seg_grid, 512, 0, stream>>>(
         args, d_plan, d_rsegs, d_rgids, d_ws, d_seg_H);
     err = hipGetLastError(); if (err != hipSuccess) return err;
@@ -6179,7 +6356,8 @@ hipError_t launch_kda_prefill(const KdaPrefillArgs& args, bool has_conv,
       if (err != hipSuccess) return err;
       err = launch_die_kernel((const void*)kda_cp_r_reduce_bv64_kernel, dim3(seg_grid, 1, 1), dim3(256, 1, 1), r_args, stream, false, 2u);
       if (err != hipSuccess) return err;
-      kda_cp_seg_scan_kernel<<<grid_scan, 64, 0, stream>>>(
+      const unsigned int grid_scan_946 = static_cast<unsigned int>(args.num_seqs * args.heads * 2);
+      kda_cp_seg_scan_946_kernel<<<grid_scan_946, 256, 0, stream>>>(
           args, d_plan, d_mseqs, d_segs, d_seg_H, d_seg_R);
       err = hipGetLastError(); if (err != hipSuccess) return err;
       err = launch_die_kernel((const void*)kda_cp_seg_output_kernel<64>, dim3(seg_grid, 1, 1), dim3(256, 1, 1), o_args, stream, false, 2u);
