@@ -34,6 +34,12 @@ struct StateRow {
     }
     return;
   }
+  __device__ __forceinline__ void add_pk(F4 k, F4 l, float u) {
+    const F4 uv = {u, u, u, u};
+    lo = lo + k * uv;
+    hi = hi + l * uv;
+    return;
+  }
 };
 
 struct StepVec {
@@ -65,6 +71,30 @@ __device__ __forceinline__ float l2_inv_norm_f2(F2 v) {
 //     Waves 3..7 (and all waves via shifted s index) compute Gate decay & fetch old[] ReplaySSM
 //     in parallel BEFORE the first __syncthreads(), and ssm_states h[0..3] loads AFTER Conv1D
 //     so Conv1D VGPRs are freed first -> keeps total VGPR <= 64 (2 CTAs/CU)!
+[[maybe_unused]] __device__ __forceinline__ void sched_barrier_946() {
+#if defined(__gfx946__) && defined(__has_builtin)
+#if __has_builtin(__builtin_hcu_sched_barrier)
+  __builtin_hcu_sched_barrier(0);
+#endif
+#endif
+  return;
+}
+
+// Packed FP32 8-element dot product: compiles cleanly to 1x v_pk_mul_f32 + 3x v_pk_fma_f32 + 1x v_add_f32
+// (2x FP32 throughput on gfx946: 39.32 TF vs 19.66 TF scalar!).
+[[maybe_unused]] __device__ __forceinline__ float dot8_pk_f32(
+    const F4& a_lo, const F4& a_hi, const F4& b_lo, const F4& b_hi) {
+  const F2 a0 = {a_lo[0], a_lo[1]}, a1 = {a_lo[2], a_lo[3]};
+  const F2 a2 = {a_hi[0], a_hi[1]}, a3 = {a_hi[2], a_hi[3]};
+  const F2 b0 = {b_lo[0], b_lo[1]}, b1 = {b_lo[2], b_lo[3]};
+  const F2 b2 = {b_hi[0], b_hi[1]}, b3 = {b_hi[2], b_hi[3]};
+  F2 acc = a0 * b0;
+  acc = acc + a1 * b1;
+  acc = acc + a2 * b2;
+  acc = acc + a3 * b3;
+  return acc[0] + acc[1];
+}
+
 template <int kSteps, int kBV, int kPack, bool kHasConv, bool kHasReplay,
           bool kIsDecode, bool kSafeGate, int kMaxWindow = 6>
 __global__ __launch_bounds__(kBV * 4) void kda_decode_verify_kernel(
@@ -103,9 +133,6 @@ __global__ __launch_bounds__(kBV * 4) void kda_decode_verify_kernel(
 
   __shared__ CurrentStep<kSteps, kBV> cur[kSteps];
   __shared__ float betas[kSteps];
-#if defined(__gfx946__)
-  __shared__ float kq_dots[kSteps];
-#endif
   __shared__ typename std::conditional<kHasReplay, ReplayStep<kBV>, int>::type
       old[kHasReplay ? kMaxWindow : 1];
 
@@ -129,6 +156,7 @@ __global__ __launch_bounds__(kBV * 4) void kda_decode_verify_kernel(
     const int safe_cursor = cursor > 0 ? cursor : 0;
     const int raw_count = safe_cursor / (banks ? banks : 2);
     count = raw_count > W ? W : raw_count;
+    if (count > kMaxWindow) count = kMaxWindow;
     src = banks ? (safe_cursor % banks + a.layer) % banks : (safe_cursor & 1);
     dst = banks ? (src + banks - 1) % banks : (1 - src);
     uoff = static_cast<int64_t>(slot) * a.update_slot +
@@ -284,12 +312,21 @@ __global__ __launch_bounds__(kBV * 4) void kda_decode_verify_kernel(
   }
 
   // 3. Load ssm_states AFTER Conv1D (keeps <= 64 VGPR -> 4 CTAs/CU = 32 waves/CU on gfx946!)
-  StateRow h[4];
+  // On gfx946: 2-V-Row 2-Pass (16 state VGPRs instead of 32 -> VGPR <= 64 -> Occ=8 -> 4 CTAs/CU = exact 1.000 wave for BH=384!)
+#if defined(__gfx946__)
+  constexpr bool kDecode2Pass946 = (kSteps == 1) && kIsDecode && (!kHasReplay);
+  constexpr bool kVerify1Pass946 = (kSteps >= 2) && (kBV == 128 || kBV == 64);
+#else
+  constexpr bool kDecode2Pass946 = false;
+  constexpr bool kVerify1Pass946 = false;
+#endif
+  constexpr int kHRegs = kDecode2Pass946 ? 2 : 4;
+  StateRow h[kHRegs];
   F4* state_base = reinterpret_cast<F4*>(
       a.state + static_cast<int64_t>(slot) * a.state_slot +
       static_cast<int64_t>(head) * kHeadDim * kHeadDim);
 #pragma unroll
-  for (int i = 0; i < 4; ++i) {
+  for (int i = 0; i < kHRegs; ++i) {
     const int j = (row_global + i) * 32 + lane;
     h[i].lo = state_base[j];
     h[i].hi = state_base[j + 16];
@@ -364,23 +401,9 @@ __global__ __launch_bounds__(kBV * 4) void kda_decode_verify_kernel(
     reinterpret_cast<F2*>(cur[s].step.decay)[wlane] = dec;
     reinterpret_cast<F2*>(cur[s].step.key)[wlane] = kn;
     reinterpret_cast<F2*>(cur[s].query)[wlane] = qn;
-#if defined(__gfx946__)
-    if constexpr (kSteps >= 6) {
-      const float kq = dpp_sum64(kn[0] * qn[0] + kn[1] * qn[1]);
-      if (wlane == 0) {
-        betas[s] = fast_sigmoid(bf_to_f32(beta_in)) * a.beta_scale;
-        kq_dots[s] = kq;
-      }
-    } else {
-      if (wlane == 0) {
-        betas[s] = fast_sigmoid(bf_to_f32(beta_in)) * a.beta_scale;
-      }
-    }
-#else
     if (wlane == 0) {
       betas[s] = fast_sigmoid(bf_to_f32(beta_in)) * a.beta_scale;
     }
-#endif
 
     if constexpr (kHasReplay && !kIsDecode) {
       if (v_tile == 0) {
@@ -419,19 +442,39 @@ __global__ __launch_bounds__(kBV * 4) void kda_decode_verify_kernel(
 
   // 6. Fold Deferred ReplaySSM accepted prefix (count > 0) and commit baseline state once!
   if constexpr (kHasReplay) {
+    if (count > 0) {
 #pragma unroll 1
-    for (int p = 0; p < count; ++p) {
-      const StepVec& z = old[p].step;
-      const F4 prior = *reinterpret_cast<const F4*>(old[p].update + row_local);
+      for (int p = 0; p < count; ++p) {
+        const StepVec& z = old[p].step;
+        if constexpr (kVerify1Pass946) {
+          {
+            const F4 dec_lo = z.decay[lane], dec_hi = z.decay[lane + 16];
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        h[i].lo *= z.decay[lane];
-        h[i].hi *= z.decay[lane + 16];
-        h[i].add(z.key[lane], z.key[lane + 16], prior[i]);
+            for (int i = 0; i < 4; ++i) {
+              h[i].lo *= dec_lo;
+              h[i].hi *= dec_hi;
+            }
+          }
+          sched_barrier_946();
+          {
+            const F4 k_lo = z.key[lane], k_hi = z.key[lane + 16];
+            const F4 prior = *reinterpret_cast<const F4*>(old[p].update + row_local);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+              h[i].add_pk(k_lo, k_hi, prior[i]);
+            }
+          }
+        } else {
+          const F4 prior = *reinterpret_cast<const F4*>(old[p].update + row_local);
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            h[i].lo *= z.decay[lane];
+            h[i].hi *= z.decay[lane + 16];
+            h[i].add(z.key[lane], z.key[lane + 16], prior[i]);
+          }
+        }
       }
-    }
-    if constexpr (!kIsDecode) {
-      if (count > 0) {
+      if constexpr (!kIsDecode) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
           const int j = (row_global + i) * 32 + lane;
@@ -443,6 +486,205 @@ __global__ __launch_bounds__(kBV * 4) void kda_decode_verify_kernel(
   }
 
   // 7. Run kSteps Delta-Rule steps in registers!
+  if constexpr (kVerify1Pass946) {
+    static_assert(kHeadDim == 128 && (kBV % 4) == 0,
+                  "kVerify1Pass946 requires kHeadDim == 128 and kBV % 4 == 0");
+    // gfx946 1-Pass 4-V-Row Packed-F2 Verify (only 2 barriers, 1x LDS reads, non-overlapping dec->k->q
+    // keeps VGPR <= 64 -> Occ=8 [4 CTAs/CU = 384 CTAs 1-wave for B=16 H=24], zero pass=1 stall):
+#pragma unroll 1
+    for (int p = 0; p < kSteps; ++p) {
+      const StepVec& z = cur[p].step;
+      {
+        const F4 dec_lo = z.decay[lane], dec_hi = z.decay[lane + 16];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          h[i].lo *= dec_lo;
+          h[i].hi *= dec_hi;
+        }
+      }
+      sched_barrier_946();
+      {
+        const F4 k_lo = z.key[lane], k_hi = z.key[lane + 16];
+        float dk0 = dot8_pk_f32(h[0].lo, h[0].hi, k_lo, k_hi);
+        float dk1 = dot8_pk_f32(h[1].lo, h[1].hi, k_lo, k_hi);
+        float dk2 = dot8_pk_f32(h[2].lo, h[2].hi, k_lo, k_hi);
+        float dk3 = dot8_pk_f32(h[3].lo, h[3].hi, k_lo, k_hi);
+
+        // 4-way lockstep 16-lane DPP (zero stall)
+        dk0 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dk0), 0x128, 15, 15, true));
+        dk1 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dk1), 0x128, 15, 15, true));
+        dk2 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dk2), 0x128, 15, 15, true));
+        dk3 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dk3), 0x128, 15, 15, true));
+
+        dk0 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dk0), 0x124, 15, 15, true));
+        dk1 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dk1), 0x124, 15, 15, true));
+        dk2 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dk2), 0x124, 15, 15, true));
+        dk3 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dk3), 0x124, 15, 15, true));
+
+        dk0 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dk0), 0x4e, 15, 15, true));
+        dk1 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dk1), 0x4e, 15, 15, true));
+        dk2 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dk2), 0x4e, 15, 15, true));
+        dk3 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dk3), 0x4e, 15, 15, true));
+
+        dk0 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dk0), 0xb1, 15, 15, true));
+        dk1 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dk1), 0xb1, 15, 15, true));
+        dk2 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dk2), 0xb1, 15, 15, true));
+        dk3 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dk3), 0xb1, 15, 15, true));
+
+        F4 vrow;
+        if constexpr (kSteps <= 4) {
+          vrow = *reinterpret_cast<const F4*>(cur[p].value + row_local);
+        } else {
+          const B4 bits = *reinterpret_cast<const B4*>(cur[p].value + row_local);
+          vrow = {bf_to_f32(bits[0]), bf_to_f32(bits[1]),
+                  bf_to_f32(bits[2]), bf_to_f32(bits[3])};
+        }
+        const float beta_p = betas[p];
+        const float u0 = (vrow[0] - dk0) * beta_p;
+        const float u1 = (vrow[1] - dk1) * beta_p;
+        const float u2 = (vrow[2] - dk2) * beta_p;
+        const float u3 = (vrow[3] - dk3) * beta_p;
+        h[0].add_pk(k_lo, k_hi, u0);
+        h[1].add_pk(k_lo, k_hi, u1);
+        h[2].add_pk(k_lo, k_hi, u2);
+        h[3].add_pk(k_lo, k_hi, u3);
+        if (lane == 0) {
+          if constexpr (kHasReplay && !kIsDecode) {
+            *reinterpret_cast<F4*>(a.update + uoff + p * kHeadDim + row_global) =
+                {u0, u1, u2, u3};
+          }
+        }
+      }
+      sched_barrier_946();
+      {
+        const F4 q_lo = cur[p].query[lane], q_hi = cur[p].query[lane + 16];
+        float dq0 = dot8_pk_f32(h[0].lo, h[0].hi, q_lo, q_hi);
+        float dq1 = dot8_pk_f32(h[1].lo, h[1].hi, q_lo, q_hi);
+        float dq2 = dot8_pk_f32(h[2].lo, h[2].hi, q_lo, q_hi);
+        float dq3 = dot8_pk_f32(h[3].lo, h[3].hi, q_lo, q_hi);
+
+        // 4-way lockstep 16-lane DPP (zero stall)
+        dq0 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dq0), 0x128, 15, 15, true));
+        dq1 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dq1), 0x128, 15, 15, true));
+        dq2 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dq2), 0x128, 15, 15, true));
+        dq3 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dq3), 0x128, 15, 15, true));
+
+        dq0 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dq0), 0x124, 15, 15, true));
+        dq1 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dq1), 0x124, 15, 15, true));
+        dq2 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dq2), 0x124, 15, 15, true));
+        dq3 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dq3), 0x124, 15, 15, true));
+
+        dq0 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dq0), 0x4e, 15, 15, true));
+        dq1 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dq1), 0x4e, 15, 15, true));
+        dq2 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dq2), 0x4e, 15, 15, true));
+        dq3 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dq3), 0x4e, 15, 15, true));
+
+        dq0 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dq0), 0xb1, 15, 15, true));
+        dq1 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dq1), 0xb1, 15, 15, true));
+        dq2 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dq2), 0xb1, 15, 15, true));
+        dq3 += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dq3), 0xb1, 15, 15, true));
+
+        if (lane == 0) {
+          const B2 o01 = pk_bf16x2(dq0, dq1);
+          const B2 o23 = pk_bf16x2(dq2, dq3);
+          *reinterpret_cast<B4*>(
+              a.out + static_cast<int64_t>(n * kSteps + p) * a.out_stride_t +
+              static_cast<int64_t>(head) * kHeadDim + row_global) =
+              {o01[0], o01[1], o23[0], o23[1]};
+        }
+      }
+    }
+    if constexpr (kIsDecode) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int j = (row_global + i) * 32 + lane;
+        state_base[j] = h[i].lo;
+        state_base[j + 16] = h[i].hi;
+      }
+      if (a.track_dst_slots != nullptr) {
+        const int tslot = a.track_dst_slots[n];
+        const bool valid_tslot =
+            (a.skip_zero_slot ? (tslot > 0) : (tslot >= 0)) &&
+            (tslot < a.slots) && (tslot != slot);
+        if (valid_tslot) {
+          F4* track_base = reinterpret_cast<F4*>(
+              a.state + static_cast<int64_t>(tslot) * a.state_slot +
+              static_cast<int64_t>(head) * kHeadDim * kHeadDim);
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const int j = (row_global + i) * 32 + lane;
+            track_base[j] = h[i].lo;
+            track_base[j + 16] = h[i].hi;
+          }
+        }
+      }
+    }
+  } else if constexpr (kDecode2Pass946) {
+    // gfx946 S=1 Decode 2-V-Row 2-Pass: Pass 0 already prefetched into h[0..1] before Barrier 1.
+    // Keeps VGPR <= 64 -> Occ=8 (32W/CU = 4 CTAs/CU -> exact 1.000 wave for B=16 H=24 [BH=384]).
+    const StepVec& z = cur[0].step;
+    const F4 dec_lo = z.decay[lane], dec_hi = z.decay[lane + 16];
+    const F4 k_lo = z.key[lane], k_hi = z.key[lane + 16];
+    const F4 q_lo = cur[0].query[lane], q_hi = cur[0].query[lane + 16];
+    const float beta0 = betas[0];
+    const F4 vrow = *reinterpret_cast<const F4*>(cur[0].value + row_local);
+    F4* track_base = nullptr;
+    if (a.track_dst_slots != nullptr) {
+      const int tslot = a.track_dst_slots[n];
+      const bool valid_tslot =
+          (a.skip_zero_slot ? (tslot > 0) : (tslot >= 0)) &&
+          (tslot < a.slots) && (tslot != slot);
+      if (valid_tslot) {
+        track_base = reinterpret_cast<F4*>(
+            a.state + static_cast<int64_t>(tslot) * a.state_slot +
+            static_cast<int64_t>(head) * kHeadDim * kHeadDim);
+      }
+    }
+    B4 output;
+    // Pass 0: rows 0..1 (already in h[0..1])
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      h[i].lo *= dec_lo;
+      h[i].hi *= dec_hi;
+      const float u = (vrow[i] - h[i].dot(k_lo, k_hi)) * beta0;
+      h[i].add(k_lo, k_hi, u);
+      output[i] = f32_to_bf_rne(h[i].dot(q_lo, q_hi));
+      const int j = (row_global + i) * 32 + lane;
+      state_base[j] = h[i].lo;
+      state_base[j + 16] = h[i].hi;
+      if (track_base != nullptr) {
+        track_base[j] = h[i].lo;
+        track_base[j + 16] = h[i].hi;
+      }
+    }
+    // Pass 1: rows 2..3 (load -> update -> store)
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const int j = (row_global + 2 + i) * 32 + lane;
+      h[i].lo = state_base[j];
+      h[i].hi = state_base[j + 16];
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      h[i].lo *= dec_lo;
+      h[i].hi *= dec_hi;
+      const float u = (vrow[2 + i] - h[i].dot(k_lo, k_hi)) * beta0;
+      h[i].add(k_lo, k_hi, u);
+      output[2 + i] = f32_to_bf_rne(h[i].dot(q_lo, q_hi));
+      const int j = (row_global + 2 + i) * 32 + lane;
+      state_base[j] = h[i].lo;
+      state_base[j + 16] = h[i].hi;
+      if (track_base != nullptr) {
+        track_base[j] = h[i].lo;
+        track_base[j + 16] = h[i].hi;
+      }
+    }
+    if (lane == 0) {
+      *reinterpret_cast<B4*>(
+          a.out + static_cast<int64_t>(n) * a.out_stride_t +
+          static_cast<int64_t>(head) * kHeadDim + row_global) = output;
+    }
+  } else {
 #pragma unroll
   for (int p = 0; p < kSteps; ++p) {
     const StepVec& z = cur[p].step;
@@ -456,37 +698,6 @@ __global__ __launch_bounds__(kBV * 4) void kda_decode_verify_kernel(
 #pragma unroll
       for (int j = 0; j < 4; ++j) vrow[j] = bf_to_f32(bits[j]);
     }
-#if defined(__gfx946__)
-    if constexpr (kSteps >= 6) {
-      // Single-row Algebraic Parallel-DPP Decoupling for deep MTP verify (S >= 6, stays <= 64 VGPR / 32W/CU!)
-      const F4 dec_lo = z.decay[lane], dec_hi = z.decay[lane + 16];
-      const F4 k_lo = z.key[lane], k_hi = z.key[lane + 16];
-      const F4 q_lo = cur[p].query[lane], q_hi = cur[p].query[lane + 16];
-      const float beta_p = betas[p];
-      const float kq_p = kq_dots[p];
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        h[i].lo *= dec_lo;
-        h[i].hi *= dec_hi;
-        float lk = dot4_fma(h[i].lo, k_lo), rk = dot4_fma(h[i].hi, k_hi);
-        float lq = dot4_fma(h[i].lo, q_lo), rq = dot4_fma(h[i].hi, q_hi);
-        asm("" : "+v"(lk), "+v"(rk), "+v"(lq), "+v"(rq));
-        float dk = lk + rk, dq = lq + rq;
-        dk += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dk), 0x128, 15, 15, true));
-        dq += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dq), 0x128, 15, 15, true));
-        dk += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dk), 0x124, 15, 15, true));
-        dq += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dq), 0x124, 15, 15, true));
-        dk += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dk), 0x4e, 15, 15, true));
-        dq += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dq), 0x4e, 15, 15, true));
-        dk += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dk), 0xb1, 15, 15, true));
-        dq += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(dq), 0xb1, 15, 15, true));
-        const float u = (vrow[i] - dk) * beta_p;
-        updates[i] = u;
-        h[i].add(k_lo, k_hi, u);
-        output[i] = f32_to_bf_rne(fmaf(u, kq_p, dq));
-      }
-    } else
-#endif
     {
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
@@ -534,6 +745,7 @@ __global__ __launch_bounds__(kBV * 4) void kda_decode_verify_kernel(
         }
       }
     }
+  }
   }
   return;
 }
@@ -1394,6 +1606,661 @@ __global__ __launch_bounds__(256, 4) void kda_decode_verify_wy_mmac_kernel(
   return;
 }
 
+#if defined(__gfx946__)
+using GlobalU8C_946  = const uint8_t __attribute__((address_space(1))) *;
+using GlobalU8_946   = uint8_t       __attribute__((address_space(1))) *;
+using GlobalF4CP_946 = const F4      __attribute__((address_space(1))) *;
+using GlobalF4P_946  = F4            __attribute__((address_space(1))) *;
+using GlobalF2CP_946 = const F2      __attribute__((address_space(1))) *;
+using GlobalF2P_946  = F2            __attribute__((address_space(1))) *;
+using GlobalB2CP_946 = const B2      __attribute__((address_space(1))) *;
+using GlobalB2P_946  = B2            __attribute__((address_space(1))) *;
+using GlobalF32P_946 = float         __attribute__((address_space(1))) *;
+using GlobalBFP_946  = BF            __attribute__((address_space(1))) *;
+
+__device__ __forceinline__ GlobalU8C_946 pin_sptr_c_946(GlobalU8C_946 p) {
+  asm("" : "+s"(p));
+  return p;
+}
+__device__ __forceinline__ GlobalU8_946 pin_sptr_946(GlobalU8_946 p) {
+  asm("" : "+s"(p));
+  return p;
+}
+__device__ __forceinline__ GlobalU8C_946 as_gptr_c_946(const void* p) {
+  uint64_t b = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
+  uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(b));
+  uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(b >> 32));
+  return pin_sptr_c_946(
+      (GlobalU8C_946)(uintptr_t)((uint64_t(hi) << 32) | uint64_t(lo)));
+}
+__device__ __forceinline__ GlobalU8_946 as_gptr_946(void* p) {
+  uint64_t b = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
+  uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(b));
+  uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(b >> 32));
+  return pin_sptr_946(
+      (GlobalU8_946)(uintptr_t)((uint64_t(hi) << 32) | uint64_t(lo)));
+}
+
+template <int kImm = 0>
+__device__ __forceinline__ F4 gload_f4_946(GlobalU8C_946 base, uint32_t boff) {
+  return *reinterpret_cast<GlobalF4CP_946>((base + boff) + kImm);
+}
+template <int kImm = 0>
+__device__ __forceinline__ F4 gload_f4_nt_946(GlobalU8C_946 base, uint32_t boff) {
+  return __builtin_nontemporal_load(
+      reinterpret_cast<GlobalF4CP_946>((base + boff) + kImm));
+}
+template <int kImm = 0>
+__device__ __forceinline__ void gstore_f4_nt_946(GlobalU8_946 base, uint32_t boff, F4 val) {
+  __builtin_nontemporal_store(
+      val, reinterpret_cast<GlobalF4P_946>((base + boff) + kImm));
+}
+template <int kImm = 0>
+__device__ __forceinline__ F2 gload_f2_946(GlobalU8C_946 base, uint32_t boff) {
+  return *reinterpret_cast<GlobalF2CP_946>((base + boff) + kImm);
+}
+template <int kImm = 0>
+__device__ __forceinline__ void gstore_f2_nt_946(GlobalU8_946 base, uint32_t boff, F2 val) {
+  __builtin_nontemporal_store(
+      val, reinterpret_cast<GlobalF2P_946>((base + boff) + kImm));
+}
+template <int kImm = 0>
+__device__ __forceinline__ B2 gload_b2_946(GlobalU8C_946 base, uint32_t boff) {
+  return *reinterpret_cast<GlobalB2CP_946>((base + boff) + kImm);
+}
+template <int kImm = 0>
+__device__ __forceinline__ void gstore_b2_nt_946(GlobalU8_946 base, uint32_t boff, B2 val) {
+  __builtin_nontemporal_store(
+      val, reinterpret_cast<GlobalB2P_946>((base + boff) + kImm));
+}
+template <int kImm = 0>
+__device__ __forceinline__ void gstore_f32_nt_946(GlobalU8_946 base, uint32_t boff, float val) {
+  __builtin_nontemporal_store(
+      val, reinterpret_cast<GlobalF32P_946>((base + boff) + kImm));
+}
+template <int kImm = 0>
+__device__ __forceinline__ void gstore_bf_nt_946(GlobalU8_946 base, uint32_t boff, BF val) {
+  __builtin_nontemporal_store(
+      val, reinterpret_cast<GlobalBFP_946>((base + boff) + kImm));
+}
+
+__device__ __forceinline__ F4 mmac_bf16_lit1_946(B4s a, B4s b, F4 c) {
+  return __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(a, b, c, true, false);
+}
+__device__ __forceinline__ float fast_sigmoid_1rcp_946(float x) {
+  return __builtin_amdgcn_rcpf(1.f + __builtin_amdgcn_exp2f(-kLog2E * x));
+}
+__device__ __forceinline__ F2 fast_silu_f2_946(F2 x) {
+  F2 nx = x * F2{-kLog2E, -kLog2E};
+  F2 ex = {__builtin_amdgcn_exp2f(nx[0]), __builtin_amdgcn_exp2f(nx[1])};
+  F2 dn = ex + F2{1.f, 1.f};
+  F2 rc = {__builtin_amdgcn_rcpf(dn[0]), __builtin_amdgcn_rcpf(dn[1])};
+  return x * rc;
+}
+template <bool kSafeGate>
+__device__ __forceinline__ F2 compute_decay_f2_946(F2 x, float a_exp, float lower_bound) {
+  if constexpr (kSafeGate) {
+    F2 nx = x * F2{-kLog2E * a_exp, -kLog2E * a_exp};
+    F2 ex = {__builtin_amdgcn_exp2f(nx[0]), __builtin_amdgcn_exp2f(nx[1])};
+    F2 dn = ex + F2{1.f, 1.f};
+    F2 rc = {__builtin_amdgcn_rcpf(dn[0]), __builtin_amdgcn_rcpf(dn[1])};
+    F2 lg = rc * F2{lower_bound * kLog2E, lower_bound * kLog2E};
+    return F2{__builtin_amdgcn_exp2f(lg[0]), __builtin_amdgcn_exp2f(lg[1])};
+  } else {
+    return F2{fast_expf_safe(-a_exp * softplus_f32(x[0])),
+              fast_expf_safe(-a_exp * softplus_f32(x[1]))};
+  }
+}
+__device__ __forceinline__ void dpp_sum64_pair_946(float& a, float& b) {
+  a += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(a), 0x118, 15, 15, true));
+  b += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(b), 0x118, 15, 15, true));
+  a += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(a), 0x114, 15, 15, true));
+  b += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(b), 0x114, 15, 15, true));
+  a += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(a), 0x112, 15, 15, true));
+  b += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(b), 0x112, 15, 15, true));
+  a += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(a), 0x111, 15, 15, true));
+  b += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(b), 0x111, 15, 15, true));
+  a += __uint_as_float(__builtin_amdgcn_update_dpp(0, __float_as_uint(a), 0x142, 10, 15, true));
+  b += __uint_as_float(__builtin_amdgcn_update_dpp(0, __float_as_uint(b), 0x142, 10, 15, true));
+  a += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(a), 0x143, 15, 15, true));
+  b += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(b), 0x143, 15, 15, true));
+  a = __uint_as_float(__builtin_amdgcn_readlane(__float_as_uint(a), 63));
+  b = __uint_as_float(__builtin_amdgcn_readlane(__float_as_uint(b), 63));
+}
+
+// gfx946 High-Bandwidth WY-MMAC Speculative Verify Shared Memory Layout (<= 32,512 B -> 4 CTA/CU!)
+template <int kSteps>
+struct alignas(256) VerifySmemWY946 {
+  union {
+    struct {
+      float cur_q[kSteps][128];   // S=4: 2,048 | S=6: 3,072 | S=8: 4,096 B
+      float cur_k[kSteps][128];   // S=4: 2,048 | S=6: 3,072 | S=8: 4,096 B
+      float cur_dec[kSteps][128]; // S=4: 2,048 | S=6: 3,072 | S=8: 4,096 B
+      float old_u[8][128];        // 4,096 B
+      float k_rep[8][128];        // 4,096 B
+      float old_dec[8][128];      // 4,096 B (non-aliased with k_dec_bf)
+      float g_rep[128];           //   512 B -> max 25,088 B
+    } p1;
+    U2 st_bf_stage[8][16][16];    // 16,384 B (8 waves x 2 KB/wave, 0-BC XOR-swizzled)
+  } u;
+
+  U2    k_dec_bf[8][32];          // 2,048 B (n=0..7 packed, n=8..15 masked 0)
+  U2    q_dec_bf[8][32];          // 2,048 B
+  BF    cur_v[8][128];            // 2,048 B
+  B4s   inv_bf[64];               //   512 B (aliases float L_raw[8][8] in [0..255])
+  B4s   mqk_bf[64];               //   512 B (aliases float Mqk_raw[8][8] in [0..255])
+  float betas[8];                 //    32 B
+};
+static_assert(sizeof(VerifySmemWY946<4>) <= 32768, "VerifySmemWY946<4> must fit 32 KB");
+static_assert(sizeof(VerifySmemWY946<6>) <= 32768, "VerifySmemWY946<6> must fit 32 KB");
+static_assert(sizeof(VerifySmemWY946<8>) <= 32768, "VerifySmemWY946<8> must fit 32 KB");
+#endif
+
+// gfx946 High-Occupancy WY-MMAC Speculative Verify Kernel (S in {4, 6, 8}, BV=128, 4 CTA/CU):
+//   - Fused Conv1D + In-Register L2Norm(Q/K) on waves 0..2 overlapped with Gate + Replay loads + S_0 on waves 3..7
+//   - Parallel Backward Walk (interleaved dual DPP) + Replay Suffix between Barrier 1 & 2
+//   - Exact-FP32 1-Loop Suffix-Fused Replay + immediate 256B NT S_mid writeback overlapped with Wave 0 INV / Wave 1 Mqk
+//   - 2-Pass 0-BC BF16 Transpose -> 18 branchless lit=1 BF16 MMACs (P_k, U, O) + full NT streaming writes
+template <int kSteps, bool kSafeGate, bool kHasBias, int kMaxW = 8>
+__global__ __launch_bounds__(512, 4)
+#if defined(__gfx946__)
+__attribute__((amdgpu_waves_per_eu(8, 8)))
+#endif
+void kda_decode_verify_wy946_kernel(KdaDecodeVerifyArgs a) {
+#if defined(__gfx946__)
+  static_assert(kSteps == 4 || kSteps == 6 || kSteps == 8, "kSteps must be 4, 6, or 8");
+
+  const int bh    = blockIdx.x;
+  const int H     = a.heads;
+  const int n     = bh / H;
+  const int head  = bh % H;
+  const int wid   = __builtin_amdgcn_readfirstlane(__builtin_hcu_get_wave_id());
+  const int wlane = static_cast<int>(threadIdx.x) & 63;
+  const int tid   = wid * 64 + wlane;
+  const int col   = wlane * 2;
+
+  const int slot       = a.cache_ids   ? a.cache_ids[n]   : n;
+  const int scratch_id = a.scratch_ids ? a.scratch_ids[n] : n;
+  const bool valid_slot    = (a.skip_zero_slot ? (slot > 0) : (slot >= 0)) && (slot < a.slots);
+  const bool valid_scratch = (!a.write_conv_scratch) || (scratch_id >= 0 && scratch_id < a.scratch_rows);
+  if (!valid_slot || !valid_scratch) {
+    for (int i = tid; i < kSteps * kHeadDim; i += 512) {
+      const int t = i >> 7, d = i & 127;
+      a.out[static_cast<int64_t>(n * kSteps + t) * a.out_stride_t +
+            static_cast<int64_t>(head) * kHeadDim + d] = static_cast<BF>(0);
+    }
+    return;
+  }
+
+  __shared__ VerifySmemWY946<kSteps> sm;
+
+  const int lane16 = wlane & 15;
+  const int sub_r  = wlane >> 4;
+  const int v0     = wid * 16;
+  const int r_loc  = sub_r * 4;
+  const int r_glob = v0 + r_loc;
+  GlobalU8_946 st_wbase = as_gptr_946(
+      a.state + static_cast<int64_t>(slot) * a.state_slot +
+      static_cast<int64_t>(head) * kHeadDim * kHeadDim + v0 * kHeadDim);
+  const uint32_t st_boff = static_cast<uint32_t>(r_loc * 512 + lane16 * 16);
+
+  const int banks = a.banks;
+  const int W     = a.window;
+  const int cursor = a.cursor ? a.cursor[n] : 0;
+  const int safe_cursor = cursor > 0 ? cursor : 0;
+  const int raw_count = safe_cursor / (banks ? banks : 2);
+  int count = raw_count > W ? W : raw_count;
+  if (count > kMaxW) count = kMaxW;
+  const int src = banks ? (safe_cursor % banks + a.layer) % banks : (safe_cursor & 1);
+  const int dst = banks ? (src + banks - 1) % banks : (1 - src);
+
+  auto load_s0_lo = [&](F4 (&lo)[4]) {
+    lo[0] = gload_f4_nt_946<0   >(st_wbase, st_boff);
+    lo[1] = gload_f4_nt_946<512 >(st_wbase, st_boff);
+    lo[2] = gload_f4_nt_946<1024>(st_wbase, st_boff);
+    lo[3] = gload_f4_nt_946<1536>(st_wbase, st_boff);
+  };
+  auto load_s0_hi = [&](F4 (&hi)[4]) {
+    hi[0] = gload_f4_nt_946<256 >(st_wbase, st_boff);
+    hi[1] = gload_f4_nt_946<768 >(st_wbase, st_boff);
+    hi[2] = gload_f4_nt_946<1280>(st_wbase, st_boff);
+    hi[3] = gload_f4_nt_946<1792>(st_wbase, st_boff);
+  };
+
+  F4 h_lo[4], h_hi[4];
+
+  if (wid >= kSteps) {
+    reinterpret_cast<B2*>(sm.cur_v[wid])[wlane] = B2{0, 0};
+    if (wlane == 0) sm.betas[wid] = 0.f;
+  }
+
+  if (wid >= 3) {
+    const int s0 = wid - 3;
+    const int s1 = wid + 2;
+    const float a_exp = fast_expf_safe(a.log_a[head]);
+    const F2 dtb = gload_f2_946<0>(as_gptr_c_946(a.dt_bias + head * kHeadDim), static_cast<uint32_t>(col * 4));
+
+    B2 a0_raw{0, 0}, a1_raw{0, 0};
+    BF b0_raw = 0, b1_raw = 0;
+    if (s0 < kSteps) {
+      const int64_t tok0 = static_cast<int64_t>(n * kSteps + s0);
+      a0_raw = gload_b2_946<0>(as_gptr_c_946(a.a + tok0 * a.sa + head * kHeadDim), static_cast<uint32_t>(col * 2));
+      if (wlane == 0) b0_raw = a.b[tok0 * a.sb + head];
+    }
+    if constexpr (kSteps > 5) {
+      if (s1 < kSteps) {
+        const int64_t tok1 = static_cast<int64_t>(n * kSteps + s1);
+        a1_raw = gload_b2_946<0>(as_gptr_c_946(a.a + tok1 * a.sa + head * kHeadDim), static_cast<uint32_t>(col * 2));
+        if (wlane == 0) b1_raw = a.b[tok1 * a.sb + head];
+      }
+    }
+
+    auto calc_rep_offs = [&](int r, int64_t& uoff, int64_t& rki, int64_t& dci, int64_t& ini) {
+      uoff = static_cast<int64_t>(slot) * a.update_slot + static_cast<int64_t>(head) * W * kHeadDim + r * kHeadDim;
+      const int64_t sl = static_cast<int64_t>(src) * a.slots + slot;
+      rki = banks ? (sl * a.rawk_slot + static_cast<int64_t>(head) * W * kHeadDim + r * kHeadDim)
+                  : (static_cast<int64_t>(slot) * a.rawk_slot + static_cast<int64_t>(head) * 2 * W * kHeadDim + static_cast<int64_t>(src) * W * kHeadDim + r * kHeadDim);
+      dci = banks ? (sl * a.decay_slot + static_cast<int64_t>(head) * W * kHeadDim + r * kHeadDim)
+                  : (static_cast<int64_t>(slot) * a.decay_slot + static_cast<int64_t>(head) * 2 * W * kHeadDim + static_cast<int64_t>(src) * W * kHeadDim + r * kHeadDim);
+      ini = banks ? (sl * a.inv_norm_slot + static_cast<int64_t>(head) * W + r)
+                  : (static_cast<int64_t>(slot) * a.inv_norm_slot + static_cast<int64_t>(head) * 2 * W + static_cast<int64_t>(src) * W + r);
+    };
+
+    F2 r0_upd{0, 0}, r0_dec{0, 0}, r1_upd{0, 0}, r1_dec{0, 0};
+    B2 r0_rk{0, 0}, r1_rk{0, 0};
+    float r0_inv = 0.f, r1_inv = 0.f;
+    if (s0 < count) {
+      int64_t uoff, rki, dci, ini;
+      calc_rep_offs(s0, uoff, rki, dci, ini);
+      r0_upd = gload_f2_946<0>(as_gptr_c_946(a.update + uoff), static_cast<uint32_t>(col * 4));
+      r0_rk  = gload_b2_946<0>(as_gptr_c_946(a.rawk   + rki ), static_cast<uint32_t>(col * 2));
+      r0_dec = gload_f2_946<0>(as_gptr_c_946(a.decay  + dci ), static_cast<uint32_t>(col * 4));
+      r0_inv = a.inv_norm[ini];
+    }
+    if (s1 < count) {
+      int64_t uoff, rki, dci, ini;
+      calc_rep_offs(s1, uoff, rki, dci, ini);
+      r1_upd = gload_f2_946<0>(as_gptr_c_946(a.update + uoff), static_cast<uint32_t>(col * 4));
+      r1_rk  = gload_b2_946<0>(as_gptr_c_946(a.rawk   + rki ), static_cast<uint32_t>(col * 2));
+      r1_dec = gload_f2_946<0>(as_gptr_c_946(a.decay  + dci ), static_cast<uint32_t>(col * 4));
+      r1_inv = a.inv_norm[ini];
+    }
+
+    load_s0_lo(h_lo);
+    load_s0_hi(h_hi);
+    sched_barrier_946();
+
+    auto finish_gate = [&](int s, B2 a_raw, BF b_raw) {
+      const F2 xg = {bf_to_f32(a_raw[0]) + dtb[0], bf_to_f32(a_raw[1]) + dtb[1]};
+      const F2 dec = compute_decay_f2_946<kSafeGate>(xg, a_exp, a.lower_bound);
+      reinterpret_cast<F2*>(sm.u.p1.cur_dec[s])[wlane] = dec;
+      if (wlane == 0) sm.betas[s] = fast_sigmoid_1rcp_946(bf_to_f32(b_raw)) * a.beta_scale;
+      const int64_t go = banks
+          ? ((static_cast<int64_t>(dst) * a.slots + slot) * a.decay_slot + static_cast<int64_t>(head) * W * kHeadDim + static_cast<int64_t>(s) * kHeadDim)
+          : (static_cast<int64_t>(slot) * a.decay_slot + static_cast<int64_t>(head) * 2 * W * kHeadDim + static_cast<int64_t>(dst) * W * kHeadDim + static_cast<int64_t>(s) * kHeadDim);
+      gstore_f2_nt_946<0>(as_gptr_946(a.decay + go), static_cast<uint32_t>(col * 4), dec);
+    };
+    if (s0 < kSteps) finish_gate(s0, a0_raw, b0_raw);
+    if constexpr (kSteps > 5) {
+      if (s1 < kSteps) finish_gate(s1, a1_raw, b1_raw);
+    }
+    if (s0 < count) {
+      reinterpret_cast<F2*>(sm.u.p1.old_u[s0])[wlane]   = r0_upd;
+      reinterpret_cast<F2*>(sm.u.p1.k_rep[s0])[wlane]   = {bf_to_f32(r0_rk[0]) * r0_inv, bf_to_f32(r0_rk[1]) * r0_inv};
+      reinterpret_cast<F2*>(sm.u.p1.old_dec[s0])[wlane] = r0_dec;
+    }
+    if (s1 < count) {
+      reinterpret_cast<F2*>(sm.u.p1.old_u[s1])[wlane]   = r1_upd;
+      reinterpret_cast<F2*>(sm.u.p1.k_rep[s1])[wlane]   = {bf_to_f32(r1_rk[0]) * r1_inv, bf_to_f32(r1_rk[1]) * r1_inv};
+      reinterpret_cast<F2*>(sm.u.p1.old_dec[s1])[wlane] = r1_dec;
+    }
+  } else {
+    const int cat = wid;
+    const int d   = col;
+    const int gc  = (cat * H + head) * kHeadDim;
+    const uint32_t d_b2 = static_cast<uint32_t>(d * 2);
+
+    GlobalU8_946 cs_base = as_gptr_946(a.conv_state + static_cast<int64_t>(slot) * a.conv_slot + gc);
+    const int64_t cs_win_b = a.conv_win * 2;
+    B2 inputs[kSteps + 3];
+    inputs[0] = gload_b2_946<0>(pin_sptr_c_946(cs_base + 0 * cs_win_b), d_b2);
+    inputs[1] = gload_b2_946<0>(pin_sptr_c_946(cs_base + 1 * cs_win_b), d_b2);
+    inputs[2] = gload_b2_946<0>(pin_sptr_c_946(cs_base + 2 * cs_win_b), d_b2);
+
+    GlobalU8C_946 qkv_base = as_gptr_c_946(a.qkv + static_cast<int64_t>(n * kSteps) * a.qkv_stride + gc);
+    const int64_t qkv_st_b = a.qkv_stride * 2;
+#pragma unroll
+    for (int t = 0; t < kSteps; ++t) {
+      inputs[t + 3] = gload_b2_946<0>(pin_sptr_c_946(qkv_base + t * qkv_st_b), d_b2);
+    }
+
+    GlobalU8C_946 cw_base = as_gptr_c_946(a.conv_weights + static_cast<int64_t>(gc) * 4);
+    const uint32_t cw_boff = static_cast<uint32_t>(d * 16);
+    const F4 w0 = gload_f4_946<0>(cw_base, cw_boff);
+    const F4 w1 = gload_f4_946<16>(cw_base, cw_boff);
+    F2 cb2{0.f, 0.f};
+    if constexpr (kHasBias) {
+      cb2 = gload_f2_946<0>(as_gptr_c_946(a.conv_bias + gc), static_cast<uint32_t>(d * 4));
+    }
+
+    load_s0_lo(h_lo);
+    sched_barrier_946();
+
+    GlobalU8_946 scr_base = a.write_conv_scratch
+        ? as_gptr_946(a.conv_scratch + static_cast<int64_t>(scratch_id) * a.scratch_slot + gc)
+        : GlobalU8_946(nullptr);
+    const int64_t scr_step_b = a.scratch_step * 2;
+    const int64_t scr_win_b  = a.scratch_win * 2;
+
+    const int64_t dst_sl = static_cast<int64_t>(dst) * a.slots + slot;
+    const int64_t rk_base = banks
+        ? (dst_sl * a.rawk_slot + static_cast<int64_t>(head) * W * kHeadDim)
+        : (static_cast<int64_t>(slot) * a.rawk_slot + static_cast<int64_t>(head) * 2 * W * kHeadDim + static_cast<int64_t>(dst) * W * kHeadDim);
+    const int64_t in_base = banks
+        ? (dst_sl * a.inv_norm_slot + static_cast<int64_t>(head) * W)
+        : (static_cast<int64_t>(slot) * a.inv_norm_slot + static_cast<int64_t>(head) * 2 * W + static_cast<int64_t>(dst) * W);
+
+#pragma unroll
+    for (int t = 0; t < kSteps; ++t) {
+      float y0 = fmaf(bf_to_f32(inputs[t + 0][0]), w0[0], fmaf(bf_to_f32(inputs[t + 1][0]), w0[1],
+                 fmaf(bf_to_f32(inputs[t + 2][0]), w0[2], bf_to_f32(inputs[t + 3][0]) * w0[3])));
+      float y1 = fmaf(bf_to_f32(inputs[t + 0][1]), w1[0], fmaf(bf_to_f32(inputs[t + 1][1]), w1[1],
+                 fmaf(bf_to_f32(inputs[t + 2][1]), w1[2], bf_to_f32(inputs[t + 3][1]) * w1[3])));
+      if constexpr (kHasBias) { y0 += cb2[0]; y1 += cb2[1]; }
+      F2 y = {y0, y1};
+      if (a.silu_conv) y = fast_silu_f2_946(y);
+      B2 yb = {f32_to_bf_rne(y[0]), f32_to_bf_rne(y[1])};
+      if (cat == 0) {
+        F2 q_raw = {bf_to_f32(yb[0]), bf_to_f32(yb[1])};
+        const float qs = l2_inv_norm_f2(q_raw);
+        reinterpret_cast<F2*>(sm.u.p1.cur_q[t])[wlane] = q_raw * (qs * a.q_scale);
+      } else if (cat == 1) {
+        F2 k_raw = {bf_to_f32(yb[0]), bf_to_f32(yb[1])};
+        const float ks = l2_inv_norm_f2(k_raw);
+        reinterpret_cast<F2*>(sm.u.p1.cur_k[t])[wlane] = k_raw * ks;
+        gstore_b2_nt_946<0>(as_gptr_946(a.rawk + rk_base + static_cast<int64_t>(t) * kHeadDim), d_b2, yb);
+        if (wlane == 0) a.inv_norm[in_base + t] = ks;
+      } else {
+        reinterpret_cast<B2*>(sm.cur_v[t])[wlane] = yb;
+      }
+      if (a.write_conv_scratch) {
+        GlobalU8_946 sp = scr_base + t * scr_step_b;
+        gstore_b2_nt_946<0>(pin_sptr_946(sp + 0 * scr_win_b), d_b2, inputs[t + 1]);
+        gstore_b2_nt_946<0>(pin_sptr_946(sp + 1 * scr_win_b), d_b2, inputs[t + 2]);
+        gstore_b2_nt_946<0>(pin_sptr_946(sp + 2 * scr_win_b), d_b2, inputs[t + 3]);
+      }
+    }
+    if (a.update_conv_state) {
+      gstore_b2_nt_946<0>(pin_sptr_946(cs_base + 0 * cs_win_b), d_b2, inputs[kSteps + 0]);
+      gstore_b2_nt_946<0>(pin_sptr_946(cs_base + 1 * cs_win_b), d_b2, inputs[kSteps + 1]);
+      gstore_b2_nt_946<0>(pin_sptr_946(cs_base + 2 * cs_win_b), d_b2, inputs[kSteps + 2]);
+    }
+    load_s0_hi(h_hi);
+  }
+  __syncthreads();  // Barrier 1
+
+  const int kt_d = wlane >> 3;
+  const int g_d  = (wlane >> 1) & 3;
+  const int h_d  = wlane & 1;
+
+  float* L_raw   = reinterpret_cast<float*>(sm.inv_bf);
+  float* Mqk_raw = reinterpret_cast<float*>(sm.mqk_bf);
+  if (wid < kSteps) {
+    const int t = wid;
+    const F2 kt_v = reinterpret_cast<const F2*>(sm.u.p1.cur_k[t])[wlane];
+    const F2 qt_v = reinterpret_cast<const F2*>(sm.u.p1.cur_q[t])[wlane];
+    const float beta_t = sm.betas[t];
+    F2 suf = {1.0f, 1.0f};
+    {
+      const float dqk = dpp_sum64(qt_v[0] * kt_v[0] + qt_v[1] * kt_v[1]);
+      if (wlane == 0) Mqk_raw[t * 8 + t] = dqk;
+    }
+    for (int s = t - 1; s >= 0; --s) {
+      suf *= reinterpret_cast<const F2*>(sm.u.p1.cur_dec[s + 1])[wlane];
+      const F2 ks = reinterpret_cast<const F2*>(sm.u.p1.cur_k[s])[wlane] * suf;
+      float dqk = qt_v[0] * ks[0] + qt_v[1] * ks[1];
+      float dkk = kt_v[0] * ks[0] + kt_v[1] * ks[1];
+      dpp_sum64_pair_946(dqk, dkk);
+      if (wlane == 0) {
+        Mqk_raw[t * 8 + s] = dqk;
+        L_raw[t * 8 + s]   = beta_t * dkk;
+      }
+    }
+    const F2 pref = suf * reinterpret_cast<const F2*>(sm.u.p1.cur_dec[0])[wlane];
+    const F2 kd = kt_v * pref;
+    const F2 qd = qt_v * pref;
+    sm.k_dec_bf[kt_d][g_d * 8 + t][h_d] = pk_bf16_u32(kd[0], kd[1]);
+    sm.q_dec_bf[kt_d][g_d * 8 + t][h_d] = pk_bf16_u32(qd[0], qd[1]);
+    if (wlane == 0) {
+      for (int s = t + 1; s < 8; ++s) { Mqk_raw[t * 8 + s] = 0.0f; L_raw[t * 8 + s] = 0.0f; }
+    }
+  } else {
+    sm.k_dec_bf[kt_d][g_d * 8 + wid][h_d] = 0u;
+    sm.q_dec_bf[kt_d][g_d * 8 + wid][h_d] = 0u;
+    if (wid == 7) {
+      const int r = wlane >> 3, c = wlane & 7;
+      if (r >= kSteps) { L_raw[r * 8 + c] = 0.f; Mqk_raw[r * 8 + c] = 0.f; }
+    }
+  }
+
+  constexpr int kSufWid = (kSteps < 8) ? 7 : 0;
+  if (wid == kSufWid && count > 0) {
+    F2 suf = {1.f, 1.f};
+    for (int r = count - 1; r >= 0; --r) {
+      const F2 kr = reinterpret_cast<const F2*>(sm.u.p1.k_rep[r])[wlane] * suf;
+      reinterpret_cast<F2*>(sm.u.p1.k_rep[r])[wlane] = kr;
+      suf *= reinterpret_cast<const F2*>(sm.u.p1.old_dec[r])[wlane];
+    }
+    reinterpret_cast<F2*>(sm.u.p1.g_rep)[wlane] = suf;
+  }
+  __syncthreads();  // Barrier 2
+
+  if (count > 0) {
+    const F4 g_lo = *reinterpret_cast<const F4*>(sm.u.p1.g_rep + lane16 * 4);
+    const F4 g_hi = *reinterpret_cast<const F4*>(sm.u.p1.g_rep + 64 + lane16 * 4);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      h_lo[i] *= g_lo;
+      h_hi[i] *= g_hi;
+    }
+#pragma unroll 1
+    for (int r = 0; r < count; ++r) {
+      const F4 kr_lo = *reinterpret_cast<const F4*>(sm.u.p1.k_rep[r] + lane16 * 4);
+      const F4 kr_hi = *reinterpret_cast<const F4*>(sm.u.p1.k_rep[r] + 64 + lane16 * 4);
+      const F4 u4    = *reinterpret_cast<const F4*>(sm.u.p1.old_u[r] + r_glob);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const F4 ui = {u4[i], u4[i], u4[i], u4[i]};
+        h_lo[i] = h_lo[i] + kr_lo * ui;
+        h_hi[i] = h_hi[i] + kr_hi * ui;
+      }
+    }
+    gstore_f4_nt_946<0   >(st_wbase, st_boff, h_lo[0]); gstore_f4_nt_946<256 >(st_wbase, st_boff, h_hi[0]);
+    gstore_f4_nt_946<512 >(st_wbase, st_boff, h_lo[1]); gstore_f4_nt_946<768 >(st_wbase, st_boff, h_hi[1]);
+    gstore_f4_nt_946<1024>(st_wbase, st_boff, h_lo[2]); gstore_f4_nt_946<1280>(st_wbase, st_boff, h_hi[2]);
+    gstore_f4_nt_946<1536>(st_wbase, st_boff, h_lo[3]); gstore_f4_nt_946<1792>(st_wbase, st_boff, h_hi[3]);
+  }
+
+  U2 bf_lo[4], bf_hi[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    bf_lo[i] = __builtin_bit_cast(U2, f4_to_b4s(h_lo[i]));
+    bf_hi[i] = __builtin_bit_cast(U2, f4_to_b4s(h_hi[i]));
+  }
+
+  if (wid == 0) {
+    float col_inv[kSteps];
+    if (wlane < kSteps) {
+      const int c = wlane;
+#pragma unroll
+      for (int r = 0; r < kSteps; ++r) col_inv[r] = (r == c) ? 1.0f : 0.0f;
+#pragma unroll
+      for (int r = 1; r < kSteps; ++r) {
+        if (r > c) {
+          float acc = 0.0f;
+#pragma unroll
+          for (int k = 0; k < r; ++k) {
+            if (k >= c) acc = fmaf(L_raw[r * 8 + k], col_inv[k], acc);
+          }
+          col_inv[r] = -acc;
+        }
+      }
+    }
+    __builtin_amdgcn_wave_barrier();
+    if (wlane < kSteps) {
+#pragma unroll
+      for (int r = 0; r < kSteps; ++r) L_raw[r * 8 + wlane] = col_inv[r];
+    }
+    __builtin_amdgcn_wave_barrier();
+    const int m0 = wlane & 15, g0 = wlane >> 4;
+    F4 iv = {0.f, 0.f, 0.f, 0.f};
+    if (m0 < kSteps && g0 < 2) iv = *reinterpret_cast<const F4*>(L_raw + m0 * 8 + g0 * 4);
+    __builtin_amdgcn_wave_barrier();
+    sm.inv_bf[wlane] = f4_to_b4s(iv);
+  } else if (wid == 1) {
+    const int m1 = wlane & 15, g1 = wlane >> 4;
+    F4 mv = {0.f, 0.f, 0.f, 0.f};
+    if (m1 < kSteps && g1 < 2) mv = *reinterpret_cast<const F4*>(Mqk_raw + m1 * 8 + g1 * 4);
+    __builtin_amdgcn_wave_barrier();
+    sm.mqk_bf[wlane] = f4_to_b4s(mv);
+  }
+  __syncthreads();  // Barrier 3 (final)
+
+  const int m = wlane & 15;
+  const int g = wlane >> 4;
+  const int rd_r_ord = ((m & 3) << 2) | (m >> 2);
+  const int rd_f     = ((m & 3) << 1) | (m & 8);
+  B4s st_bf[8];
+
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int r = r_loc + i;
+    const int wr_r_ord = (i << 2) | sub_r;
+    const int wr_f     = (i << 1) | (r & 8);
+    sm.u.st_bf_stage[wid][wr_r_ord][lane16 ^ wr_f] = bf_lo[i];
+  }
+  __builtin_amdgcn_wave_barrier();
+#pragma unroll
+  for (int kt = 0; kt < 4; ++kt) {
+    st_bf[kt] = __builtin_bit_cast(B4s, sm.u.st_bf_stage[wid][rd_r_ord][(kt * 4 + g) ^ rd_f]);
+  }
+  __builtin_amdgcn_wave_barrier();
+
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int r = r_loc + i;
+    const int wr_r_ord = (i << 2) | sub_r;
+    const int wr_f     = (i << 1) | (r & 8);
+    sm.u.st_bf_stage[wid][wr_r_ord][lane16 ^ wr_f] = bf_hi[i];
+  }
+  __builtin_amdgcn_wave_barrier();
+#pragma unroll
+  for (int kt = 0; kt < 4; ++kt) {
+    st_bf[4 + kt] = __builtin_bit_cast(B4s, sm.u.st_bf_stage[wid][rd_r_ord][(kt * 4 + g) ^ rd_f]);
+  }
+
+  const int kd_idx = ((wlane & 0x30) >> 1) | (wlane & 7);
+  const uint32_t kd_msk = ((wlane & 8) == 0) ? 0xFFFFFFFFu : 0u;
+
+  F4 pk = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+  for (int kt = 0; kt < 8; ++kt) {
+    const U2 raw = sm.k_dec_bf[kt][kd_idx];
+    const U2 msk = {raw[0] & kd_msk, raw[1] & kd_msk};
+    pk = mmac_bf16_lit1_946(st_bf[kt], __builtin_bit_cast(B4s, msk), pk);
+  }
+
+  const int t0 = (g & 1) * 4;
+  F4 R = {
+      (bf_to_f32(sm.cur_v[t0 + 0][v0 + m]) - pk[0]) * sm.betas[t0 + 0],
+      (bf_to_f32(sm.cur_v[t0 + 1][v0 + m]) - pk[1]) * sm.betas[t0 + 1],
+      (bf_to_f32(sm.cur_v[t0 + 2][v0 + m]) - pk[2]) * sm.betas[t0 + 2],
+      (bf_to_f32(sm.cur_v[t0 + 3][v0 + m]) - pk[3]) * sm.betas[t0 + 3]};
+  if (g >= 2) R = F4{0.f, 0.f, 0.f, 0.f};
+  const F4 U = mmac_bf16_lit1_946(f4_to_b4s(R), sm.inv_bf[wlane], F4{0.f, 0.f, 0.f, 0.f});
+
+  GlobalU8_946 upd_wbase = as_gptr_946(
+      a.update + static_cast<int64_t>(slot) * a.update_slot +
+      static_cast<int64_t>(head) * W * kHeadDim + v0);
+  const uint32_t m_f32 = static_cast<uint32_t>(m * 4);
+  if (g == 0) {
+    gstore_f32_nt_946<0 * 512>(upd_wbase, m_f32, U[0]);
+    gstore_f32_nt_946<1 * 512>(upd_wbase, m_f32, U[1]);
+    gstore_f32_nt_946<2 * 512>(upd_wbase, m_f32, U[2]);
+    gstore_f32_nt_946<3 * 512>(upd_wbase, m_f32, U[3]);
+  } else if (g == 1) {
+    if constexpr (kSteps > 4) gstore_f32_nt_946<4 * 512>(upd_wbase, m_f32, U[0]);
+    if constexpr (kSteps > 5) gstore_f32_nt_946<5 * 512>(upd_wbase, m_f32, U[1]);
+    if constexpr (kSteps > 6) gstore_f32_nt_946<6 * 512>(upd_wbase, m_f32, U[2]);
+    if constexpr (kSteps > 7) gstore_f32_nt_946<7 * 512>(upd_wbase, m_f32, U[3]);
+  }
+
+  F4 O = mmac_bf16_lit1_946(f4_to_b4s(U), sm.mqk_bf[wlane], F4{0.f, 0.f, 0.f, 0.f});
+#pragma unroll
+  for (int kt = 0; kt < 8; ++kt) {
+    const U2 raw = sm.q_dec_bf[kt][kd_idx];
+    const U2 msk = {raw[0] & kd_msk, raw[1] & kd_msk};
+    O = mmac_bf16_lit1_946(st_bf[kt], __builtin_bit_cast(B4s, msk), O);
+  }
+
+  GlobalU8_946 out_wbase = as_gptr_946(
+      a.out + static_cast<int64_t>(n * kSteps) * a.out_stride_t +
+      static_cast<int64_t>(head) * kHeadDim + v0);
+  const int64_t os_b = a.out_stride_t * 2;
+  const uint32_t m_bf = static_cast<uint32_t>(m * 2);
+  if (g == 0) {
+    gstore_bf_nt_946<0>(pin_sptr_946(out_wbase + 0 * os_b), m_bf, f32_to_bf_rne(O[0]));
+    gstore_bf_nt_946<0>(pin_sptr_946(out_wbase + 1 * os_b), m_bf, f32_to_bf_rne(O[1]));
+    gstore_bf_nt_946<0>(pin_sptr_946(out_wbase + 2 * os_b), m_bf, f32_to_bf_rne(O[2]));
+    gstore_bf_nt_946<0>(pin_sptr_946(out_wbase + 3 * os_b), m_bf, f32_to_bf_rne(O[3]));
+  } else if (g == 1) {
+    if constexpr (kSteps > 4) gstore_bf_nt_946<0>(pin_sptr_946(out_wbase + 4 * os_b), m_bf, f32_to_bf_rne(O[0]));
+    if constexpr (kSteps > 5) gstore_bf_nt_946<0>(pin_sptr_946(out_wbase + 5 * os_b), m_bf, f32_to_bf_rne(O[1]));
+    if constexpr (kSteps > 6) gstore_bf_nt_946<0>(pin_sptr_946(out_wbase + 6 * os_b), m_bf, f32_to_bf_rne(O[2]));
+    if constexpr (kSteps > 7) gstore_bf_nt_946<0>(pin_sptr_946(out_wbase + 7 * os_b), m_bf, f32_to_bf_rne(O[3]));
+  }
+#else
+  (void)a;
+#endif
+  return;
+}
+
+template <int kSteps>
+hipError_t dispatch_wy946_modes(const KdaDecodeVerifyArgs& args, bool pin_die0,
+                                hipStream_t stream) {
+  const int grid_x = args.batch_size * args.heads;
+  const int mode = (args.safe_gate ? 1 : 0) | (args.conv_bias != nullptr ? 2 : 0);
+#if defined(LIGHTOP_HAS_MULTIDIE)
+  if (pin_die0) {
+    hipLaunchMultiDieConfig cfg{};
+    cfg.blockMode.mode = hipDispatchBlockMode;
+    cfg.blockMode.dieMask = hipDie0;
+    cfg.blockMode.numMcmBlockX = 1;
+    cfg.blockMode.numMcmBlockY = 1;
+    KdaDecodeVerifyArgs a_mut = args;
+    void* kargs[] = {&a_mut};
+    const void* fn = nullptr;
+    switch (mode) {
+      case 0: fn = (const void*)kda_decode_verify_wy946_kernel<kSteps, false, false, 8>; break;
+      case 1: fn = (const void*)kda_decode_verify_wy946_kernel<kSteps, true,  false, 8>; break;
+      case 2: fn = (const void*)kda_decode_verify_wy946_kernel<kSteps, false, true,  8>; break;
+      case 3: fn = (const void*)kda_decode_verify_wy946_kernel<kSteps, true,  true,  8>; break;
+      default: return hipErrorInvalidValue;
+    }
+    return hipLaunchKernelMultiDie(fn, dim3(grid_x, 1, 1), dim3(512, 1, 1), kargs, 0, stream, &cfg);
+  }
+#endif
+  (void)pin_die0;
+  switch (mode) {
+    case 0: kda_decode_verify_wy946_kernel<kSteps, false, false, 8><<<grid_x, 512, 0, stream>>>(args); break;
+    case 1: kda_decode_verify_wy946_kernel<kSteps, true,  false, 8><<<grid_x, 512, 0, stream>>>(args); break;
+    case 2: kda_decode_verify_wy946_kernel<kSteps, false, true,  8><<<grid_x, 512, 0, stream>>>(args); break;
+    case 3: kda_decode_verify_wy946_kernel<kSteps, true,  true,  8><<<grid_x, 512, 0, stream>>>(args); break;
+    default: return hipErrorInvalidValue;
+  }
+  return hipGetLastError();
+}
+
 template <int kSteps, int kPack>
 hipError_t dispatch_wy_modes(const KdaDecodeVerifyArgs& args, bool has_conv,
                              bool has_replay, hipStream_t stream) {
@@ -1438,7 +2305,7 @@ hipError_t dispatch_steps(const KdaDecodeVerifyArgs& args, int grid_x, bool pin_
         case 3: fn = (const void*)kda_decode_verify_kernel<3, kBV, kPack, kHasConv, kHasReplay, false, kSafeGate>; break;
         case 4: fn = (const void*)kda_decode_verify_kernel<4, kBV, kPack, kHasConv, kHasReplay, false, kSafeGate>; break;
         case 6: fn = (const void*)kda_decode_verify_kernel<6, kBV, kPack, kHasConv, kHasReplay, false, kSafeGate>; break;
-        case 8: fn = (const void*)kda_decode_verify_kernel<8, kBV, kPack, kHasConv, kHasReplay, false, kSafeGate>; break;
+        case 8: fn = (const void*)kda_decode_verify_kernel<8, kBV, kPack, kHasConv, kHasReplay, false, kSafeGate, 8>; break;
         default: fn = (const void*)kda_decode_verify_dynamic_kernel<kBV, kHasConv, kHasReplay, false, kSafeGate>; break;
       }
     }
@@ -1460,7 +2327,7 @@ hipError_t dispatch_steps(const KdaDecodeVerifyArgs& args, int grid_x, bool pin_
       case 3: kda_decode_verify_kernel<3, kBV, kPack, kHasConv, kHasReplay, false, kSafeGate><<<grid_x, kThreads, 0, stream>>>(args); break;
       case 4: kda_decode_verify_kernel<4, kBV, kPack, kHasConv, kHasReplay, false, kSafeGate><<<grid_x, kThreads, 0, stream>>>(args); break;
       case 6: kda_decode_verify_kernel<6, kBV, kPack, kHasConv, kHasReplay, false, kSafeGate><<<grid_x, kThreads, 0, stream>>>(args); break;
-      case 8: kda_decode_verify_kernel<8, kBV, kPack, kHasConv, kHasReplay, false, kSafeGate><<<grid_x, kThreads, 0, stream>>>(args); break;
+      case 8: kda_decode_verify_kernel<8, kBV, kPack, kHasConv, kHasReplay, false, kSafeGate, 8><<<grid_x, kThreads, 0, stream>>>(args); break;
       default: kda_decode_verify_dynamic_kernel<kBV, kHasConv, kHasReplay, false, kSafeGate><<<grid_x, kThreads, 0, stream>>>(args); break;
     }
     return hipGetLastError();
@@ -1534,6 +2401,31 @@ hipError_t launch_kda_decode_verify(const KdaDecodeVerifyArgs& args,
                       is_device_gfx938() && (bv == 128);
   if (has_replay && args.flush_threshold > 1 && !use_wy) {
     return hipErrorInvalidValue;
+  }
+
+  const bool use_wy946 =
+      is946 && (!is_decode) && has_conv && has_replay && (bv == 128) &&
+      can_pack2 && valid_replay_cfg &&
+      (args.steps == 4 || args.steps == 6 || args.steps == 8) &&
+      (args.window <= 8) && (args.flush_threshold <= 1) &&
+      (args.qkv != nullptr) && (args.conv_weights != nullptr) &&
+      (args.conv_state != nullptr) &&
+      (!args.write_conv_scratch ||
+       (args.conv_scratch != nullptr && !args.compact_conv_scratch)) &&
+      (args.update != nullptr) && (args.rawk != nullptr) &&
+      (args.decay != nullptr) && (args.inv_norm != nullptr) &&
+      (args.track_dst_slots == nullptr) &&
+      (args.sa % 2 == 0) && (args.state_slot % 4 == 0) &&
+      (args.update_slot % 4 == 0) && (args.rawk_slot % 2 == 0) &&
+      (args.decay_slot % 2 == 0);
+  if (use_wy946) {
+    if (args.steps == 4) {
+      return dispatch_wy946_modes<4>(args, pin_die0, stream);
+    } else if (args.steps == 6) {
+      return dispatch_wy946_modes<6>(args, pin_die0, stream);
+    } else {
+      return dispatch_wy946_modes<8>(args, pin_die0, stream);
+    }
   }
 
   if (use_wy) {
