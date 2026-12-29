@@ -43,11 +43,7 @@ def _find_rocm_home() -> Optional[str]:
     return rocm_home
 
 
-def _get_rocm_arch_flags(cflags: Optional[List[str]] = None) -> List[str]:
-    if cflags is not None:
-        for flag in cflags:
-            if 'amdgpu-target' in flag:
-                return ['-fno-gpu-rdc']
+def _get_target_rocm_archs() -> List[str]:
     dtk_ver = int(str(dtk_version)[:4])  # dtk命名问题25042和2604  取前四位比较
     if dtk_ver >= 2604:  # dtk>=26042 can support gfx938
         #archs = os.environ.get('PYTORCH_ROCM_ARCH', 'gfx906;gfx926;gfx928;gfx936;gfx938')
@@ -57,7 +53,16 @@ def _get_rocm_arch_flags(cflags: Optional[List[str]] = None) -> List[str]:
         archs = os.environ.get('PYTORCH_ROCM_ARCH', default_archs)
     else:
         archs = os.environ.get('PYTORCH_ROCM_ARCH', 'gfx906;gfx926;gfx928;gfx936')
-    flags = ['--offload-arch=%s' % arch for arch in archs.split(';')]
+    return [arch.strip() for arch in archs.split(';') if arch.strip()]
+
+
+def _get_rocm_arch_flags(cflags: Optional[List[str]] = None) -> List[str]:
+    if cflags is not None:
+        for flag in cflags:
+            if 'amdgpu-target' in flag:
+                return ['-fno-gpu-rdc']
+    archs = _get_target_rocm_archs()
+    flags = ['--offload-arch=%s' % arch for arch in archs]
     flags += ['-fno-gpu-rdc']
     flags +=['--gpu-max-threads-per-block=1024']
     return flags
@@ -147,7 +152,8 @@ def get_rocm_version():
 ROCM_VERSION = get_rocm_version()
 
 def _write_ninja_file(path, cflags, post_cflags, cuda_cflags, cuda_post_cflags, sources,
-                      objects, ldflags, library_target, with_cuda) -> None:
+                      objects, ldflags, library_target, with_cuda,
+                      cuda_compiler: Optional[str] = None) -> None:
     def sanitize_flags(flags):
         if flags is None:
             return []
@@ -165,7 +171,9 @@ def _write_ninja_file(path, cflags, post_cflags, cuda_cflags, cuda_post_cflags, 
     config = ['ninja_required_version = 1.3']
     config.append(f'cxx = {compiler}')
     if with_cuda:
-        if IS_HIP_EXTENSION:
+        if cuda_compiler is not None:
+            nvcc = cuda_compiler
+        elif IS_HIP_EXTENSION:
             nvcc = _join_rocm_home('bin', 'hipcc')
         config.append(f'nvcc = {nvcc}')
     flags = [f'cflags = {" ".join(cflags)}']
@@ -258,7 +266,8 @@ def _run_ninja_build(build_directory: str, verbose: bool, error_prefix: str) -> 
 
 def _write_ninja_file_and_compile_objects(sources: List[str], objects, cflags, post_cflags, cuda_cflags,
                                           cuda_post_cflags, build_directory: str, verbose: bool,
-                                          with_cuda: Optional[bool]) -> None:
+                                          with_cuda: Optional[bool],
+                                          cuda_compiler: Optional[str] = None) -> None:
     verify_ninja_availability()
     compiler = os.environ.get('CXX', 'c++')
     if with_cuda is None:
@@ -268,7 +277,7 @@ def _write_ninja_file_and_compile_objects(sources: List[str], objects, cflags, p
         print(f'Emitting ninja build file {build_file_path}...')
     _write_ninja_file(path=build_file_path, cflags=cflags, post_cflags=post_cflags, cuda_cflags=cuda_cflags,
                       cuda_post_cflags=cuda_post_cflags, sources=sources, objects=objects, ldflags=None,
-                      library_target=None, with_cuda=with_cuda)
+                      library_target=None, with_cuda=with_cuda, cuda_compiler=cuda_compiler)
     if verbose:
         print('Compiling objects...')
     _run_ninja_build(
@@ -375,10 +384,25 @@ class BuildReleaseExtension(BuildExtension):
             marlin_w4a16_dir = os.path.abspath('./csrc/moe_marlin_gemm/w4a16/')
             marlin_w4a8_dir = os.path.abspath('./csrc/moe_marlin_gemm/w4a8/')
             marlin_w4fp8_dir = os.path.abspath('./csrc/moe_marlin_gemm/w4fp8/')  # 如果也需要特殊处理
+            kda_dir = os.path.abspath('./csrc/kda')
+            kda_aicc_stems = {
+                'kda_conv',
+                'kda_epilogue',
+                'kda_decode_verify',
+                'kda_prefill',
+            }
+            aicc_bin = _join_rocm_home('bin', 'aicc') if IS_HIP_EXTENSION else None
+            use_aicc_for_kda = (
+                IS_HIP_EXTENSION
+                and any(arch.split(':')[0] == 'gfx946' for arch in _get_target_rocm_archs())
+                and aicc_bin is not None
+                and os.path.isfile(aicc_bin)
+            )
 
             marlin_w4a16_sources = []
             marlin_w4a8_sources = []
             marlin_w4fp8_sources = []
+            kda_aicc_sources = []
             other_sources = []
 
             for s in sources:
@@ -389,12 +413,19 @@ class BuildReleaseExtension(BuildExtension):
                     marlin_w4a8_sources.append(s)
                 elif abs_path.startswith(marlin_w4fp8_dir):
                     marlin_w4fp8_sources.append(s)
+                elif (
+                    use_aicc_for_kda
+                    and os.path.dirname(abs_path) == kda_dir
+                    and os.path.splitext(os.path.basename(abs_path))[0] in kda_aicc_stems
+                ):
+                    kda_aicc_sources.append(s)
                 else:
                     other_sources.append(s)
             
             marlin_w4a16_objects = [obj for src, obj in zip(sources, objects) if src in marlin_w4a16_sources]
             marlin_w4a8_objects = [obj for src, obj in zip(sources, objects) if src in marlin_w4a8_sources]
             marlin_w4fp8_objects = [obj for src, obj in zip(sources, objects) if src in marlin_w4fp8_sources]
+            kda_aicc_objects = [obj for src, obj in zip(sources, objects) if src in kda_aicc_sources]
             other_objects = [obj for src, obj in zip(sources, objects) if src in other_sources]
             
             with_cuda = any(map(_is_cuda_file, sources))
@@ -525,7 +556,38 @@ class BuildReleaseExtension(BuildExtension):
                     with_cuda=with_cuda
                 )
             
-            return other_objects + marlin_w4a16_objects + marlin_w4a8_objects + marlin_w4fp8_objects
+            # compile kda kernels with AICC when targeting gfx946 (enables 512-VGPR codegen)
+            if kda_aicc_sources:
+                kda_cxx_flags = COMMON_HIP_FLAGS + ['-O3', '-w']
+                append_cxx_std_if_no_std_present(kda_cxx_flags)
+                base_nvcc = extra_postargs['nvcc'] if isinstance(extra_postargs, dict) else list(extra_postargs)
+                kda_define_flags = [
+                    f for f in base_nvcc
+                    if f.startswith('-D') and f != '-DHIP_ENABLE_WARP_SYNC_BUILTINS'
+                ]
+                kda_cuda_cflags = ['-x', 'hip'] + list(common_cflags)
+                kda_cuda_post_cflags = (
+                    ['-O3', '-w', '-DHIP_ENABLE_WARP_SYNC_BUILTINS']
+                    + kda_define_flags
+                    + _get_rocm_arch_flags(kda_define_flags)
+                    + ['-mllvm', '-support-512-vgprs=true']
+                )
+                kda_cuda_post_cflags = COMMON_HIP_FLAGS + COMMON_HIPCC_FLAGS + kda_cuda_post_cflags
+                append_cxx_std_if_no_std_present(kda_cuda_post_cflags)
+                _write_ninja_file_and_compile_objects(
+                    sources=kda_aicc_sources,
+                    objects=kda_aicc_objects,
+                    cflags=[shlex.quote(f) for f in extra_cc_cflags + common_cflags],
+                    post_cflags=[shlex.quote(f) for f in kda_cxx_flags],
+                    cuda_cflags=[shlex.quote(f) for f in kda_cuda_cflags],
+                    cuda_post_cflags=[shlex.quote(f) for f in kda_cuda_post_cflags],
+                    build_directory=output_dir,
+                    verbose=True,
+                    with_cuda=True,
+                    cuda_compiler=aicc_bin
+                )
+
+            return other_objects + kda_aicc_objects + marlin_w4a16_objects + marlin_w4a8_objects + marlin_w4fp8_objects
 
         self.compiler.compile = unix_wrap_ninja_compile
         build_ext.build_extensions(self)
