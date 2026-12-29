@@ -616,17 +616,17 @@ def fuse_fill_rms_x2_concat(
     return
 
 
-
 def gemma_rms_norm_per_token_int8_quant(
     input: torch.Tensor,
     weight: torch.Tensor,
     epsilon: float = 1e-5,
     residual: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Fuse FP32 residual addition, Gemma RMSNorm and BF16-rounded INT8 quant.
+    """Fuse FP32 residual addition, Gemma RMSNorm and per-token INT8 quantization.
 
-    ``input`` is a contiguous FP32/BF16 matrix, ``weight`` is FP32 and uses
-    the Gemma ``1 + weight`` convention. The optional residual is FP32.
+    ``input`` is a contiguous FP32 or BF16 matrix. The FP32 vector ``weight``
+    uses the Gemma ``1 + weight`` convention. The optional FP32 residual must
+    match the input shape.
     The returned tuple is ``(norm_bf16, quant_int8, scales_fp32, residual_fp32)``.
     Quantization observes the BF16-rounded norm and uses the same 1e-10
     absmax floor and nearest-even rounding as ``per_token_quant_int8``.

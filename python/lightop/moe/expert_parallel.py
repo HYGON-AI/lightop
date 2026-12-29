@@ -367,14 +367,19 @@ __all__ = [
 def ep_permute_int8_small(
     input, scales, topk_ids, expert_map, local_experts, alignment=128, output=None
 ):
-    """Stable expert-major INT8 payload/scale gather for at most2048 routes.
+    """Gather INT8 rows and FP32 scales in stable expert order on wave64.
 
-    Return (payload, scales, expert_ids, inverse). Negative or unmapped routes
-    have inverse=-1; padding expert_ids=-1. Padding payload/scales are unused.
-    All sizes use the same metadata and gather kernels. Caller-provided output
-    must own the exact conservative padded shape used by the W4 workspace.
-    Input/output addresses must be16-byte aligned and must not overlap inputs.
-    The native implementation requires a wave64 device.
+    ``input`` must be contiguous with shape [M, K] and K divisible by 16.
+    ``topk_ids`` can contain at most 2048 routes for up to 64 local experts.
+    Each expert's rows are padded to a multiple of ``alignment`` (64 or 128).
+    For R routes, E local experts and alignment A, the workspace reserves
+    ``R + min(R, E) * (A - 1)`` rows rounded up to a multiple of A. A supplied
+    ``output`` must match this capacity exactly and must not overlap any input.
+    Both INT8 buffers require 16-byte alignment.
+
+    Return ``(payload, scales, expert_ids, inverse)``. Negative or unmapped
+    routes have an inverse index of -1. Padding rows have an expert ID of -1
+    and unspecified payload and scale values.
     """
     if not hasattr(lightop_native, "ep_permute_int8_small"):
         raise RuntimeError("ep_permute_int8_small requires a rebuilt LightOp extension")
@@ -394,17 +399,21 @@ def shared_gateup_int8_epilogue(
     output=None,
     output_scales=None,
 ):
-    """Reduce INT32 split-K shared gate/up directly to INT8 and row scales.
+    """Apply the shared expert's gated activation and quantize each row on wave64.
 
-    BF16 input[M,768] consumes no scales. INT32 input requires xscale/wscale.
-    Both input formats use the same two-wave kernel for every row count.
-    Workspace uses four splits, BM32/BN64 tiles and six shared N tiles (I384).
-    Router tiles precede shared tiles in each split. Preserve W8A8 scale order,
-    BF16 gate/up rounding, clamp(SiLU(g),max=limit)*clamp(up,-limit,limit),
-    BF16 activation rounding and full384-wide dynamic symmetric quantization.
-    Caller-provided outputs must not overlap the inputs or each other. Input
-    and channel-scale addresses require16-byte alignment, INT8 output4 bytes.
-    The native implementation requires a wave64 device.
+    BF16 ``partials[M, 768]`` are already scaled and require both scales to be
+    omitted. An INT32 workspace requires FP32 token scales ``xscale[M, 1]``
+    and 768 FP32 channel scales in ``wscale``. Each of the four split-K
+    partitions stores the router tiles before six pairs of 32 x 64 gate
+    and up tiles per row block.
+
+    The kernel scales INT32 sums by ``xscale * wscale`` and rounds to BF16.
+    The kernel rounds ``min(SiLU(gate), limit) * clamp(up, -limit, limit)``
+    to BF16 before symmetric quantization across all 384 channels.
+    Return INT8 values [M, 384] and FP32 scales [M, 1].
+
+    The input and channel scales require 16-byte alignment. The INT8 output
+    requires 4-byte alignment. Outputs must not overlap each other or inputs.
     """
     if not hasattr(lightop_native, "shared_gateup_int8_epilogue"):
         raise RuntimeError(

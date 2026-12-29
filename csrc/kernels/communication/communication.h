@@ -75,19 +75,29 @@ struct PeerGroup {
 };
 bool fabric_available();
 
-void owner_add_norm_out(
+void add_rmsnorm_int8_quant_out(
     hipStream_t stream, void* x, void* routed, void* residual, void* weight, void* summed,
     void* quant, void* scales, void* counters, int rows, int stride, float eps);
-void owner_gather_release_out(
-    hipStream_t stream, PeerGroup group, int rank, void *shared, void *routed,
-    void *residual, void *weight, void *summed, void *result, void *scales, void *counters,
+
+void add_rmsnorm_quant_all_gather_out(
+    hipStream_t stream, PeerGroup group, int rank, void* shared, void* routed,
+    void* residual, void* weight, void* summed, void* result, void* scales, void* counters,
     int rows, int stride, float eps, int offset, bool defer_end, int replicas);
-void dispatch_quant_gather(
-    hipStream_t stream, PeerGroup group, int rank, int world, void *output, void *scales,
+
+void int8_all_gather_out(
+    hipStream_t stream, PeerGroup group, int rank, int world, void* output, void* scales,
     int rows, int width, int tokens);
-void rs_norm_out(hipStream_t stream, PeerGroup group, int rank, void *residual,
-                 void *weight, void *summed, void *norm, void *quant, void *scales, int rows,
-                 int residual_stride, float eps, int offset, bool defer_end);
+
+void reduce_scatter_rmsnorm_quant_out(
+    hipStream_t stream, PeerGroup group, int rank, void* residual, void* weight, void* summed,
+    void* norm, void* quant, void* scales, int rows, int residual_stride, float eps, int offset,
+    bool defer_end);
+
+// Source compatibility for callers of the original TP launchers.
+inline constexpr auto& owner_add_norm_out = add_rmsnorm_int8_quant_out;
+inline constexpr auto& owner_gather_release_out = add_rmsnorm_quant_all_gather_out;
+inline constexpr auto& dispatch_quant_gather = int8_all_gather_out;
+inline constexpr auto& rs_norm_out = reduce_scatter_rmsnorm_quant_out;
 }  // namespace tp
 
 }  // namespace lightop::communication

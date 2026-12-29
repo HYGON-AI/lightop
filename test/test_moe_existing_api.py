@@ -309,11 +309,11 @@ def test_optional_int4_cuda_interfaces_are_lazy_callables():
         assert callable(categorized)
 
 
-def test_step5_router_shared_gateup_reexport():
-    from lightop.step5_router_shared_gateup import step5_router_shared_gateup
+def test_router_shared_gateup_reexport():
+    from lightop.moe.router_shared_gateup import router_shared_gateup
 
-    assert lightop.moe.step5_router_shared_gateup is step5_router_shared_gateup
-    assert callable(lightop.op.step5_router_shared_gateup)
+    assert lightop.moe.router_shared_gateup is router_shared_gateup
+    assert callable(lightop.op.router_shared_gateup)
 
 
 def test_moe_public_api_inventory():
@@ -341,7 +341,7 @@ def test_moe_public_api_inventory():
         + LMSLIM_OPTIONAL_INT4_CUDA_APIS
     )
     assert set(lightop.moe.__all__) == set(expected) | {
-        "bf16_router_gemm", "step5_router_shared_gateup", "minimax31_shared_gate_up_w8a8",
+        "bf16_router_gemm", "router_shared_gateup", "minimax31_shared_gate_up_w8a8",
         "group_matmul", "group_matmul_swiglu_quant", "build_src_to_dst",
         "group_matmul_gelu_quant", "group_matmul_gelu_quant_fp8",
         "group_matmul_gelu_quant_int8", "moe_init_routing", "moe_finalize_routing",

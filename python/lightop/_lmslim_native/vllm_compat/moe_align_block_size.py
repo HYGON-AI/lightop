@@ -7,8 +7,7 @@
 
 import torch
 import triton
-from lightop import envs as lsenvs
-use_lightop = lsenvs.LMSLIM_USE_LIGHTOP
+
 
 def round_up(x: int, y: int) -> int:
     """Round up x to the nearest multiple of y."""
@@ -93,7 +92,10 @@ def moe_align_block_size(
     )
     num_tokens_post_pad = torch.empty((1), dtype=torch.int32, device=topk_ids.device)
 
-    if use_lightop:
+    # Importing envs probes the current device. Defer it until dispatch.
+    from lightop.envs import LMSLIM_USE_LIGHTOP
+
+    if LMSLIM_USE_LIGHTOP:
         from ... import op
         op.moe_align_block_size(
             topk_ids,

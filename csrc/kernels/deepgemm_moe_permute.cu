@@ -122,7 +122,7 @@ std::vector<torch::Tensor> ep_permute_int8_small(
     int64_t local_experts, int64_t alignment, std::optional<torch::Tensor> output) {
   TORCH_CHECK(input.is_cuda() && input.scalar_type() == at::kChar && input.dim() == 2 &&
                   input.is_contiguous() && input.size(1) % 16 == 0,
-              "expected contiguous INT8 input[M,K], K%16=0");
+              "expected contiguous INT8 input [M, K] with K divisible by 16");
   TORCH_CHECK(scales.scalar_type() == at::kFloat && scales.is_contiguous() &&
                   scales.numel() == input.size(0),
               "expected one FP32 scale per token");
@@ -131,7 +131,7 @@ std::vector<torch::Tensor> ep_permute_int8_small(
           topk_ids.is_contiguous() &&
           (topk_ids.scalar_type() == at::kInt || topk_ids.scalar_type() == at::kLong) &&
           topk_ids.size(1) > 0 && topk_ids.numel() <= 2048,
-      "expected <=2048 INT32/INT64 routes");
+      "expected at most 2048 INT32 or INT64 routes");
   TORCH_CHECK(expert_map.scalar_type() == at::kInt && expert_map.dim() == 1 &&
                   expert_map.is_contiguous() && local_experts > 0 &&
                   local_experts <= 64 && (alignment == 64 || alignment == 128),
@@ -154,7 +154,7 @@ std::vector<torch::Tensor> ep_permute_int8_small(
               "gather output shape/capacity mismatch");
   TORCH_CHECK(reinterpret_cast<uintptr_t>(input.data_ptr()) % 16 == 0 &&
                   reinterpret_cast<uintptr_t>(gathered.data_ptr()) % 16 == 0,
-              "expected16-byte-aligned INT8 input and gather output");
+              "expected 16-byte-aligned INT8 input and gather output");
   at::assert_no_overlap(input, gathered);
   at::assert_no_overlap(scales, gathered);
   at::assert_no_overlap(topk_ids, gathered);
