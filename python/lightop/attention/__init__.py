@@ -136,3 +136,27 @@ for _helper in ("dsv41_build_swa_token_ids", "dsv41_remap_indices_to_staging", "
         globals().pop(_helper, None)
         __all__ = [name for name in __all__ if name != _helper]
 del _helper, _attention_native
+
+from .kda import (
+    kda_causal_conv1d_varlen,
+    kda_decode,
+    kda_decode_verify,
+    kda_prefill,
+    kda_prefill_build_plan,
+    kda_prefill_workspace_bytes,
+    kda_rms_norm_gated,
+    kda_rms_norm_gated_mxfp8,
+    supports_kda,
+)
+
+__all__.extend([
+    "supports_kda",
+    "kda_causal_conv1d_varlen",
+    "kda_prefill_workspace_bytes",
+    "kda_prefill_build_plan",
+    "kda_prefill",
+    "kda_decode_verify",
+    "kda_decode",
+    "kda_rms_norm_gated",
+    "kda_rms_norm_gated_mxfp8",
+])
