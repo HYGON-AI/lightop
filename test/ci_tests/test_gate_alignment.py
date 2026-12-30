@@ -9,7 +9,7 @@ from lightop.activation import gelu_and_mul_opt, gelu_tanh_and_mul_opt, silu_and
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
 @pytest.mark.parametrize("op", [silu_and_mul_opt, gelu_and_mul_opt, gelu_tanh_and_mul_opt])
-@pytest.mark.parametrize("rows,width", [(4, 512), (1025, 8192)])
+@pytest.mark.parametrize("rows,width", [(4, 512), (4, 1024), (4, 8192), (1025, 8192)])
 def test_gate_storage_offset(op, rows, width):
     x = torch.randn(rows, 2 * width, device="cuda", dtype=torch.bfloat16)
     ref = x.new_empty(rows, width)
