@@ -212,6 +212,15 @@ def _write_ninja_file(path, cflags, post_cflags, cuda_cflags, cuda_post_cflags, 
             local_flags = [f for f in cuda_post_cflags if 'support-512-vgprs' not in f]
             local_flags.append('-mllvm=-hcu-clear-ebarrier-slots-on-entry=false')
             build.append('  cuda_post_cflags = ' + ' '.join(local_flags))
+        # Compile gfx946 WDRA KDA prefill kernels at -O2 with local-wave VGPR allocation
+        # so asymmetric 4W-DMA@32 + 4C@224 stays at 0 spill and 2 CTA/CU.
+        if ((source_file.endswith('/kda/kda_prefill_v4_wdra.hip')
+                or source_file.endswith('/kda/kda_prefill_v4_wdra.cu'))
+                and cuda_post_cflags and '--offload-arch=gfx946' in cuda_post_cflags):
+            local_flags = ['-O2' if f == '-O3' else f for f in cuda_post_cflags]
+            if not any('vgpr-greedy-alloc-mode' in f for f in local_flags):
+                local_flags.append('-mllvm=-vgpr-greedy-alloc-mode=local-wave')
+            build.append('  cuda_post_cflags = ' + ' '.join(local_flags))
     if library_target is not None:
         link_rule = ['rule link']
         link_rule.append('  command = $cxx $in $ldflags -o $out')
@@ -612,7 +621,8 @@ def get_extensions():
                glob.glob('./csrc/sparse_page_mqa/*.cu') + glob.glob('./csrc/index_k_int8_dequant/*.cu') + \
                glob.glob('./csrc/bmm_scale/*.cu') + glob.glob('./csrc/mla/*.cu') + \
                glob.glob('./csrc/polyfill/*.cu') + glob.glob('./csrc/awq_w4a16_gemm/*.cu') + \
-               glob.glob('./csrc/sampling/*.cu') + glob.glob('./csrc/cp_output/*.cu')
+               glob.glob('./csrc/sampling/*.cu') + glob.glob('./csrc/cp_output/*.cu') + \
+               glob.glob('./csrc/kda/*.cu')
 
     extension = CUDAExtension
     # 添加marlinw4a16目录的包含路径
@@ -641,6 +651,7 @@ def get_extensions():
     include_dirs.append(os.path.abspath('./csrc/bmm_scale/'))
     include_dirs.append(os.path.abspath('./csrc/awq_w4a16_gemm/'))
     include_dirs.append(os.path.abspath('./csrc/sampling/'))
+    include_dirs.append(os.path.abspath('./csrc/kda/'))
     rocm_home=_find_rocm_home()
     if torch.version.hip:
         multidie_source = ("multidie_launch_api.hip" if _has_multidie_block_launch(rocm_home)
