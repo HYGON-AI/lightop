@@ -220,7 +220,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #include "../kernels/sampling/sampling.h"
 #include "../kernels/sampling/markov_gemv_argmax.h"
 #include "../kernels/communication/communication.h"
-#include "../kernels/step5.h"
+#include "../kernels/moe_gate/router_shared_gateup.h"
+#include "../kernels/packed_attention.h"
 namespace lightop::cp_output {
 void interleave_rows_(at::Tensor, int64_t, const at::Tensor&);
 void make_interleave_plan_(at::Tensor, int64_t, int64_t);
@@ -1481,7 +1482,7 @@ int norm_args(T residual, T weight, T summed, T q, T scales, int ranks) {
     return residual.size(0);
 }
 
-void* owner_args(T x, T routed, T residual, Optional counters) {
+void* add_rmsnorm_args(T x, T routed, T residual, Optional counters) {
     buffer(x, residual, at::kBFloat16, residual.numel());
     buffer(routed, residual, at::kBFloat16, residual.numel());
     if (!counters) return nullptr;
@@ -1489,49 +1490,55 @@ void* owner_args(T x, T routed, T residual, Optional counters) {
     return counters->data_ptr();
 }
 
-void rs(const Transport& peers, int rank, T residual, T w, T summed, T norm, T q, T scales,
-        float eps, int offset, bool defer) {
+void tp_reduce_scatter_rmsnorm_quant(const Transport& peers, int rank, T residual, T weight,
+                                      T summed, T norm, T q, T scales, float eps, int offset,
+                                      bool defer_end) {
     auto s = stream(residual);
-    int rows = norm_args(residual, w, summed, q, scales, 1);
+    int rows = norm_args(residual, weight, summed, q, scales, 1);
     buffer(norm, residual, at::kBFloat16, residual.numel());
-    lightop::communication::tp::rs_norm_out(s, addresses(peers, residual, rank, 4), rank, residual.data_ptr(),
-        w.data_ptr(), summed.data_ptr(), norm.data_ptr(), q.data_ptr(), scales.data_ptr(),
-        rows, residual.stride(0), eps, offset, defer);
+    lightop::communication::tp::reduce_scatter_rmsnorm_quant_out(
+        s, addresses(peers, residual, rank, 4), rank, residual.data_ptr(), weight.data_ptr(),
+        summed.data_ptr(), norm.data_ptr(), q.data_ptr(), scales.data_ptr(), rows,
+        residual.stride(0), eps, offset, defer_end);
     check(hipGetLastError());
 }
 
-void bind_step5_packed(pybind11::module_& m) {
-    // Packed tensor layout checks and temporary allocation live in the Python attention and MoE wrappers.
-    m.def("step5_router_shared_gateup", [](T x, T xq, T router, T shared, T parts) {
-        check(step5_router_shared_gateup(ptr<short>(x), ptr<signed char>(xq), ptr<void>(router),
-              ptr<void>(shared), ptr<int>(parts), x.size(0), stream(x)));
-    });
-    m.def("step5_dsa_sparse_attention", [](T q, T k, T v, T ids, T counts, T lens, T parts,
-                                         T scores, T out, T lse, float scale) {
-        auto s = stream(q);
-        check(step5_dsa_sparse_attention_split(q.size(0), parts.size(0), ids.size(1),
-            ptr<short>(q), ptr<u8>(k), ptr<u8>(v), ptr<ID>(ids), ptr<int>(counts),
-            ptr<int>(lens), ptr<float>(parts), ptr<float>(scores), scale * 1.4426950408889634f, s));
-        check(step5_dsa_sparse_attention_merge(parts.size(0), q.size(0) * 16, ptr<float>(parts),
-            ptr<float>(scores), ptr<short>(out), ptr<float>(lse), s));
-    });
-    m.def("step5_swa_window_ranges", [](T cu, T lens, T table, T plan) {
-        check(step5_swa_window_ranges(plan.size(0), cu.numel() - 1, ptr<int>(cu), ptr<int>(lens),
-            ptr<int>(table), table.stride(0), ptr<WindowRange>(plan), stream(cu)));
-    });
-    m.def("step5_swa_attention_gate_quant", [](T q, T k, T v, T cu, T lens, T table, T gate,
-                                              T out, T scales, T plan, double scale) {
-        check(step5_swa_attention_gate_quant(q.size(0), cu.numel() - 1, ptr<u8>(q), ptr<u8>(k),
-            ptr<u8>(v), ptr<int>(cu), ptr<int>(lens), ptr<int>(table), ptr<short>(gate),
-            ptr<signed char>(out), ptr<float>(scales), scale * 1.4426950408889634,
-            q.stride(0), table.stride(0), gate.stride(0), stream(q), ptr<WindowRange>(plan)));
-    });
-    m.def("step5_swa_qk_norm_rope_cache", [](T x, T pos, T qw, T kw, T cs, float eps, T slots,
-                                            T q, T k, T v) {
-        check(step5_swa_qk_norm_rope_cache(x.size(0), slots.numel(), x.stride(0), ptr<short>(x),
-            ptr<long>(pos), ptr<float>(qw), ptr<float>(kw), ptr<short>(cs), eps, ptr<long>(slots),
-            ptr<u8>(q), ptr<u8>(k), ptr<u8>(v), stream(x)));
-    });
+void tp_int8_all_gather(const Transport& peers, int rank, T out, T scales, int rows) {
+    auto s = stream(out);
+    TORCH_CHECK(out.dim() == 2 && out.size(0) > 0 && out.size(1) > 0 &&
+                out.numel() <= INT_MAX && rows > 0 && rows <= (4 << 20) / (out.size(1) + 16),
+                "Invalid TP INT8 all-gather shape");
+    buffer(out, out, at::kChar, out.numel());
+    buffer(scales, out, at::kFloat, out.size(0));
+    const auto group = addresses(peers, out, rank);
+    lightop::communication::tp::int8_all_gather_out(
+        s, group, rank, group.world, out.data_ptr(), scales.data_ptr(), rows, out.size(1), out.size(0));
+    check(hipGetLastError());
+}
+
+void add_rmsnorm_int8_quant(T x, T routed, T residual, T weight, T summed, T q, T scales,
+                            Optional counters, float eps) {
+    auto s = stream(residual);
+    int rows = norm_args(residual, weight, summed, q, scales, 1);
+    lightop::communication::tp::add_rmsnorm_int8_quant_out(
+        s, x.data_ptr(), routed.data_ptr(), residual.data_ptr(), weight.data_ptr(),
+        summed.data_ptr(), q.data_ptr(), scales.data_ptr(),
+        add_rmsnorm_args(x, routed, residual, counters), rows, residual.stride(0), eps);
+    check(hipGetLastError());
+}
+
+void tp_add_rmsnorm_quant_all_gather(const Transport& peers, int rank, T x, T routed, T residual,
+                                      T weight, T summed, T q, T scales, Optional counters,
+                                      float eps, int offset, bool defer_end, int replicas) {
+    auto s = stream(residual);
+    TORCH_CHECK(replicas == 1 || replicas == 2, "Invalid TP replicas");
+    int rows = norm_args(residual, weight, summed, q, scales, 4);
+    lightop::communication::tp::add_rmsnorm_quant_all_gather_out(
+        s, addresses(peers, residual, rank, 4), rank, x.data_ptr(), routed.data_ptr(),
+        residual.data_ptr(), weight.data_ptr(), summed.data_ptr(), q.data_ptr(), scales.data_ptr(),
+        add_rmsnorm_args(x, routed, residual, counters), rows, residual.stride(0), eps, offset,
+        defer_end, replicas);
+    check(hipGetLastError());
 }
 
 void bind_tp_collectives(pybind11::module_& m) {
@@ -1551,47 +1558,15 @@ void bind_tp_collectives(pybind11::module_& m) {
                     device == c10::cuda::current_device(), "Invalid TP Fabric transport");
         return FabricContext{{nullptr, handle, data, world}, device, rank};
     }, pybind11::keep_alive<0, 1>());
-    m.def("tp_rs_norm", &rs);
-    m.def("tp_quant_gather", [](const Transport& peers, int rank, T out, T scales, int rows) {
-        auto s = stream(out);
-        TORCH_CHECK(out.dim() == 2 && out.size(0) > 0 && out.size(1) > 0 &&
-                    out.numel() <= INT_MAX && rows > 0 && rows <= (4 << 20) / (out.size(1) + 16),
-                    "Invalid TP quant gather shape");
-        buffer(out, out, at::kChar, out.numel());
-        buffer(scales, out, at::kFloat, out.size(0));
-        const auto group = addresses(peers, out, rank);
-        dispatch_quant_gather(
-            s, group, rank, group.world,
-            out.data_ptr(), scales.data_ptr(), rows, out.size(1), out.size(0));
-        check(hipGetLastError());
-    });
-    m.def("tp_owner_add_norm", [](T x, T routed, T r, T w, T summed, T q, T scales,
-                                      Optional counters, float eps) {
-        auto s = stream(r);
-        int rows = norm_args(r, w, summed, q, scales, 1);
-        owner_add_norm_out(
-            s, x.data_ptr(), routed.data_ptr(), r.data_ptr(), w.data_ptr(), summed.data_ptr(),
-            q.data_ptr(), scales.data_ptr(), owner_args(x, routed, r, counters), rows, r.stride(0), eps);
-        check(hipGetLastError());
-    });
-    m.def("tp_owner_gather_release", [](const Transport& peers, int rank, T x, T routed, T r, T w, T summed, T q,
-                                            T scales, Optional counters, float eps, int offset,
-                                            bool defer, int replicas) {
-        auto s = stream(r);
-        TORCH_CHECK(replicas == 1 || replicas == 2, "Invalid TP replicas");
-        int rows = norm_args(r, w, summed, q, scales, 4);
-        owner_gather_release_out(
-            s, addresses(peers, r, rank, 4), rank, x.data_ptr(), routed.data_ptr(),
-            r.data_ptr(), w.data_ptr(), summed.data_ptr(), q.data_ptr(), scales.data_ptr(),
-            owner_args(x, routed, r, counters), rows, r.stride(0), eps, offset, defer, replicas);
-        check(hipGetLastError());
-    });
+    m.def("tp_reduce_scatter_rmsnorm_quant", &tp_reduce_scatter_rmsnorm_quant);
+    m.def("add_rmsnorm_int8_quant", &add_rmsnorm_int8_quant);
+    m.def("tp_int8_all_gather", &tp_int8_all_gather);
+    m.def("tp_add_rmsnorm_quant_all_gather", &tp_add_rmsnorm_quant_all_gather);
 }
 }  // namespace hip_bindings
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  hip_bindings::bind_step5_packed(m);
   hip_bindings::bind_tp_collectives(m);
   m.def("fill_swa_ring_mapping", &lightop::dsv41::fill_swa_ring_mapping,
         py::arg("mapping"), py::arg("requests"), py::arg("prefixes"),
@@ -2153,6 +2128,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("cand_lens") = std::nullopt);
   m.attr("_indexer_logits_paged_int8_abi") = 2;
 
+  m.def("dsa_sparse_attention", &lightop::attention::dsa_sparse_attention,
+        py::arg("q"), py::arg("k"), py::arg("v"), py::arg("ids"), py::arg("counts"), py::arg("lens"),
+        py::arg("parts"), py::arg("scores"), py::arg("out"), py::arg("lse"), py::arg("scale"));
+  m.def("swa_window_ranges", &lightop::attention::swa_window_ranges,
+        py::arg("cu"), py::arg("lens"), py::arg("table"), py::arg("plan"));
+  m.def("swa_attention_gate_quant", &lightop::attention::swa_attention_gate_quant,
+        py::arg("q"), py::arg("k"), py::arg("v"), py::arg("cu"), py::arg("lens"), py::arg("table"),
+        py::arg("gate"), py::arg("out"), py::arg("scales"), py::arg("plan"), py::arg("scale"));
+  m.def("swa_qk_norm_rope_cache", &lightop::attention::swa_qk_norm_rope_cache,
+        py::arg("qkv"), py::arg("pos"), py::arg("qw"), py::arg("kw"), py::arg("cs"), py::arg("eps"),
+        py::arg("slots"), py::arg("q"), py::arg("k"), py::arg("v"));
   m.def("spec_indexer_logits", &lightop::deep_gemm::spec_indexer_logits,
         py::arg("q"), py::arg("summary"), py::arg("block_table"), py::arg("weights"),
         py::arg("nscore"), py::arg("query_start_loc"), py::arg("out"),
@@ -2754,6 +2740,8 @@ m.def("main_kv_loc_to_compact", &at::native::main_kv_loc_to_compact, py::arg("lo
        py::arg("seq_len_delta"),
        py::arg("use_swa"));
 m.def("moe_fused_gate_sqrtsoftplus",&at::native::moe_fused_gate_sqrtsoftplus,"moe_fused_gate_sqrtsoftplus");       
+  m.def("router_shared_gateup", &lightop::moe::router_shared_gateup,
+        py::arg("x"), py::arg("xq"), py::arg("router"), py::arg("shared"), py::arg("partials"));
 m.def("bf16_mega_gate_hcu", &at::native::bf16_mega_gate_hcu,
       py::arg("x"), py::arg("weight"), py::arg("num_topk"),
       py::arg("use_shared_as_routed"), py::arg("num_shared_experts"),

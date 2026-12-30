@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+
 #include "communication.h"
+
 #include <hip/hip_runtime.h>
 #include <stdexcept>
 #include <type_traits>
-#ifdef LIGHTOP_STEP5_AITER_FABRIC
+
+#ifdef LIGHTOP_TP_AITER_FABRIC
 #define AITER_ENABLE_SUPERNODE_AR
 #ifndef USE_ROCM
 #define USE_ROCM 1
@@ -15,17 +18,31 @@
 // DTK 26.10 hipcc uses the four-argument builtin. The installed AITER
 // opus header uses aicc's two-argument spelling, including in unused helpers.
 #pragma push_macro("__builtin_hcu_cvt_pk_f32_fp8")
-#define __builtin_hcu_cvt_pk_f32_fp8(x, high) __builtin_hcu_cvt_pk_f32_fp8((unsigned(x) >> (16 * (high))), 0, 0, 0)
+#define __builtin_hcu_cvt_pk_f32_fp8(x, high)                                                     \
+    __builtin_hcu_cvt_pk_f32_fp8((unsigned(x) >> (16 * (high))), 0, 0, 0)
 #include <custom_all_reduce.cuh>
 #pragma pop_macro("__builtin_hcu_cvt_pk_f32_fp8")
 #endif
 #pragma clang fp contract(off)
 
 namespace lightop::communication::tp {
+
+static __device__ __forceinline__ float from_bf16(uint16_t x) {
+    return __uint_as_float(uint32_t(x) << 16);
+}
+
+// Round to nearest even and canonicalize NaNs for all TP norm kernels.
+static __device__ __forceinline__ uint16_t to_bf16(float x) {
+    const uint32_t bits = __float_as_uint(x);
+    return isnan(x) ? uint16_t(0x7fc0)
+                    : uint16_t((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
+}
+
 // IpcPeerBuffer owns 16 MiB of payload followed by 4 KiB of zeroed flags.
 // All TP ranks issue the same sequence on one stream. Each CTA exchanges
 // only its own rows, so it needs a separate, monotonically advancing epoch.
 enum class Phase { Start, Publish, Finish };
+
 template <int N, Phase>
 __device__ __forceinline__ void sync_peers(const uintptr_t* peers, int rank) {
     constexpr int payload = 16 << 20;
@@ -48,7 +65,7 @@ __device__ __forceinline__ void sync_peers(const uintptr_t* peers, int rank) {
     __syncthreads();
 }
 
-#ifdef LIGHTOP_STEP5_AITER_FABRIC
+#ifdef LIGHTOP_TP_AITER_FABRIC
 struct FabricPeers {
     const aiter::RankData* data;
     aiter::RankSignals signals;
@@ -74,7 +91,7 @@ inline void dispatch_peers(PeerGroup group, int rank, Launch launch) {
         launch(group.ipc);
         return;
     }
-#ifdef LIGHTOP_STEP5_AITER_FABRIC
+#ifdef LIGHTOP_TP_AITER_FABRIC
     auto* ar = reinterpret_cast<aiter::CustomAllreduce*>(group.handle);
     if (!ar || ar->rank_ != rank || ar->world_size_ != group.world ||
         ar->transport_ != aiter::ARTransport::Fabric || !ar->self_sg_ ||

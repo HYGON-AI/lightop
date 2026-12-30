@@ -5,9 +5,9 @@
 
 from importlib import import_module
 
-from ..step5_router_shared_gateup import step5_router_shared_gateup
 from .mega_gate import bf16_mega_gate_hcu
 from .router import bf16_router_gemm
+from .router_shared_gateup import router_shared_gateup
 
 from .config import (
     get_moe_cuda_config,
@@ -99,7 +99,7 @@ def __getattr__(name):
 
 
 __all__ = [
-    "step5_router_shared_gateup",
+    "router_shared_gateup",
     "group_matmul",
     "group_matmul_swiglu_quant",
     "build_src_to_dst",
