@@ -42,6 +42,149 @@ static bool supports_native_paged_int8(std::string_view architecture) {
            architecture == "gfx928" || architecture == "gfx92a";
 }
 
+static int get_gfx938_fp8_persistent_cus(int device_id) {
+    static std::mutex cache_mutex;
+    static std::unordered_map<int, int> cus_cache;
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        auto it = cus_cache.find(device_id);
+        if (it != cus_cache.end()) {
+            return it->second;
+        }
+    }
+    hipDeviceProp_t prop{};
+    int cus = 0;
+    if (hipGetDeviceProperties(&prop, device_id) == hipSuccess &&
+        indexer_architecture(prop) == "gfx938") {
+        cus = prop.multiProcessorCount;
+    }
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        cus_cache.emplace(device_id, cus);
+    }
+    return cus;
+}
+
+static inline void compute_fast_u32_div(uint32_t d, uint32_t& out_mul, uint32_t& out_shift) {
+    if (d <= 1u) {
+        out_mul = 0u;
+        out_shift = 0u;
+        return;
+    }
+    if ((d & (d - 1u)) == 0u) {
+        uint32_t s = 0u;
+        while ((1u << s) < d) ++s;
+        out_mul = 0u;
+        out_shift = s;
+        return;
+    }
+    // s = floor(log2(d)) so 2^s < d < 2^(s+1) => 2^31 < ceil(2^(32+s)/d) < 2^32 (fits in uint32_t).
+    uint32_t s = 0u;
+    while ((1u << (s + 1u)) <= d) ++s;
+    out_mul = static_cast<uint32_t>(((1ULL << (32u + s)) + d - 1ULL) / d);
+    out_shift = s;
+}
+
+template <typename FP8_TYPE, bool kIsNextN1, int NUM_HEADS, int BLOCK_KV, int G, bool kClean>
+static void launch_fp8_persistent_grouped_impl(
+    const torch::Tensor& q,
+    const uint8_t* kv_ptr,
+    const float* kv_scales_ptr,
+    const torch::Tensor& weights,
+    const torch::Tensor& context_lens,
+    const torch::Tensor& block_table,
+    torch::Tensor& logits,
+    int batch_size,
+    int next_n,
+    int max_block_len,
+    int max_chunk_size,
+    int aligned_max_context_len,
+    uint64_t kv_cache_stride_bytes,
+    uint64_t block_table_stride,
+    int fp8_persistent_cus,
+    dim3 block,
+    cudaStream_t stream) {
+    if constexpr (BLOCK_KV >= 16) {
+        // v4.2: 8 KiB LDS + exact 1x hardware occupancy persistent grid (zero Wave-2 drain bubble).
+        constexpr int kPersistentSmem = 4 * 16 * 128;  // 8 KiB
+        const int eff_next_n = kIsNextN1 ? 1 : next_n;
+        const int total_rows = batch_size * eff_next_n;
+        const int groups_per_req = kIsNextN1 ? 1 : ceil_div(eff_next_n, G);
+        const int num_groups = kIsNextN1 ? ceil_div(total_rows, G) : (batch_size * groups_per_req);
+        constexpr int kOcc =
+            (G == 1 && NUM_HEADS <= 32)
+                ? 8
+                : ((G == 1 && NUM_HEADS == 64)
+                       ? 5
+                       : ((G == 2 && NUM_HEADS <= 16)
+                              ? 8
+                              : ((G == 2 && (BLOCK_KV >= 32 || !kIsNextN1))
+                                     ? 6
+                                     : ((G == 2)
+                                            ? 5
+                                            : ((G == 3 && NUM_HEADS <= 16)
+                                                   ? 7
+                                                   : ((G == 3 && (BLOCK_KV == 64 || !kIsNextN1)) ? 5 : 4))))));
+        if constexpr (!kClean) {
+            if (total_rows >= 2 && num_groups <= 256) {
+                const int wc_target = kOcc * fp8_persistent_cus;
+                const int max_eff_groups =
+                    (G > 1 && kIsNextN1 && total_rows <= 256) ? total_rows : num_groups;
+                const int64_t max_total_chunks =
+                    static_cast<int64_t>(max_eff_groups) * static_cast<int64_t>(max_chunk_size);
+                const int total_ctas = std::max<int>(
+                    1, static_cast<int>(std::min<int64_t>(max_total_chunks, static_cast<int64_t>(wc_target))));
+                uint32_t div_mul = 0u, div_shift = 0u;
+                compute_fast_u32_div(static_cast<uint32_t>(total_ctas), div_mul, div_shift);
+                const dim3 wc_grid = {static_cast<uint32_t>(total_ctas), 1u, 1u};
+                paged_mqa_logits_fp8_persistent_grouped<FP8_TYPE, kIsNextN1, NUM_HEADS, 128, BLOCK_KV, G, false, true>
+                    <<<wc_grid, block, kPersistentSmem, stream>>>(
+                    reinterpret_cast<const FP8_TYPE*>(q.data_ptr()),
+                    kv_ptr,
+                    kv_scales_ptr,
+                    weights.data_ptr<float>(),
+                    batch_size,
+                    next_n,
+                    max_block_len,
+                    kv_cache_stride_bytes,
+                    aligned_max_context_len,
+                    block_table_stride,
+                    context_lens.data_ptr<int32_t>(),
+                    logits.data_ptr<float>(),
+                    block_table.data_ptr<int32_t>(),
+                    div_mul,
+                    div_shift);
+                return;
+            }
+        }
+        const int target_ctas = ((G == 1 && NUM_HEADS == 64) ? 6 : kOcc) * fp8_persistent_cus;
+        const int ctas_per_group = std::min<int>(
+            max_chunk_size,
+            std::max<int>(8, ceil_div(target_ctas, num_groups)));
+        const dim3 persistent_grid = {
+            static_cast<uint32_t>(num_groups),
+            static_cast<uint32_t>(ctas_per_group),
+            1};
+        paged_mqa_logits_fp8_persistent_grouped<FP8_TYPE, kIsNextN1, NUM_HEADS, 128, BLOCK_KV, G, kClean, false>
+            <<<persistent_grid, block, kPersistentSmem, stream>>>(
+            reinterpret_cast<const FP8_TYPE*>(q.data_ptr()),
+            kv_ptr,
+            kv_scales_ptr,
+            weights.data_ptr<float>(),
+            batch_size,
+            next_n,
+            max_block_len,
+            kv_cache_stride_bytes,
+            aligned_max_context_len,
+            block_table_stride,
+            context_lens.data_ptr<int32_t>(),
+            logits.data_ptr<float>(),
+            block_table.data_ptr<int32_t>(),
+            0u,
+            0u);
+    }
+}
+
 namespace decode_indexer {
 using I8x8 = int8x8_t;
 using I8x16 = int8x16_t;
@@ -636,6 +779,24 @@ torch::Tensor indexer_logits_paged_int8(
         LIGHTOP_HOST_UNREACHABLE("unsupported block_kv size\n");    \
     }()
 
+#define DISPATCH_FP8_REGULAR_BLOCK_KV(block_kv, BLOCK_KV, ...)      \
+    [&]() {                                                         \
+        if (block_kv == 16) {                                       \
+            constexpr int BLOCK_KV = 16;                            \
+            __VA_ARGS__();                                          \
+            return;                                                 \
+        } else if (block_kv == 32) {                                \
+            constexpr int BLOCK_KV = 32;                            \
+            __VA_ARGS__();                                          \
+            return;                                                 \
+        } else if (block_kv == 64) {                                \
+            constexpr int BLOCK_KV = 64;                            \
+            __VA_ARGS__();                                          \
+            return;                                                 \
+        }                                                           \
+        LIGHTOP_HOST_UNREACHABLE("unsupported block_kv size\n");    \
+    }()
+
 #define DISPATCH_FP8_TYPES(scalar_type, FP8_TYPE, ...)              \
     [&]() {                                                         \
         if (scalar_type == at::ScalarType::Float8_e4m3fn) {         \
@@ -903,25 +1064,29 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
     const bool q_is_int8 = q.scalar_type() == torch::kInt8;
     const bool kv_is_int8 = fused_kv_cache.scalar_type() == torch::kInt8;
     const bool kv_is_quantized = kv_is_fp8 || kv_is_int8;
+    const bool use_bf16_q_fp8_kv = kv_is_fp8 && q.scalar_type() == torch::kBFloat16;
+    const bool fp8_native_fast = kv_is_fp8 && q_is_fp8 && block_kv >= 16;
 
     if (kv_is_quantized) {
         LIGHTOP_HOST_ASSERT(head_dim_with_sf == head_dim + static_cast<int>(sizeof(float)));
         LIGHTOP_HOST_ASSERT(kv_is_int8 ? q_is_int8 : (q_is_fp8 || q.scalar_type() == torch::kBFloat16));
-        const auto kv_dtype = kv_is_int8 ? torch::kInt8 : torch::kFloat8_e4m3fn;
+        if (!fp8_native_fast) {
+            const auto kv_dtype = kv_is_int8 ? torch::kInt8 : torch::kFloat8_e4m3fn;
 
-        kv_cache = torch::from_blob(
-            fused_kv_cache.data_ptr(),
-            {num_kv_blocks, block_kv, head_dim},
-            {kv_cache_stride_bytes, head_dim, 1},
-            torch::TensorOptions().dtype(kv_dtype)
-        );
+            kv_cache = torch::from_blob(
+                fused_kv_cache.data_ptr(),
+                {num_kv_blocks, block_kv, head_dim},
+                {kv_cache_stride_bytes, head_dim, 1},
+                torch::TensorOptions().dtype(kv_dtype)
+            );
 
-        kv_cache_scales = torch::from_blob(
-            reinterpret_cast<uint8_t*>(fused_kv_cache.data_ptr()) + block_kv * head_dim,
-            {num_kv_blocks, block_kv},
-            {kv_cache_stride_bytes / static_cast<int>(sizeof(float)), 1},
-            torch::TensorOptions().dtype(torch::kFloat32)
-        );
+            kv_cache_scales = torch::from_blob(
+                reinterpret_cast<uint8_t*>(fused_kv_cache.data_ptr()) + block_kv * head_dim,
+                {num_kv_blocks, block_kv},
+                {kv_cache_stride_bytes / static_cast<int>(sizeof(float)), 1},
+                torch::TensorOptions().dtype(torch::kFloat32)
+            );
+        }
     } else {
         LIGHTOP_HOST_ASSERT(!q_is_fp8 && !q_is_int8);
         LIGHTOP_HOST_ASSERT(fused_kv_cache.scalar_type() == torch::kFloat16 ||
@@ -939,7 +1104,6 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
     constexpr int kTokensPerWarp = 64;
     constexpr int kTokensPerCta = kTokensPerWarp * num_math_warp_groups;
 
-    const bool use_bf16_q_fp8_kv = kv_is_fp8 && q.scalar_type() == torch::kBFloat16;
     const int aligned_max_context_len = block_kv < mmac_row_tile ?
         align(max_context_len, kTokensPerCta) : align(max_context_len, block_kv);
 
@@ -955,7 +1119,9 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
     } else {
         logits = torch::empty({batch_size * next_n, aligned_max_context_len}, q.options().dtype(torch::kFloat));
     }
-    logits = logits.slice(-1, 0, max_context_len);
+    if (aligned_max_context_len != max_context_len) {
+        logits = logits.slice(-1, 0, max_context_len);
+    }
 
     // Calculate shared memory size
     constexpr int num_q_stages = 1, num_kv_stages = 1;
@@ -1157,41 +1323,169 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
             });
         });
     } else {
-        DISPATCH_FP8_TYPES(q.scalar_type(), FP8_TYPE, [&] {
-               DISPATCH_BLOCK_KV(block_kv, BLOCK_KV, [&] {
-                   DISPATCH_NEXT_N(next_n, NEXT_N, [&] {
+        const uint8_t* fp8_kv_ptr = reinterpret_cast<const uint8_t*>(fused_kv_cache.data_ptr());
+        const float* fp8_kv_scales_ptr = reinterpret_cast<const float*>(fp8_kv_ptr + block_kv * head_dim);
+        const int fp8_persistent_cus =
+            (block_kv >= 16 && batch_size > 0 && max_chunk_size > 0)
+                ? get_gfx938_fp8_persistent_cus(q.get_device())
+                : 0;
+        if (fp8_persistent_cus > 0 && block_kv >= 16) {
+            DISPATCH_FP8_TYPES(q.scalar_type(), FP8_TYPE, [&] {
+                DISPATCH_FP8_REGULAR_BLOCK_KV(block_kv, BLOCK_KV, [&] {
+                    DISPATCH_NUM_HEADS(num_heads, NUM_HEADS, [&] {
+                        auto dispatch_n = [&](auto is_n1_tag) {
+                            constexpr bool kIsNextN1 = decltype(is_n1_tag)::value;
+                            if (use_meta && !clean_logits && BLOCK_KV == 64) {
+                                if constexpr (BLOCK_KV == 64) {
+                                    constexpr int kSchedSmem = 4 * 16 * 128;  // 8 KiB
+                                    const int num_sched_sms = static_cast<int>(schedule_meta.value().size(0)) - 1;
+                                    auto launch_sched = [&](auto g_tag) {
+                                        constexpr int kG = decltype(g_tag)::value;
+                                        constexpr int kSubSplits =
+                                            (kG == 1) ? 4 : ((kG == 2) ? 6 : 5);
+                                        const int groups_z = kIsNextN1 ? 1 : ceil_div(next_n, kG);
+                                        const dim3 sched_grid = {
+                                            static_cast<uint32_t>(std::max<int>(1, num_sched_sms)),
+                                            static_cast<uint32_t>(kSubSplits),
+                                            static_cast<uint32_t>(groups_z)};
+                                        paged_mqa_logits_fp8_schedule_meta<FP8_TYPE, kIsNextN1, NUM_HEADS, 128, kG>
+                                            <<<sched_grid, block, kSchedSmem, stream>>>(
+                                            reinterpret_cast<const FP8_TYPE*>(q.data_ptr()),
+                                            fp8_kv_ptr,
+                                            fp8_kv_scales_ptr,
+                                            weights.data_ptr<float>(),
+                                            batch_size,
+                                            next_n,
+                                            max_block_len,
+                                            kv_cache_stride_bytes,
+                                            aligned_max_context_len,
+                                            block_table_stride,
+                                            context_lens.data_ptr<int32_t>(),
+                                            logits.data_ptr<float>(),
+                                            block_table.data_ptr<int32_t>(),
+                                            schedule_meta.value().data_ptr<int32_t>());
+                                    };
+                                    if constexpr (kIsNextN1 || NUM_HEADS == 64) {
+                                        launch_sched(std::integral_constant<int, 1>{});
+                                    } else if (next_n == 2 || next_n == 4) {
+                                        launch_sched(std::integral_constant<int, 2>{});
+                                    } else {
+                                        launch_sched(std::integral_constant<int, 3>{});
+                                    }
+                                }
+                            } else {
+                                const int total_rows = batch_size * (kIsNextN1 ? 1 : next_n);
+                                auto dispatch_group = [&](auto clean_tag) {
+                                    constexpr bool kClean = decltype(clean_tag)::value;
+                                    if constexpr (NUM_HEADS == 64) {
+                                        launch_fp8_persistent_grouped_impl<FP8_TYPE, kIsNextN1, NUM_HEADS, BLOCK_KV, 1, kClean>(
+                                            q, fp8_kv_ptr, fp8_kv_scales_ptr, weights, context_lens, block_table,
+                                            logits, batch_size, next_n, max_block_len, max_chunk_size,
+                                            aligned_max_context_len, kv_cache_stride_bytes, block_table_stride,
+                                            fp8_persistent_cus, block, stream);
+                                    } else {
+                                        if constexpr (kIsNextN1 && !kClean) {
+                                            if (static_cast<int64_t>(total_rows) * static_cast<int64_t>(max_chunk_size) <=
+                                                static_cast<int64_t>(8 * fp8_persistent_cus)) {
+                                                // Single-Wave Full-Materialization: entire upper-bound workload fits in <=1 wave of 8-wave/SIMD G=1 2D.
+                                                const dim3 sw_grid = {
+                                                    static_cast<uint32_t>(total_rows),
+                                                    static_cast<uint32_t>(max_chunk_size),
+                                                    1u};
+                                                paged_mqa_logits_fp8_persistent_grouped<FP8_TYPE, true, NUM_HEADS, 128, BLOCK_KV, 1, false, false>
+                                                    <<<sw_grid, block, 4 * 16 * 128, stream>>>(
+                                                    reinterpret_cast<const FP8_TYPE*>(q.data_ptr()),
+                                                    fp8_kv_ptr,
+                                                    fp8_kv_scales_ptr,
+                                                    weights.data_ptr<float>(),
+                                                    batch_size,
+                                                    next_n,
+                                                    max_block_len,
+                                                    kv_cache_stride_bytes,
+                                                    aligned_max_context_len,
+                                                    block_table_stride,
+                                                    context_lens.data_ptr<int32_t>(),
+                                                    logits.data_ptr<float>(),
+                                                    block_table.data_ptr<int32_t>(),
+                                                    0u,
+                                                    0u);
+                                                return;
+                                            }
+                                        }
+                                        if (total_rows == 1 || (kClean && kIsNextN1)) {
+                                            launch_fp8_persistent_grouped_impl<FP8_TYPE, kIsNextN1, NUM_HEADS, BLOCK_KV, 1, kClean>(
+                                                q, fp8_kv_ptr, fp8_kv_scales_ptr, weights, context_lens, block_table,
+                                                logits, batch_size, next_n, max_block_len, max_chunk_size,
+                                                aligned_max_context_len, kv_cache_stride_bytes, block_table_stride,
+                                                fp8_persistent_cus, block, stream);
+                                        } else if (next_n == 2 || next_n == 4 || total_rows == 2 || total_rows == 4) {
+                                            launch_fp8_persistent_grouped_impl<FP8_TYPE, kIsNextN1, NUM_HEADS, BLOCK_KV, 2, kClean>(
+                                                q, fp8_kv_ptr, fp8_kv_scales_ptr, weights, context_lens, block_table,
+                                                logits, batch_size, next_n, max_block_len, max_chunk_size,
+                                                aligned_max_context_len, kv_cache_stride_bytes, block_table_stride,
+                                                fp8_persistent_cus, block, stream);
+                                        } else {
+                                            launch_fp8_persistent_grouped_impl<FP8_TYPE, kIsNextN1, NUM_HEADS, BLOCK_KV, 3, kClean>(
+                                                q, fp8_kv_ptr, fp8_kv_scales_ptr, weights, context_lens, block_table,
+                                                logits, batch_size, next_n, max_block_len, max_chunk_size,
+                                                aligned_max_context_len, kv_cache_stride_bytes, block_table_stride,
+                                                fp8_persistent_cus, block, stream);
+                                        }
+                                    }
+                                };
+                                if (clean_logits) {
+                                    dispatch_group(std::true_type{});
+                                } else {
+                                    dispatch_group(std::false_type{});
+                                }
+                            }
+                        };
+                        if (next_n == 1) {
+                            dispatch_n(std::true_type{});
+                        } else {
+                            dispatch_n(std::false_type{});
+                        }
+                    });
+                });
+            });
+        } else {
+            DISPATCH_FP8_TYPES(q.scalar_type(), FP8_TYPE, [&] {
+                DISPATCH_BLOCK_KV(block_kv, BLOCK_KV, [&] {
+                    DISPATCH_MULTI_NEXT_N(next_n, NEXT_N, [&] {
+                        const dim3 legacy_grid = make_multi_next_legacy_grid(NEXT_N);
                         DISPATCH_NUM_HEADS(num_heads, NUM_HEADS, [&] {
-                           if constexpr (BLOCK_KV < 16) {
-                               paged_mqa_logits_fp8_small_block<
-                                   FP8_TYPE, NEXT_N, NUM_HEADS, 128, BLOCK_KV,
-                                   kTokensPerWarp, num_math_warp_groups><<<grid, block,smem_size, stream>>>(
-                                   reinterpret_cast<FP8_TYPE*>(q.data_ptr()),
-                                   reinterpret_cast<FP8_TYPE*>(kv_cache.data_ptr()),
-                                   kv_cache_scales.data_ptr<float>(), weights.data_ptr<float>(),
-                                   batch_size, num_kv_blocks, kv_cache_stride_bytes,
-                                   aligned_max_context_len, block_table_stride,
-                                   context_lens.data_ptr<int32_t>(), logits.data_ptr<float>(),
-                                   block_table.data_ptr<int32_t>(),
-                                   use_meta ? schedule_meta.value().data_ptr<int32_t>() : nullptr);
-                           } else {
-                               constexpr int split_kv = BLOCK_KV * 4;
-                               paged_mqa_logits_fp8<
-                                   FP8_TYPE, NEXT_N, NUM_HEADS, 128, BLOCK_KV, split_kv,
-                                   num_math_warp_groups, kTokensPerWarp>
-                                   <<<grid, block, fp8_regular_smem_size, stream>>>(
-                                   reinterpret_cast<FP8_TYPE*>(q.data_ptr()),
-                                   reinterpret_cast<FP8_TYPE*>(kv_cache.data_ptr()),
-                                   kv_cache_scales.data_ptr<float>(), weights.data_ptr<float>(),
-                                   batch_size, num_kv_blocks, kv_cache_stride_bytes,
-                                   aligned_max_context_len, block_table_stride,
-                                   context_lens.data_ptr<int32_t>(), logits.data_ptr<float>(),
-                                   block_table.data_ptr<int32_t>(),
-                                   use_meta ? schedule_meta.value().data_ptr<int32_t>() : nullptr);
-                           }
-                       });
-                   });
-               });
-        });
+                            if constexpr (BLOCK_KV < 16) {
+                                paged_mqa_logits_fp8_small_block<
+                                    FP8_TYPE, NEXT_N, NUM_HEADS, 128, BLOCK_KV,
+                                    kTokensPerWarp, num_math_warp_groups><<<legacy_grid, block, smem_size, stream>>>(
+                                    reinterpret_cast<FP8_TYPE*>(q.data_ptr()),
+                                    reinterpret_cast<const FP8_TYPE*>(fp8_kv_ptr),
+                                    fp8_kv_scales_ptr, weights.data_ptr<float>(),
+                                    batch_size, num_kv_blocks, kv_cache_stride_bytes,
+                                    aligned_max_context_len, block_table_stride,
+                                    context_lens.data_ptr<int32_t>(), logits.data_ptr<float>(),
+                                    block_table.data_ptr<int32_t>(),
+                                    use_meta ? schedule_meta.value().data_ptr<int32_t>() : nullptr);
+                            } else {
+                                constexpr int split_kv = BLOCK_KV * 4;
+                                paged_mqa_logits_fp8<
+                                    FP8_TYPE, NEXT_N, NUM_HEADS, 128, BLOCK_KV, split_kv,
+                                    num_math_warp_groups, kTokensPerWarp>
+                                    <<<legacy_grid, block, fp8_regular_smem_size, stream>>>(
+                                    reinterpret_cast<FP8_TYPE*>(q.data_ptr()),
+                                    reinterpret_cast<const FP8_TYPE*>(fp8_kv_ptr),
+                                    fp8_kv_scales_ptr, weights.data_ptr<float>(),
+                                    batch_size, num_kv_blocks, kv_cache_stride_bytes,
+                                    aligned_max_context_len, block_table_stride,
+                                    context_lens.data_ptr<int32_t>(), logits.data_ptr<float>(),
+                                    block_table.data_ptr<int32_t>(),
+                                    use_meta ? schedule_meta.value().data_ptr<int32_t>() : nullptr);
+                            }
+                        });
+                    });
+                });
+            });
+        }
     }
 
     hipError_t result = hipGetLastError();

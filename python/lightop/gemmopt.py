@@ -1108,6 +1108,11 @@ def _use_page_mqa_logits_sparse_mask(
     return True
 
 
+@functools.lru_cache(maxsize=None)
+def _get_device_gcn_arch(device) -> str:
+    return torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+
+
 def paged_mqa_logits(
         q: torch.Tensor,
         fused_kv_cache: torch.Tensor,
@@ -1120,7 +1125,7 @@ def paged_mqa_logits(
         is_prefill: bool = False) -> torch.Tensor:
     if (fused_kv_cache.dtype == torch.uint8
         and q.dtype == torch.float8_e4m3fn):
-        arch = torch.cuda.get_device_properties(q.device).gcnArchName.split(":")[0]
+        arch = _get_device_gcn_arch(q.device)
         # Only gfx938 implements the native FP8 MMAC; on other architectures
         # (gfx936/gfx92a/gfx928) the FP8-Q kernel's MMAC builtins compile to
         # no-ops and silently produce all-zero logits, so convert to BF16 and
