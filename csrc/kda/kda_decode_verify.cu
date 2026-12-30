@@ -1766,12 +1766,20 @@ __global__ __launch_bounds__(512, 4)
 #if defined(__gfx946__)
 __attribute__((amdgpu_waves_per_eu(8, 8)))
 #endif
-void kda_decode_verify_wy946_kernel(KdaDecodeVerifyArgs a) {
+void kda_decode_verify_wy946_kernel(KdaDecodeVerifyArgs a_val) {
 #if defined(__gfx946__)
   static_assert(kSteps == 4 || kSteps == 6 || kSteps == 8, "kSteps must be 4, 6, or 8");
+  (void)a_val;
+  // Read by-value kernarg struct on demand from AMDGPU hardware kernarg segment (addrspace 4)
+  // via a pinned SGPR base pointer: zero static buffer / hipMalloc, 100% HIP Graph safe, and
+  // keeps TotalSGPRs <= 64 (vs 92 when SROA-hoisted) so all 4 CTA/CU stay resident!
+  const KdaDecodeVerifyArgs __attribute__((address_space(4)))* ap =
+      reinterpret_cast<const KdaDecodeVerifyArgs __attribute__((address_space(4)))*>(
+          reinterpret_cast<uintptr_t>(__builtin_amdgcn_kernarg_segment_ptr()));
+  asm("" : "+s"(ap));
 
   const int bh    = blockIdx.x;
-  const int H     = a.heads;
+  const int H     = ap->heads;
   const int n     = bh / H;
   const int head  = bh % H;
   const int wid   = __builtin_amdgcn_readfirstlane(__builtin_hcu_get_wave_id());
@@ -1779,15 +1787,15 @@ void kda_decode_verify_wy946_kernel(KdaDecodeVerifyArgs a) {
   const int tid   = wid * 64 + wlane;
   const int col   = wlane * 2;
 
-  const int slot       = a.cache_ids   ? a.cache_ids[n]   : n;
-  const int scratch_id = a.scratch_ids ? a.scratch_ids[n] : n;
-  const bool valid_slot    = (a.skip_zero_slot ? (slot > 0) : (slot >= 0)) && (slot < a.slots);
-  const bool valid_scratch = (!a.write_conv_scratch) || (scratch_id >= 0 && scratch_id < a.scratch_rows);
+  const int slot       = ap->cache_ids   ? ap->cache_ids[n]   : n;
+  const int scratch_id = ap->scratch_ids ? ap->scratch_ids[n] : n;
+  const bool valid_slot    = (ap->skip_zero_slot ? (slot > 0) : (slot >= 0)) && (slot < ap->slots);
+  const bool valid_scratch = (!ap->write_conv_scratch) || (scratch_id >= 0 && scratch_id < ap->scratch_rows);
   if (!valid_slot || !valid_scratch) {
     for (int i = tid; i < kSteps * kHeadDim; i += 512) {
       const int t = i >> 7, d = i & 127;
-      a.out[static_cast<int64_t>(n * kSteps + t) * a.out_stride_t +
-            static_cast<int64_t>(head) * kHeadDim + d] = static_cast<BF>(0);
+      ap->out[static_cast<int64_t>(n * kSteps + t) * ap->out_stride_t +
+              static_cast<int64_t>(head) * kHeadDim + d] = static_cast<BF>(0);
     }
     return;
   }
@@ -1800,18 +1808,18 @@ void kda_decode_verify_wy946_kernel(KdaDecodeVerifyArgs a) {
   const int r_loc  = sub_r * 4;
   const int r_glob = v0 + r_loc;
   GlobalU8_946 st_wbase = as_gptr_946(
-      a.state + static_cast<int64_t>(slot) * a.state_slot +
+      ap->state + static_cast<int64_t>(slot) * ap->state_slot +
       static_cast<int64_t>(head) * kHeadDim * kHeadDim + v0 * kHeadDim);
   const uint32_t st_boff = static_cast<uint32_t>(r_loc * 512 + lane16 * 16);
 
-  const int banks = a.banks;
-  const int W     = a.window;
-  const int cursor = a.cursor ? a.cursor[n] : 0;
+  const int banks = ap->banks;
+  const int W     = ap->window;
+  const int cursor = ap->cursor ? ap->cursor[n] : 0;
   const int safe_cursor = cursor > 0 ? cursor : 0;
   const int raw_count = safe_cursor / (banks ? banks : 2);
   int count = raw_count > W ? W : raw_count;
   if (count > kMaxW) count = kMaxW;
-  const int src = banks ? (safe_cursor % banks + a.layer) % banks : (safe_cursor & 1);
+  const int src = banks ? (safe_cursor % banks + ap->layer) % banks : (safe_cursor & 1);
   const int dst = banks ? (src + banks - 1) % banks : (1 - src);
 
   auto load_s0_lo = [&](F4 (&lo)[4]) {
@@ -1837,33 +1845,33 @@ void kda_decode_verify_wy946_kernel(KdaDecodeVerifyArgs a) {
   if (wid >= 3) {
     const int s0 = wid - 3;
     const int s1 = wid + 2;
-    const float a_exp = fast_expf_safe(a.log_a[head]);
-    const F2 dtb = gload_f2_946<0>(as_gptr_c_946(a.dt_bias + head * kHeadDim), static_cast<uint32_t>(col * 4));
+    const float a_exp = fast_expf_safe(ap->log_a[head]);
+    const F2 dtb = gload_f2_946<0>(as_gptr_c_946(ap->dt_bias + head * kHeadDim), static_cast<uint32_t>(col * 4));
 
     B2 a0_raw{0, 0}, a1_raw{0, 0};
     BF b0_raw = 0, b1_raw = 0;
     if (s0 < kSteps) {
       const int64_t tok0 = static_cast<int64_t>(n * kSteps + s0);
-      a0_raw = gload_b2_946<0>(as_gptr_c_946(a.a + tok0 * a.sa + head * kHeadDim), static_cast<uint32_t>(col * 2));
-      if (wlane == 0) b0_raw = a.b[tok0 * a.sb + head];
+      a0_raw = gload_b2_946<0>(as_gptr_c_946(ap->a + tok0 * ap->sa + head * kHeadDim), static_cast<uint32_t>(col * 2));
+      if (wlane == 0) b0_raw = ap->b[tok0 * ap->sb + head];
     }
     if constexpr (kSteps > 5) {
       if (s1 < kSteps) {
         const int64_t tok1 = static_cast<int64_t>(n * kSteps + s1);
-        a1_raw = gload_b2_946<0>(as_gptr_c_946(a.a + tok1 * a.sa + head * kHeadDim), static_cast<uint32_t>(col * 2));
-        if (wlane == 0) b1_raw = a.b[tok1 * a.sb + head];
+        a1_raw = gload_b2_946<0>(as_gptr_c_946(ap->a + tok1 * ap->sa + head * kHeadDim), static_cast<uint32_t>(col * 2));
+        if (wlane == 0) b1_raw = ap->b[tok1 * ap->sb + head];
       }
     }
 
     auto calc_rep_offs = [&](int r, int64_t& uoff, int64_t& rki, int64_t& dci, int64_t& ini) {
-      uoff = static_cast<int64_t>(slot) * a.update_slot + static_cast<int64_t>(head) * W * kHeadDim + r * kHeadDim;
-      const int64_t sl = static_cast<int64_t>(src) * a.slots + slot;
-      rki = banks ? (sl * a.rawk_slot + static_cast<int64_t>(head) * W * kHeadDim + r * kHeadDim)
-                  : (static_cast<int64_t>(slot) * a.rawk_slot + static_cast<int64_t>(head) * 2 * W * kHeadDim + static_cast<int64_t>(src) * W * kHeadDim + r * kHeadDim);
-      dci = banks ? (sl * a.decay_slot + static_cast<int64_t>(head) * W * kHeadDim + r * kHeadDim)
-                  : (static_cast<int64_t>(slot) * a.decay_slot + static_cast<int64_t>(head) * 2 * W * kHeadDim + static_cast<int64_t>(src) * W * kHeadDim + r * kHeadDim);
-      ini = banks ? (sl * a.inv_norm_slot + static_cast<int64_t>(head) * W + r)
-                  : (static_cast<int64_t>(slot) * a.inv_norm_slot + static_cast<int64_t>(head) * 2 * W + static_cast<int64_t>(src) * W + r);
+      uoff = static_cast<int64_t>(slot) * ap->update_slot + static_cast<int64_t>(head) * W * kHeadDim + r * kHeadDim;
+      const int64_t sl = static_cast<int64_t>(src) * ap->slots + slot;
+      rki = banks ? (sl * ap->rawk_slot + static_cast<int64_t>(head) * W * kHeadDim + r * kHeadDim)
+                  : (static_cast<int64_t>(slot) * ap->rawk_slot + static_cast<int64_t>(head) * 2 * W * kHeadDim + static_cast<int64_t>(src) * W * kHeadDim + r * kHeadDim);
+      dci = banks ? (sl * ap->decay_slot + static_cast<int64_t>(head) * W * kHeadDim + r * kHeadDim)
+                  : (static_cast<int64_t>(slot) * ap->decay_slot + static_cast<int64_t>(head) * 2 * W * kHeadDim + static_cast<int64_t>(src) * W * kHeadDim + r * kHeadDim);
+      ini = banks ? (sl * ap->inv_norm_slot + static_cast<int64_t>(head) * W + r)
+                  : (static_cast<int64_t>(slot) * ap->inv_norm_slot + static_cast<int64_t>(head) * 2 * W + static_cast<int64_t>(src) * W + r);
     };
 
     F2 r0_upd{0, 0}, r0_dec{0, 0}, r1_upd{0, 0}, r1_dec{0, 0};
@@ -1872,18 +1880,18 @@ void kda_decode_verify_wy946_kernel(KdaDecodeVerifyArgs a) {
     if (s0 < count) {
       int64_t uoff, rki, dci, ini;
       calc_rep_offs(s0, uoff, rki, dci, ini);
-      r0_upd = gload_f2_946<0>(as_gptr_c_946(a.update + uoff), static_cast<uint32_t>(col * 4));
-      r0_rk  = gload_b2_946<0>(as_gptr_c_946(a.rawk   + rki ), static_cast<uint32_t>(col * 2));
-      r0_dec = gload_f2_946<0>(as_gptr_c_946(a.decay  + dci ), static_cast<uint32_t>(col * 4));
-      r0_inv = a.inv_norm[ini];
+      r0_upd = gload_f2_946<0>(as_gptr_c_946(ap->update + uoff), static_cast<uint32_t>(col * 4));
+      r0_rk  = gload_b2_946<0>(as_gptr_c_946(ap->rawk   + rki ), static_cast<uint32_t>(col * 2));
+      r0_dec = gload_f2_946<0>(as_gptr_c_946(ap->decay  + dci ), static_cast<uint32_t>(col * 4));
+      r0_inv = ap->inv_norm[ini];
     }
     if (s1 < count) {
       int64_t uoff, rki, dci, ini;
       calc_rep_offs(s1, uoff, rki, dci, ini);
-      r1_upd = gload_f2_946<0>(as_gptr_c_946(a.update + uoff), static_cast<uint32_t>(col * 4));
-      r1_rk  = gload_b2_946<0>(as_gptr_c_946(a.rawk   + rki ), static_cast<uint32_t>(col * 2));
-      r1_dec = gload_f2_946<0>(as_gptr_c_946(a.decay  + dci ), static_cast<uint32_t>(col * 4));
-      r1_inv = a.inv_norm[ini];
+      r1_upd = gload_f2_946<0>(as_gptr_c_946(ap->update + uoff), static_cast<uint32_t>(col * 4));
+      r1_rk  = gload_b2_946<0>(as_gptr_c_946(ap->rawk   + rki ), static_cast<uint32_t>(col * 2));
+      r1_dec = gload_f2_946<0>(as_gptr_c_946(ap->decay  + dci ), static_cast<uint32_t>(col * 4));
+      r1_inv = ap->inv_norm[ini];
     }
 
     load_s0_lo(h_lo);
@@ -1892,13 +1900,13 @@ void kda_decode_verify_wy946_kernel(KdaDecodeVerifyArgs a) {
 
     auto finish_gate = [&](int s, B2 a_raw, BF b_raw) {
       const F2 xg = {bf_to_f32(a_raw[0]) + dtb[0], bf_to_f32(a_raw[1]) + dtb[1]};
-      const F2 dec = compute_decay_f2_946<kSafeGate>(xg, a_exp, a.lower_bound);
+      const F2 dec = compute_decay_f2_946<kSafeGate>(xg, a_exp, ap->lower_bound);
       reinterpret_cast<F2*>(sm.u.p1.cur_dec[s])[wlane] = dec;
-      if (wlane == 0) sm.betas[s] = fast_sigmoid_1rcp_946(bf_to_f32(b_raw)) * a.beta_scale;
+      if (wlane == 0) sm.betas[s] = fast_sigmoid_1rcp_946(bf_to_f32(b_raw)) * ap->beta_scale;
       const int64_t go = banks
-          ? ((static_cast<int64_t>(dst) * a.slots + slot) * a.decay_slot + static_cast<int64_t>(head) * W * kHeadDim + static_cast<int64_t>(s) * kHeadDim)
-          : (static_cast<int64_t>(slot) * a.decay_slot + static_cast<int64_t>(head) * 2 * W * kHeadDim + static_cast<int64_t>(dst) * W * kHeadDim + static_cast<int64_t>(s) * kHeadDim);
-      gstore_f2_nt_946<0>(as_gptr_946(a.decay + go), static_cast<uint32_t>(col * 4), dec);
+          ? ((static_cast<int64_t>(dst) * ap->slots + slot) * ap->decay_slot + static_cast<int64_t>(head) * W * kHeadDim + static_cast<int64_t>(s) * kHeadDim)
+          : (static_cast<int64_t>(slot) * ap->decay_slot + static_cast<int64_t>(head) * 2 * W * kHeadDim + static_cast<int64_t>(dst) * W * kHeadDim + static_cast<int64_t>(s) * kHeadDim);
+      gstore_f2_nt_946<0>(as_gptr_946(ap->decay + go), static_cast<uint32_t>(col * 4), dec);
     };
     if (s0 < kSteps) finish_gate(s0, a0_raw, b0_raw);
     if constexpr (kSteps > 5) {
@@ -1920,45 +1928,45 @@ void kda_decode_verify_wy946_kernel(KdaDecodeVerifyArgs a) {
     const int gc  = (cat * H + head) * kHeadDim;
     const uint32_t d_b2 = static_cast<uint32_t>(d * 2);
 
-    GlobalU8_946 cs_base = as_gptr_946(a.conv_state + static_cast<int64_t>(slot) * a.conv_slot + gc);
-    const int64_t cs_win_b = a.conv_win * 2;
+    GlobalU8_946 cs_base = as_gptr_946(ap->conv_state + static_cast<int64_t>(slot) * ap->conv_slot + gc);
+    const int64_t cs_win_b = ap->conv_win * 2;
     B2 inputs[kSteps + 3];
     inputs[0] = gload_b2_946<0>(pin_sptr_c_946(cs_base + 0 * cs_win_b), d_b2);
     inputs[1] = gload_b2_946<0>(pin_sptr_c_946(cs_base + 1 * cs_win_b), d_b2);
     inputs[2] = gload_b2_946<0>(pin_sptr_c_946(cs_base + 2 * cs_win_b), d_b2);
 
-    GlobalU8C_946 qkv_base = as_gptr_c_946(a.qkv + static_cast<int64_t>(n * kSteps) * a.qkv_stride + gc);
-    const int64_t qkv_st_b = a.qkv_stride * 2;
+    GlobalU8C_946 qkv_base = as_gptr_c_946(ap->qkv + static_cast<int64_t>(n * kSteps) * ap->qkv_stride + gc);
+    const int64_t qkv_st_b = ap->qkv_stride * 2;
 #pragma unroll
     for (int t = 0; t < kSteps; ++t) {
       inputs[t + 3] = gload_b2_946<0>(pin_sptr_c_946(qkv_base + t * qkv_st_b), d_b2);
     }
 
-    GlobalU8C_946 cw_base = as_gptr_c_946(a.conv_weights + static_cast<int64_t>(gc) * 4);
+    GlobalU8C_946 cw_base = as_gptr_c_946(ap->conv_weights + static_cast<int64_t>(gc) * 4);
     const uint32_t cw_boff = static_cast<uint32_t>(d * 16);
     const F4 w0 = gload_f4_946<0>(cw_base, cw_boff);
     const F4 w1 = gload_f4_946<16>(cw_base, cw_boff);
     F2 cb2{0.f, 0.f};
     if constexpr (kHasBias) {
-      cb2 = gload_f2_946<0>(as_gptr_c_946(a.conv_bias + gc), static_cast<uint32_t>(d * 4));
+      cb2 = gload_f2_946<0>(as_gptr_c_946(ap->conv_bias + gc), static_cast<uint32_t>(d * 4));
     }
 
     load_s0_lo(h_lo);
     sched_barrier_946();
 
-    GlobalU8_946 scr_base = a.write_conv_scratch
-        ? as_gptr_946(a.conv_scratch + static_cast<int64_t>(scratch_id) * a.scratch_slot + gc)
+    GlobalU8_946 scr_base = ap->write_conv_scratch
+        ? as_gptr_946(ap->conv_scratch + static_cast<int64_t>(scratch_id) * ap->scratch_slot + gc)
         : GlobalU8_946(nullptr);
-    const int64_t scr_step_b = a.scratch_step * 2;
-    const int64_t scr_win_b  = a.scratch_win * 2;
+    const int64_t scr_step_b = ap->scratch_step * 2;
+    const int64_t scr_win_b  = ap->scratch_win * 2;
 
-    const int64_t dst_sl = static_cast<int64_t>(dst) * a.slots + slot;
+    const int64_t dst_sl = static_cast<int64_t>(dst) * ap->slots + slot;
     const int64_t rk_base = banks
-        ? (dst_sl * a.rawk_slot + static_cast<int64_t>(head) * W * kHeadDim)
-        : (static_cast<int64_t>(slot) * a.rawk_slot + static_cast<int64_t>(head) * 2 * W * kHeadDim + static_cast<int64_t>(dst) * W * kHeadDim);
+        ? (dst_sl * ap->rawk_slot + static_cast<int64_t>(head) * W * kHeadDim)
+        : (static_cast<int64_t>(slot) * ap->rawk_slot + static_cast<int64_t>(head) * 2 * W * kHeadDim + static_cast<int64_t>(dst) * W * kHeadDim);
     const int64_t in_base = banks
-        ? (dst_sl * a.inv_norm_slot + static_cast<int64_t>(head) * W)
-        : (static_cast<int64_t>(slot) * a.inv_norm_slot + static_cast<int64_t>(head) * 2 * W + static_cast<int64_t>(dst) * W);
+        ? (dst_sl * ap->inv_norm_slot + static_cast<int64_t>(head) * W)
+        : (static_cast<int64_t>(slot) * ap->inv_norm_slot + static_cast<int64_t>(head) * 2 * W + static_cast<int64_t>(dst) * W);
 
 #pragma unroll
     for (int t = 0; t < kSteps; ++t) {
@@ -1968,29 +1976,29 @@ void kda_decode_verify_wy946_kernel(KdaDecodeVerifyArgs a) {
                  fmaf(bf_to_f32(inputs[t + 2][1]), w1[2], bf_to_f32(inputs[t + 3][1]) * w1[3])));
       if constexpr (kHasBias) { y0 += cb2[0]; y1 += cb2[1]; }
       F2 y = {y0, y1};
-      if (a.silu_conv) y = fast_silu_f2_946(y);
+      if (ap->silu_conv) y = fast_silu_f2_946(y);
       B2 yb = {f32_to_bf_rne(y[0]), f32_to_bf_rne(y[1])};
       if (cat == 0) {
         F2 q_raw = {bf_to_f32(yb[0]), bf_to_f32(yb[1])};
         const float qs = l2_inv_norm_f2(q_raw);
-        reinterpret_cast<F2*>(sm.u.p1.cur_q[t])[wlane] = q_raw * (qs * a.q_scale);
+        reinterpret_cast<F2*>(sm.u.p1.cur_q[t])[wlane] = q_raw * (qs * ap->q_scale);
       } else if (cat == 1) {
         F2 k_raw = {bf_to_f32(yb[0]), bf_to_f32(yb[1])};
         const float ks = l2_inv_norm_f2(k_raw);
         reinterpret_cast<F2*>(sm.u.p1.cur_k[t])[wlane] = k_raw * ks;
-        gstore_b2_nt_946<0>(as_gptr_946(a.rawk + rk_base + static_cast<int64_t>(t) * kHeadDim), d_b2, yb);
-        if (wlane == 0) a.inv_norm[in_base + t] = ks;
+        gstore_b2_nt_946<0>(as_gptr_946(ap->rawk + rk_base + static_cast<int64_t>(t) * kHeadDim), d_b2, yb);
+        if (wlane == 0) ap->inv_norm[in_base + t] = ks;
       } else {
         reinterpret_cast<B2*>(sm.cur_v[t])[wlane] = yb;
       }
-      if (a.write_conv_scratch) {
+      if (ap->write_conv_scratch) {
         GlobalU8_946 sp = scr_base + t * scr_step_b;
         gstore_b2_nt_946<0>(pin_sptr_946(sp + 0 * scr_win_b), d_b2, inputs[t + 1]);
         gstore_b2_nt_946<0>(pin_sptr_946(sp + 1 * scr_win_b), d_b2, inputs[t + 2]);
         gstore_b2_nt_946<0>(pin_sptr_946(sp + 2 * scr_win_b), d_b2, inputs[t + 3]);
       }
     }
-    if (a.update_conv_state) {
+    if (ap->update_conv_state) {
       gstore_b2_nt_946<0>(pin_sptr_946(cs_base + 0 * cs_win_b), d_b2, inputs[kSteps + 0]);
       gstore_b2_nt_946<0>(pin_sptr_946(cs_base + 1 * cs_win_b), d_b2, inputs[kSteps + 1]);
       gstore_b2_nt_946<0>(pin_sptr_946(cs_base + 2 * cs_win_b), d_b2, inputs[kSteps + 2]);
@@ -2179,8 +2187,9 @@ void kda_decode_verify_wy946_kernel(KdaDecodeVerifyArgs a) {
   if (g >= 2) R = F4{0.f, 0.f, 0.f, 0.f};
   const F4 U = mmac_bf16_lit1_946(f4_to_b4s(R), sm.inv_bf[wlane], F4{0.f, 0.f, 0.f, 0.f});
 
+  asm("" : "+s"(ap));
   GlobalU8_946 upd_wbase = as_gptr_946(
-      a.update + static_cast<int64_t>(slot) * a.update_slot +
+      ap->update + static_cast<int64_t>(slot) * ap->update_slot +
       static_cast<int64_t>(head) * W * kHeadDim + v0);
   const uint32_t m_f32 = static_cast<uint32_t>(m * 4);
   if (g == 0) {
@@ -2204,9 +2213,9 @@ void kda_decode_verify_wy946_kernel(KdaDecodeVerifyArgs a) {
   }
 
   GlobalU8_946 out_wbase = as_gptr_946(
-      a.out + static_cast<int64_t>(n * kSteps) * a.out_stride_t +
+      ap->out + static_cast<int64_t>(n * kSteps) * ap->out_stride_t +
       static_cast<int64_t>(head) * kHeadDim + v0);
-  const int64_t os_b = a.out_stride_t * 2;
+  const int64_t os_b = ap->out_stride_t * 2;
   const uint32_t m_bf = static_cast<uint32_t>(m * 2);
   if (g == 0) {
     gstore_bf_nt_946<0>(pin_sptr_946(out_wbase + 0 * os_b), m_bf, f32_to_bf_rne(O[0]));
@@ -2220,7 +2229,7 @@ void kda_decode_verify_wy946_kernel(KdaDecodeVerifyArgs a) {
     if constexpr (kSteps > 7) gstore_bf_nt_946<0>(pin_sptr_946(out_wbase + 7 * os_b), m_bf, f32_to_bf_rne(O[3]));
   }
 #else
-  (void)a;
+  (void)a_val;
 #endif
   return;
 }
