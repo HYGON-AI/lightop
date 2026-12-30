@@ -4,9 +4,11 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/all.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
 #include <ATen/native/cuda/MemoryAccess.cuh>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 
 
@@ -256,11 +258,8 @@ __device__ __forceinline__ T gelu_tanh_kernel(const T& x) {
 }
 
 
-// Standalone elementwise activation entry points. They reuse the same
-// silu_kernel / gelu_kernel / gelu_tanh_kernel functors as the gated
-// silu_and_mul / gelu_and_mul operators above, so the activation math has a
-// single implementation. The fused kernels multiply the activation result by
-// the gate; these kernels only write the activation result.
+// Standalone activations share their functors with the generic gated
+// kernels. They write the activation directly, before any multiplication.
 template <typename scalar_t, scalar_t (*ACT_FN)(const scalar_t&), int VEC>
 __global__ void act_elementwise_kernel(
     scalar_t* __restrict__ out,
@@ -421,6 +420,53 @@ bool can_vectorize_gate(const Tensor& input, const Tensor& out, int64_t d) {
   return reinterpret_cast<std::uintptr_t>(input.data_ptr()) % alignment == 0 &&
          reinterpret_cast<std::uintptr_t>(out.data_ptr()) % alignment == 0;
 }
+
+#ifdef USE_ROCM
+bool supports_wide_bf16_gate(int device) {
+  const auto* arch = at::cuda::getDeviceProperties(device)->gcnArchName;
+  return std::strncmp(arch, "gfx936", 6) == 0 || std::strncmp(arch, "gfx938", 6) == 0;
+}
+
+// Preserve the two BF16 roundings of silu_kernel<bfloat16>(gate) * up.
+__device__ __forceinline__ bfloat16 silu_bf16_wide(bfloat16 gate) {
+  constexpr float log2e = 1.44269504088896340736f;
+  const float a = static_cast<float>(gate);
+  const float denom = 1.0f + __builtin_amdgcn_exp2f(-a * log2e);
+
+  // Keep the reciprocal normal even for large finite denominators. One
+  // residual correction matters near BF16 midpoints (e.g. gate = 5.9375).
+  const float x = a * 0.25f;
+  const float y = denom * 0.25f;
+  const float r = __builtin_amdgcn_rcpf(y);
+  const float q = x * r;
+  const float corrected = __builtin_fmaf(__builtin_fmaf(-q, y, x), r, q);
+  // Preserve signed zero and +inf when the residual would be undefined.
+  const float act = (q == 0.0f || q == __builtin_inff()) ? q : corrected;
+
+  // Round the activation to nearest-even. The following BF16 multiply
+  // handles NaNs and rounds the final result using the usual ATen operator.
+  const auto bits = __float_as_uint(act);
+  const auto rounded = (bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16;
+  return bfloat16(static_cast<uint16_t>(rounded), bfloat16::from_bits());
+}
+
+using Bf16Pack = at::native::memory::aligned_vector<bfloat16, 8>;
+
+__global__ void silu_mul_bf16_wide(Bf16Pack* __restrict__ out,
+                                   const Bf16Pack* __restrict__ input,
+                                   int row_packs) {
+  const int col = blockIdx.x * blockDim.x + threadIdx.x;
+  if (col >= row_packs) return;
+  const int row = blockIdx.y * row_packs;
+  auto gate = input[2 * row + col];
+  const auto up = input[2 * row + row_packs + col];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    gate.val[i] = silu_bf16_wide(gate.val[i]) * up.val[i];
+  }
+  out[row + col] = gate;
+}
+#endif
 }  // namespace
 
 #define LAUNCH_ACTIVATION_GATE_KERNEL(KERNEL, ACT_FIRST)                       \
@@ -479,11 +525,30 @@ bool can_vectorize_gate(const Tensor& input, const Tensor& out, int64_t d) {
         }                                                                      \
       });
 
-void silu_and_mul_opt(torch::Tensor& out,    // [..., d]
-                  torch::Tensor& input)  // [..., 2 * d]
-{
+void silu_and_mul_opt(torch::Tensor& out, torch::Tensor& input) {
+#ifdef USE_ROCM
+  if (input.numel() == 0) return;
+  const int64_t width = input.size(-1) / 2;
+  const int64_t rows = input.numel() / input.size(-1);
+  // Use two-wave blocks for wide rows. Small batches can run faster
+  // on the original path, and grid.y can index at most 65535 rows.
+  if (input.scalar_type() == at::kBFloat16 && width > 4096 &&
+      rows >= 64 && rows <= 65535 && input.is_cuda() &&
+      can_vectorize_gate(input, out, width) && supports_wide_bf16_gate(input.get_device())) {
+    const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
+    constexpr int threads = 128;
+    const int packs = static_cast<int>(width / 8);
+    const dim3 grid((packs + threads - 1) / threads, rows);
+    silu_mul_bf16_wide<<<grid, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<Bf16Pack*>(out.data_ptr<bfloat16>()),
+        reinterpret_cast<const Bf16Pack*>(input.data_ptr<bfloat16>()), packs);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
+#endif
   LAUNCH_ACTIVATION_GATE_KERNEL(silu_kernel, true);
 }
+
 void gelu_and_mul_opt(torch::Tensor& out,   
                   torch::Tensor& input) 
 {
