@@ -104,3 +104,47 @@ def test_hipblaslt_w8a8_gemm_no_bias_after_bias_does_not_leak_state(
     gc.collect()
     torch.cuda.empty_cache()
     _run_case(m=32, n=512, k=1024, out_dtype=second_dtype, use_bias=False)
+
+
+@pytest.mark.parametrize("channelwise", [False, True])
+def test_descriptor_refreshes_bias_and_scales_across_streams(channelwise):
+    if not torch.cuda.is_available():
+        pytest.skip("requires a CUDA/ROCm device")
+
+    from lightop import op
+
+    # Use pybind directly: a fallback must not hide stale descriptor state.
+    # Keep every buffer alive, so stale pointers produce a deterministic mismatch.
+    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    inputs, results = [], []
+    for i, has_bias in enumerate((True, True, False, False, True, False, True, True)):
+        dtype = torch.bfloat16 if i % 2 else torch.float16
+        name = "bf16" if i % 2 else "fp16"
+        m, n, k = (32, 136, 320) if i % 3 else (128, 256, 512)
+        with torch.cuda.stream(streams[i % 2]):
+            a = torch.ones((m, k), device="cuda", dtype=torch.int8)
+            b = torch.ones((n, k), device="cuda", dtype=torch.int8)
+            sa = torch.full((m, 1), (i + 1) / 64, device="cuda", dtype=torch.float32)
+            sb = torch.full((n, 1), (i + 2) / 128, device="cuda", dtype=torch.float32)
+            bias = torch.full((n,), i + 1, dtype=dtype, device="cuda") if has_bias else None
+            out = torch.full((m, n), float("nan"), dtype=dtype, device="cuda")
+            alpha = torch.tensor(1, dtype=torch.int32, device="cpu")
+            beta = torch.tensor(0, dtype=torch.int32, device="cpu")
+            inputs.append((a, b, sa, sb, bias))
+            try:
+                if channelwise:
+                    out = op._lmslimquant_hipblaslt_gemm_channelwise(
+                        b, a, sb, sa, dtype, n, m, k, 1, "TN", alpha, beta, bias,
+                    )
+                else:
+                    getattr(op, f"_lmslimquant_blaslt_w8a8_{name}_gemm")(
+                        b, a, sb, sa, out, m, n, k, 1, "TN", alpha, beta, bias,
+                    )
+            except op.HipBlasLtUnavailableError as exc:
+                pytest.skip(f"requires native INT8 support: {exc}")
+            expected = k * (i + 1) * (i + 2) / 8192 + (i + 1 if has_bias else 0)
+            results.append((out, expected))
+    for stream in streams:
+        stream.synchronize()
+    for actual, expected in results:
+        torch.testing.assert_close(actual, torch.full_like(actual, expected), rtol=0, atol=0)

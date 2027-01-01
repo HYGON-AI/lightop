@@ -20,14 +20,12 @@ def test_hipblaslt_w8a8_blockwise_gemm_export() -> None:
     assert inspect.signature(hipblaslt_w8a8_blockwise_gemm) == inspect.signature(native_api)
 
 
-def test_hipblaslt_w8a8_blockwise_gemm_matches_torch_reference() -> None:
+@pytest.mark.parametrize("out_dtype", [torch.float16, torch.bfloat16])
+def test_hipblaslt_w8a8_blockwise_gemm_matches_torch_reference(out_dtype) -> None:
     if not torch.cuda.is_available():
         pytest.skip("requires a CUDA/ROCm device")
     device = torch.cuda.get_device_properties(torch.cuda.current_device())
-    if device.gcnArchName.split(":")[0] == "gfx936":
-        pytest.skip("blockwise FP8 GEMM uses the PyTorch fallback on gfx936")
-    if device.name == "BW151":
-        pytest.skip("BW151 hipBLASLt has no blockwise FP8 algorithm for this test")
+    uses_2d_torch_route = device.gcnArchName.split(":")[0] == "gfx936"
 
     torch.manual_seed(10)
     m, n, k = 256, 128, 512
@@ -52,7 +50,7 @@ def test_hipblaslt_w8a8_blockwise_gemm_matches_torch_reference() -> None:
         n,
         k,
         "NN",
-        torch.bfloat16,
+        out_dtype,
         BlockSize.block_128x128,
     )
 
@@ -66,4 +64,5 @@ def test_hipblaslt_w8a8_blockwise_gemm_matches_torch_reference() -> None:
     torch.cuda.synchronize()
 
     assert status is True
-    torch.testing.assert_close(actual.view(m, n), expected.to(torch.bfloat16), rtol=0, atol=1)
+    assert actual.shape == ((m, n) if uses_2d_torch_route else (1, m, n))
+    torch.testing.assert_close(actual.view(m, n), expected.to(out_dtype), rtol=0, atol=1)
