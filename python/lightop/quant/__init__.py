@@ -20,9 +20,16 @@ from .int8 import (
     per_token_quant_int8,
     try_stage_moe_int8_out,
 )
-from .transforms import rope_per_token_quant, scale_per_token_quant_int8
+from .transforms import (
+    grouped_per_token_quant_int8,
+    is_grouped_int8_quant_available,
+    rope_per_token_quant,
+    scale_per_token_quant_int8,
+)
 
 __all__ = [
+    "grouped_per_token_quant_int8",
+    "is_grouped_int8_quant_available",
     "rope_per_token_quant",
     "scale_per_token_quant_int8",
     "minimax_cp_fp8_pack",
