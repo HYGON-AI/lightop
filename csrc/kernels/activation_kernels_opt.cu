@@ -412,6 +412,17 @@ void gelu_opt_impl(
   }
 }
 
+namespace {
+// A contiguous slice can still start partway through an aligned vector.
+// Rows up to 512 elements use two elements per load. Wider rows use eight.
+bool can_vectorize_gate(const Tensor& input, const Tensor& out, int64_t d) {
+  if (d % 8 != 0 || d > 32768) return false;
+  const auto alignment = (d <= 512 ? 2 : 8) * input.element_size();
+  return reinterpret_cast<std::uintptr_t>(input.data_ptr()) % alignment == 0 &&
+         reinterpret_cast<std::uintptr_t>(out.data_ptr()) % alignment == 0;
+}
+}  // namespace
+
 #define LAUNCH_ACTIVATION_GATE_KERNEL(KERNEL, ACT_FIRST)                       \
   int d = input.size(-1) / 2;                                                  \
   int64_t num_tokens = input.numel() / input.size(-1);                         \
@@ -426,7 +437,7 @@ void gelu_opt_impl(
       at::ScalarType::Half,                                                    \
       at::ScalarType::BFloat16,                                                \
       input.scalar_type(), "act_and_mul_kernel", [&] {                         \
-        if (0 == d % 8 && d <= 32768) {                                        \
+        if (can_vectorize_gate(input, out, d)) {                               \
           if (d <= 512) {                                                      \
             act_and_mul_kernel_opt1<scalar_t, KERNEL<scalar_t>, 2, ACT_FIRST>  \
                 <<<grid, 256, 0, stream>>>(out.data_ptr<scalar_t>(),           \
