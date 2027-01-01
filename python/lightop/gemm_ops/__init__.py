@@ -13,6 +13,7 @@ from ..hc_mix_stats import (
 )
 from ..mhc_gfx938 import hc_boundary_partial_wave4_out
 from .core import fused_bmm, gemm, hc_mix_stats
+from ..hc_parts_project import hc_parts_project, supports as hc_parts_project_supports
 from .grouped import (
     grougemm_bf16_fp16,
     grougemm_w8a8_pertensor_asm,
@@ -70,6 +71,8 @@ __all__ = [
     "hc_mix_stats",
     "hc_mix_stats_sinkhorn_bf16x3",
     "hc_mix_stats_sinkhorn_deepgemm",
+    "hc_parts_project",
+    "hc_parts_project_supports",
     "gemm_awq_w4a16_marlin",
     "gemm_awq_w4a16_marlin_dequant",
     "gemm_w4a16",
