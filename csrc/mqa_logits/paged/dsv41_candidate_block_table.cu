@@ -7,8 +7,16 @@
 //   key[i]   = max(logits[b, 8 i : 8 i + 8]) for the n = ceil(len / 8) blocks,
 //              the newest block +inf (always kept), a NaN maximum -inf
 //   kept     = the topk blocks with the largest keys (ties: lowest block id)
-//   out[b,:] = kept ascending as pool slots / 8, 0 past min(n, topk)
-//   valid[b] = 8 (min(n, topk) - 1) + (len - 1) % 8 + 1  (0 for len 0)
+//   out[b,:] = kept ascending as pool slots / 8 (LogicalIds=false) or as
+//              logical block numbers (LogicalIds=true), padded with 0 past
+//              min(n, topk) for pool slots and -1 for logical ids
+//   valid[b] = 8 (min(n, topk) - 1) + (len - 1) % 8 + 1  (0 for len 0),
+//              written only when !OutputMask and valid_lens is non-null
+//
+// The two template arguments are independent: OutputMask selects whether the
+// dense [B,W] mask is written, LogicalIds selects the id semantics. The
+// mask-free logical variant <false, true> neither reads page_table nor writes
+// valid_lens, so it runs with both pointers null.
 //
 // The kept set comes from an exact 4 x 8-bit radix select on order-preserving
 // keys; the output is produced by one ordered compaction, so no sort is
@@ -62,7 +70,11 @@ __device__ __forceinline__ int block_exclusive_scan(int v, int* s_wave) {
     return before + x - v;
 }
 
-template <bool OutputMask = false>
+// Both template arguments are mandatory on purpose: the single-argument form
+// used to mean "physical pool slots" (<false>), so leaving a default here would
+// silently turn a copied <false> into <false, true>, which reads page_table
+// through a null pointer.
+template <bool OutputMask, bool LogicalIds>
 __global__ __launch_bounds__(kThreads) void candidate_block_table_kernel(
     const float* __restrict__ logits, int64_t logits_stride, const int* __restrict__ seq_lens,
     const int* __restrict__ page_table, int64_t pt_stride, int blocks_per_page, int width,
@@ -81,18 +93,20 @@ __global__ __launch_bounds__(kThreads) void candidate_block_table_kernel(
     const int n = (len + kBlock - 1) / kBlock;
     const int kept = min(n, topk);
     if constexpr (!OutputMask) {
-        if (tid == 0) valid_lens[b] = len > 0 ? kBlock * (kept - 1) + (len - 1) % kBlock + 1 : 0;
+        if (valid_lens != nullptr && tid == 0) {
+            valid_lens[b] = len > 0 ? kBlock * (kept - 1) + (len - 1) % kBlock + 1 : 0;
+        }
     }
     int* row_out = out + b * out_stride;
     auto phys = [&](int i) {
-        if constexpr (OutputMask) return i;
+        if constexpr (LogicalIds) return i;
         else return page_table[b * pt_stride + i / blocks_per_page] * blocks_per_page + i % blocks_per_page;
     };
     bool* row_mask = nullptr;
     if constexpr (OutputMask) row_mask = out_mask + static_cast<int64_t>(b) * width;
 
     if (n <= topk) {
-        for (int i = tid; i < topk; i += kThreads) row_out[i] = i < n ? phys(i) : (OutputMask ? -1 : 0);
+        for (int i = tid; i < topk; i += kThreads) row_out[i] = i < n ? phys(i) : (LogicalIds ? -1 : 0);
         if constexpr (OutputMask) {
             for (int i = tid; i < width; i += kThreads) row_mask[i] = i / kBlock < n;
         }
@@ -227,7 +241,7 @@ void dsv41_candidate_block_table(
         ws_stride = max_blocks;
     }
     auto stream = at::hip::getCurrentHIPStream();
-    candidate_block_table_kernel<false><<<batch, kThreads, 0, stream>>>(
+    candidate_block_table_kernel<false, false><<<batch, kThreads, 0, stream>>>(
         logits.data_ptr<float>(), logits.stride(0), seq_lens.data_ptr<int>(), page_table.data_ptr<int>(),
         page_table.stride(0), static_cast<int>(page_size / kBlock), static_cast<int>(logits.size(1)),
         static_cast<int>(out_phys_blocks.size(1)), ws, ws_stride, out_phys_blocks.data_ptr<int>(),
@@ -237,7 +251,7 @@ void dsv41_candidate_block_table(
 
 void dsv41_select_candidate_blocks(
     const torch::Tensor& logits, const torch::Tensor& seq_lens, int64_t block_size,
-    torch::Tensor& out_mask, torch::Tensor& out_block_ids) {
+    const c10::optional<torch::Tensor>& out_mask, torch::Tensor& out_block_ids, bool output_mask) {
     TORCH_CHECK(block_size == kBlock, "dsv41_select_candidate_blocks: block_size must be 8");
     TORCH_CHECK(logits.is_cuda() && logits.scalar_type() == at::kFloat && logits.dim() == 2 && logits.stride(1) == 1 &&
                 logits.stride(0) % 4 == 0 && reinterpret_cast<uintptr_t>(logits.data_ptr()) % 16 == 0,
@@ -246,9 +260,14 @@ void dsv41_select_candidate_blocks(
     TORCH_CHECK(seq_lens.device() == logits.device() && seq_lens.scalar_type() == at::kInt &&
                 seq_lens.is_contiguous() && seq_lens.numel() == batch,
                 "dsv41_select_candidate_blocks: seq_lens must be contiguous int32 [B]");
-    TORCH_CHECK(out_mask.device() == logits.device() && out_mask.scalar_type() == at::kBool &&
-                out_mask.sizes() == logits.sizes() && out_mask.is_contiguous(),
-                "dsv41_select_candidate_blocks: out_mask must be contiguous bool [B,W]");
+    TORCH_CHECK(output_mask == out_mask.has_value(),
+                "dsv41_select_candidate_blocks: out_mask must be given iff output_mask is true");
+    if (output_mask) {
+        const torch::Tensor& mask = out_mask.value();
+        TORCH_CHECK(mask.device() == logits.device() && mask.scalar_type() == at::kBool &&
+                    mask.sizes() == logits.sizes() && mask.is_contiguous(),
+                    "dsv41_select_candidate_blocks: out_mask must be contiguous bool [B,W]");
+    }
     TORCH_CHECK(out_block_ids.device() == logits.device() && out_block_ids.scalar_type() == at::kInt &&
                 out_block_ids.dim() == 2 && out_block_ids.size(0) == batch && out_block_ids.is_contiguous() &&
                 out_block_ids.size(1) > 0,
@@ -263,10 +282,21 @@ void dsv41_select_candidate_blocks(
         ws = reinterpret_cast<unsigned*>(workspace.data_ptr<int>());
     }
     auto stream = at::hip::getCurrentHIPStream();
-    candidate_block_table_kernel<true><<<batch, kThreads, 0, stream>>>(
-        logits.data_ptr<float>(), logits.stride(0), seq_lens.data_ptr<int>(), nullptr, 0, 1,
-        static_cast<int>(width), static_cast<int>(out_block_ids.size(1)), ws, max_blocks,
-        out_block_ids.data_ptr<int>(), out_block_ids.stride(0), nullptr, out_mask.data_ptr<bool>());
+    if (output_mask) {
+        candidate_block_table_kernel<true, true><<<batch, kThreads, 0, stream>>>(
+            logits.data_ptr<float>(), logits.stride(0), seq_lens.data_ptr<int>(), nullptr, 0, 1,
+            static_cast<int>(width), static_cast<int>(out_block_ids.size(1)), ws, max_blocks,
+            out_block_ids.data_ptr<int>(), out_block_ids.stride(0), nullptr,
+            out_mask.value().data_ptr<bool>());
+    } else {
+        // Logical ids without the mask: <false, true> never reads page_table and
+        // pads with -1 like the mask variant, and the valid_lens write is skipped
+        // for a null pointer.
+        candidate_block_table_kernel<false, true><<<batch, kThreads, 0, stream>>>(
+            logits.data_ptr<float>(), logits.stride(0), seq_lens.data_ptr<int>(), nullptr, 0, 1,
+            static_cast<int>(width), static_cast<int>(out_block_ids.size(1)), ws, max_blocks,
+            out_block_ids.data_ptr<int>(), out_block_ids.stride(0), nullptr, nullptr);
+    }
     TORCH_CHECK(hipGetLastError() == hipSuccess, "dsv41_select_candidate_blocks: launch failed");
 }
 

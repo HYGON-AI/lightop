@@ -66,9 +66,11 @@ void dsv41_candidate_block_table(
     const torch::Tensor& logits, const torch::Tensor& seq_lens, const torch::Tensor& page_table,
     int64_t page_size, int64_t block_size, torch::Tensor& out_phys_blocks, torch::Tensor& out_valid_lens);
 
-/// Logical candidate IDs with -1 padding and a dense bool mask, in one launch.
+/// Logical candidate IDs with -1 padding and an optional dense bool mask, in one launch.
+/// \param out_mask optional [B,W] bool; nullopt when output_mask is false
+/// \param output_mask false selects the instantiation that writes no mask and no valid lens
 void dsv41_select_candidate_blocks(
     const torch::Tensor& logits, const torch::Tensor& seq_lens, int64_t block_size,
-    torch::Tensor& out_mask, torch::Tensor& out_block_ids);
+    const c10::optional<torch::Tensor>& out_mask, torch::Tensor& out_block_ids, bool output_mask);
 
 }  // namespace lightop::deep_gemm
