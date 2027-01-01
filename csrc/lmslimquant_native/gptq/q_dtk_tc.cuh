@@ -35,7 +35,7 @@ using floatx4 = __attribute__( (__vector_size__(4 * sizeof(float)) )) float;
 template<bool is_half=true>
 inline __device__ void builtin_amdgcn_mmac(const half4_t& reg_a, const half4_t& reg_b, floatx4& reg_c)
 {
-    #if defined(__gfx936__) || (defined(__gfx928__) || defined(__gfx92a__))
+    #if defined(__gfx936__) || defined(__gfx928__) || defined(__gfx92a__) || defined(__gfx946__)
         // if constexpr (is_half)
             reg_c=HCU_MMAC_F32_F16(reg_a,reg_b,reg_c);
         //  else

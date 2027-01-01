@@ -8,7 +8,6 @@
 #   - Python 3.9+ 与 pip
 #   - DTK（默认 /opt/dtk，需包含 .info/rocm_version 与 hipcc）
 #   - HIP 版 PyTorch
-#   - AICC（hcu_llvm_installer.sh 安装到 DTK 目录，提供 bin/aicc）
 # 其余编译依赖（ninja、wheel、setuptools、packaging、auditwheel、patchelf）
 # 由本脚本安装。
 
@@ -31,9 +30,11 @@ usage() {
   - Python 3.9+ 与 pip
   - DTK（默认 /opt/dtk，需包含 .info/rocm_version 与 hipcc）
   - HIP 版 PyTorch
-  - AICC（hcu_llvm_installer.sh 安装到 DTK 目录，提供 bin/aicc）
 
 用法: ./scripts/build_hcu_wheel.sh [选项]
+  DTK 27.04+ 实验目标（不在默认列表）：
+  PYTORCH_ROCM_ARCH=gfx946 ./scripts/build_hcu_wheel.sh --no-repair
+  多目标示例：PYTORCH_ROCM_ARCH='gfx936;gfx946' ./scripts/build_hcu_wheel.sh --no-repair
 
 选项:
   -o, --output-dir DIR     wheel 输出目录 (默认: 生成 manylinux 时为 dist-manylinux,
@@ -122,7 +123,7 @@ fi
 if [[ ! -f "$DTK_ROOT/.info/rocm_version" ]]; then
     die "DTK 目录 $DTK_ROOT 缺少 .info/rocm_version, 不是有效的 DTK 安装"
 fi
-if [[ ! -x "$DTK_ROOT/bin/hipcc" ]] && ! command -v hipcc >/dev/null 2>&1; then
+if [[ ! -x "$DTK_ROOT/bin/hipcc" ]]; then
     die "未找到 hipcc (DTK): 请 source $DTK_ROOT/env.sh 或检查 DTK 安装"
 fi
 
@@ -170,17 +171,9 @@ then
     die "PyTorch 前置检查失败"
 fi
 
-AICC_BIN=""
-if [[ -x "$DTK_ROOT/bin/aicc" ]]; then
-    AICC_BIN="$DTK_ROOT/bin/aicc"
-elif command -v aicc >/dev/null 2>&1; then
-    AICC_BIN="$(command -v aicc)"
-fi
-[[ -n "$AICC_BIN" ]] || die "未检测到 AICC: 请先执行 hcu_llvm_installer.sh --dtk-dir $DTK_ROOT (参见 CI 配置)"
-
 DTK_VERSION="$(<"$DTK_ROOT/.info/rocm_version")"
 log "DTK:  $DTK_ROOT ($DTK_VERSION)"
-log "AICC: $AICC_BIN"
+log "hipcc: $DTK_ROOT/bin/hipcc; PYTORCH_ROCM_ARCH=${PYTORCH_ROCM_ARCH:-default}"
 
 pip_install() {
     "$PYTHON_BIN" -m pip install --disable-pip-version-check "$@"

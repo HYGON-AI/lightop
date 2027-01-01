@@ -13,17 +13,19 @@ SUPPORTED_DEVICES = [
     "gfx938_72cu"
 ]
 
-device_name = torch.cuda.get_device_properties("cuda").gcnArchName.split(":")[0]
-number_cu = torch.cuda.get_device_properties(
-    torch.cuda.current_device()
-).multi_processor_count
+_device = torch.cuda.get_device_properties(torch.cuda.current_device())
+device_name = _device.gcnArchName.partition(":")[0]
+number_cu = _device.multi_processor_count
 
 LMSLIM_GPU_NAME = f"{device_name}_{number_cu}cu"
 
-if LMSLIM_GPU_NAME not in SUPPORTED_DEVICES:
+if device_name != "gfx946" and LMSLIM_GPU_NAME not in SUPPORTED_DEVICES:
     LMSLIM_GPU_NAME = "gfx936_80cu"
 
-if "gfx936" in LMSLIM_GPU_NAME or "gfx938" in LMSLIM_GPU_NAME:
+if device_name == "gfx946":
+    # Preserve actual CU identity without enabling experimental kernels by default.
+    LMSLIM_USE_LIGHTOP = int(os.getenv("LMSLIM_USE_LIGHTOP", 0))
+elif "gfx936" in LMSLIM_GPU_NAME or "gfx938" in LMSLIM_GPU_NAME:
     LMSLIM_USE_LIGHTOP = int(os.getenv("LMSLIM_USE_LIGHTOP", 1))
 else:
     LMSLIM_USE_LIGHTOP = 0
